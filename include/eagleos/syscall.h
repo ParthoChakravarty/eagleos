@@ -76,6 +76,12 @@
 #define SYS_NET_INFO      69ULL
 #define SYS_NET_CONFIG    70ULL
 #define SYS_NET_PING      71ULL
+#define SYS_SENDTO        72ULL
+#define SYS_RECVFROM      73ULL
+#define SYS_GETSOCKNAME   74ULL
+#define SYS_GETPEERNAME   75ULL
+#define SYS_SETSOCKOPT    76ULL
+#define SYS_GETSOCKOPT    77ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -223,7 +229,19 @@ struct eagleos_winsize {
 
 /* Socket & poll ABI constants (matches Linux/mlibc ABI) */
 #define EAGLEOS_AF_UNIX        1
+#define EAGLEOS_AF_INET        2
 #define EAGLEOS_SOCK_STREAM    1
+#define EAGLEOS_SOCK_DGRAM     2
+#define EAGLEOS_IPPROTO_TCP    6
+#define EAGLEOS_IPPROTO_UDP    17
+#define EAGLEOS_MSG_PEEK       0x0002U
+#define EAGLEOS_MSG_DONTWAIT   0x0040U
+#define EAGLEOS_SOL_SOCKET     1
+#define EAGLEOS_SO_REUSEADDR   2
+#define EAGLEOS_SO_ERROR       4
+#define EAGLEOS_SO_BROADCAST   6
+#define EAGLEOS_SO_RCVTIMEO    20
+#define EAGLEOS_SO_SNDTIMEO    21
 #define EAGLEOS_SOCK_NONBLOCK  0x00000800U
 #define EAGLEOS_SOCK_CLOEXEC   0x00080000U
 #define EAGLEOS_SHUT_RD        0
@@ -239,6 +257,18 @@ struct eagleos_winsize {
 struct eagleos_sockaddr_un {
     uint16_t sun_family;
     char sun_path[108];
+};
+
+struct eagleos_sockaddr_in {
+    uint16_t sin_family;
+    uint16_t sin_port;   /* Network byte order */
+    uint32_t sin_addr;   /* Network byte order */
+    uint8_t sin_zero[8];
+};
+
+struct eagleos_timeval {
+    int64_t tv_sec;
+    int64_t tv_usec;
 };
 
 struct eagleos_pollfd {

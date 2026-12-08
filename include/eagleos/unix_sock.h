@@ -3,9 +3,11 @@
 
 #include <eagleos/vfs.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
+bool unix_socket_is_vnode(const struct vfs_node *node);
 int unix_socket_create(struct vfs_fd_table *table, int domain, int type, int protocol);
 int unix_socketpair(struct vfs_fd_table *table, int domain, int type, int protocol, int out_fds[2]);
 int unix_socket_bind(struct vfs_fd_table *table, const char *cwd, int fd, const char *sun_path);

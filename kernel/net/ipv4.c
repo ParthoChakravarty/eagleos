@@ -22,6 +22,7 @@ struct ipv4_hdr {
 } __attribute__((packed));
 
 static volatile uint32_t ipv4_next_id = 1U;
+static const uint8_t eth_broadcast[6] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
 
 uint16_t net_checksum_be(const void *data, size_t len)
 {
@@ -53,14 +54,14 @@ int ipv4_send(struct netdev *dev, uint32_t dst_ip, uint8_t proto,
         return -EMSGSIZE;
     }
 
-    /* Software loopback for 127.0.0.0/8 or local interface IP. */
+    bool is_bcast = (dst_ip == 0xFFFFFFFFU);
     bool is_loopback = ((dst_ip >> 24) == 127U) ||
                        (dev != NULL && dev->ip_addr != 0U && dst_ip == dev->ip_addr);
 
     if (!is_loopback) {
         if (dev == NULL) { return -ENODEV; }
         if (!dev->up) { return -ENETDOWN; }
-        if (dev->ip_addr == 0U) { return -ENETUNREACH; }
+        if (!is_bcast && dev->ip_addr == 0U) { return -ENETUNREACH; }
     }
 
     uint8_t packet[NET_ETH_MTU];
@@ -90,10 +91,13 @@ int ipv4_send(struct netdev *dev, uint32_t dst_ip, uint8_t proto,
         return 0;
     }
 
+    if (is_bcast) {
+        return eth_send(dev, eth_broadcast, ETHERTYPE_IPV4, packet, total_len);
+    }
+
     /* Route selection: direct if on-subnet, otherwise via default gateway. */
     uint32_t next_hop = dst_ip;
-    if (dst_ip != 0xFFFFFFFFU &&
-        (dst_ip & dev->netmask) != (dev->ip_addr & dev->netmask)) {
+    if ((dst_ip & dev->netmask) != (dev->ip_addr & dev->netmask)) {
         if (dev->gateway == 0U) {
             return -ENETUNREACH;
         }
@@ -134,7 +138,7 @@ void ipv4_input(struct netdev *dev, const uint8_t *packet, size_t len)
         return;
     }
 
-    /* Drop fragmented IPv4 datagrams in Phase 10.1. */
+    /* Drop fragmented IPv4 datagrams. */
     uint16_t frag = net_ntohs(hdr.frag_off);
     if ((frag & 0x3FFFU) != 0U) {
         return;
@@ -143,9 +147,16 @@ void ipv4_input(struct netdev *dev, const uint8_t *packet, size_t len)
     uint32_t src_ip = net_ntohl(hdr.src_ip);
     uint32_t dst_ip = net_ntohl(hdr.dst_ip);
 
+    /* Accept loopback, limited broadcast, our IP, subnet broadcast, or unconfigured-DHCP packets. */
     bool accept = ((dst_ip >> 24) == 127U) || (dst_ip == 0xFFFFFFFFU);
-    if (!accept && dev != NULL && dev->ip_addr != 0U && dst_ip == dev->ip_addr) {
-        accept = true;
+    if (!accept && dev != NULL) {
+        if (dev->ip_addr == 0U) {
+            accept = true; /* Allow unicast DHCP OFFER/ACK before IP assignment */
+        } else if (dst_ip == dev->ip_addr) {
+            accept = true;
+        } else if (dev->netmask != 0U && dst_ip == (dev->ip_addr | ~dev->netmask)) {
+            accept = true;
+        }
     }
     if (!accept) {
         return;
@@ -157,6 +168,9 @@ void ipv4_input(struct netdev *dev, const uint8_t *packet, size_t len)
     switch (hdr.proto) {
         case IP_PROTO_ICMP:
             icmp_input(dev, src_ip, dst_ip, hdr.ttl, payload, payload_len);
+            break;
+        case IP_PROTO_UDP:
+            udp_input(dev, src_ip, dst_ip, payload, payload_len);
             break;
         default:
             break;

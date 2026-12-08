@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include <eagleos/syscall.h>
+#include <eagleos/vfs.h>
 
 #define NET_MAX_DEVS      4U
 #define NET_ETH_MTU       1500U
@@ -116,5 +117,47 @@ void icmp_init(void);
 void icmp_input(struct netdev *dev, uint32_t src_ip, uint32_t dst_ip, uint8_t ttl,
                 const uint8_t *payload, size_t len);
 int icmp_ping(struct eagleos_ping_req *req);
+
+/* Layer 4: UDP */
+void udp_init(void);
+void udp_input(struct netdev *dev, uint32_t src_ip, uint32_t dst_ip,
+               const uint8_t *payload, size_t len);
+bool udp_socket_is_vnode(const struct vfs_node *node);
+int udp_socket_create(struct vfs_fd_table *table, int type, int protocol);
+int udp_socket_bind(struct vfs_fd_table *table, int fd, const struct eagleos_sockaddr_in *addr);
+int udp_socket_connect(struct vfs_fd_table *table, int fd, const struct eagleos_sockaddr_in *addr);
+int64_t udp_socket_sendto(struct vfs_fd_table *table, int fd, const void *buf, size_t len,
+                          uint32_t flags, const struct eagleos_sockaddr_in *dst_addr);
+int64_t udp_socket_recvfrom(struct vfs_fd_table *table, int fd, void *buf, size_t len,
+                            uint32_t flags, struct eagleos_sockaddr_in *src_addr_out);
+int udp_socket_getsockname(struct vfs_fd_table *table, int fd, struct eagleos_sockaddr_in *out);
+int udp_socket_getpeername(struct vfs_fd_table *table, int fd, struct eagleos_sockaddr_in *out);
+int udp_socket_setsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                          const void *optval, size_t optlen);
+int udp_socket_getsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                          void *optval, size_t *optlen_inout);
+
+/* Unified AF_UNIX + AF_INET socket dispatcher (kernel/net/socket.c) */
+int net_sock_create(struct vfs_fd_table *table, int domain, int type, int protocol);
+int net_sock_bind(struct vfs_fd_table *table, const char *cwd, int fd,
+                  const void *addr, size_t addrlen);
+int net_sock_listen(struct vfs_fd_table *table, int fd, int backlog);
+int net_sock_accept(struct vfs_fd_table *table, int fd, void *addr_out,
+                    uint32_t *addrlen_inout, uint32_t flags);
+int net_sock_connect(struct vfs_fd_table *table, const char *cwd, int fd,
+                     const void *addr, size_t addrlen);
+int net_sock_shutdown(struct vfs_fd_table *table, int fd, int how);
+int64_t net_sock_sendto(struct vfs_fd_table *table, int fd, const void *buf, size_t len,
+                        uint32_t flags, const void *addr, size_t addrlen);
+int64_t net_sock_recvfrom(struct vfs_fd_table *table, int fd, void *buf, size_t len,
+                          uint32_t flags, void *addr_out, uint32_t *addrlen_inout);
+int net_sock_getsockname(struct vfs_fd_table *table, int fd, void *addr_out,
+                         uint32_t *addrlen_inout);
+int net_sock_getpeername(struct vfs_fd_table *table, int fd, void *addr_out,
+                         uint32_t *addrlen_inout);
+int net_sock_setsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                        const void *optval, size_t optlen);
+int net_sock_getsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                        void *optval, uint32_t *optlen_inout);
 
 #endif

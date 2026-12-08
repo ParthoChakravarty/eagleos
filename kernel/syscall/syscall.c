@@ -476,8 +476,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.10.0-10.1", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.10.0-10.1 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.10.0-10.2", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.10.0-10.2 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -619,59 +619,185 @@ static int64_t sys_futex_wait(uint64_t user_addr, int expected, uint64_t user_ti
     return sched_futex_wait(user_addr, expected, timeout_ms, has_timeout);
 }
 
-static int copy_sockaddr_un_path(uint64_t user_addr, size_t addrlen, char *out, size_t out_cap)
-{
-    if (user_addr == 0 || addrlen < sizeof(uint16_t) + 1U) { return -EINVAL; }
-    struct eagleos_sockaddr_un su;
-    memset(&su, 0, sizeof(su));
-    size_t copy_len = (addrlen < sizeof(su)) ? addrlen : sizeof(su);
-    int rc = copy_from_user(&su, user_addr, copy_len);
-    if (rc < 0) { return rc; }
-    if (su.sun_family != EAGLEOS_AF_UNIX) { return -EAFNOSUPPORT; }
-    size_t max_path = copy_len - sizeof(uint16_t);
-    if (max_path >= sizeof(su.sun_path)) { max_path = sizeof(su.sun_path) - 1U; }
-    su.sun_path[max_path] = '\0';
-    if (su.sun_path[0] == '\0') { return -EINVAL; }
-    strlcpy(out, su.sun_path, out_cap);
-    return 0;
-}
+#define SYSCALL_SOCKADDR_MAX 128U
 
 static int64_t sys_bind(int fd, uint64_t user_addr, size_t addrlen)
 {
-    char path[VFS_PATH_MAX];
-    int rc = copy_sockaddr_un_path(user_addr, addrlen, path, sizeof(path));
+    if (user_addr == 0 || addrlen < sizeof(uint16_t) || addrlen > SYSCALL_SOCKADDR_MAX) {
+        return -EINVAL;
+    }
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    int rc = copy_from_user(kaddr, user_addr, addrlen);
     if (rc < 0) { return rc; }
-    return unix_socket_bind(sched_current_fd_table(), sched_current_cwd(), fd, path);
+    return net_sock_bind(sched_current_fd_table(), sched_current_cwd(), fd, kaddr, addrlen);
 }
 
 static int64_t sys_connect(int fd, uint64_t user_addr, size_t addrlen)
 {
-    char path[VFS_PATH_MAX];
-    int rc = copy_sockaddr_un_path(user_addr, addrlen, path, sizeof(path));
+    if (user_addr == 0 || addrlen < sizeof(uint16_t) || addrlen > SYSCALL_SOCKADDR_MAX) {
+        return -EINVAL;
+    }
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    int rc = copy_from_user(kaddr, user_addr, addrlen);
     if (rc < 0) { return rc; }
-    return unix_socket_connect(sched_current_fd_table(), sched_current_cwd(), fd, path);
+    return net_sock_connect(sched_current_fd_table(), sched_current_cwd(), fd, kaddr, addrlen);
 }
 
 static int64_t sys_accept(int fd, uint64_t user_addr, uint64_t user_addrlen, uint32_t flags)
 {
-    char peer_path[108];
-    peer_path[0] = '\0';
-    int newfd = unix_socket_accept(sched_current_fd_table(), fd, peer_path, sizeof(peer_path), flags);
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    memset(kaddr, 0, sizeof(kaddr));
+    uint32_t klen = 0U;
+    bool want_addr = (user_addr != 0 && user_addrlen != 0);
+    if (want_addr) {
+        if (copy_from_user(&klen, user_addrlen, sizeof(klen)) < 0) { return -EFAULT; }
+        if (klen > SYSCALL_SOCKADDR_MAX) { klen = SYSCALL_SOCKADDR_MAX; }
+    }
+
+    uint32_t out_len = klen;
+    int newfd = net_sock_accept(sched_current_fd_table(), fd,
+                                want_addr ? kaddr : NULL,
+                                want_addr ? &out_len : NULL, flags);
     if (newfd < 0) { return newfd; }
 
-    if (user_addr != 0 && user_addrlen != 0) {
-        uint32_t ulen = 0;
-        if (copy_from_user(&ulen, user_addrlen, sizeof(ulen)) == 0 && ulen >= sizeof(uint16_t)) {
-            struct eagleos_sockaddr_un su;
-            memset(&su, 0, sizeof(su));
-            su.sun_family = EAGLEOS_AF_UNIX;
-            uint32_t actual = (uint32_t)sizeof(uint16_t);
-            size_t to_copy = (ulen < actual) ? ulen : actual;
-            (void)copy_to_user(user_addr, &su, to_copy);
-            (void)copy_to_user(user_addrlen, &actual, sizeof(actual));
-        }
+    if (want_addr && klen > 0U) {
+        uint32_t to_copy = (out_len < klen) ? out_len : klen;
+        if (to_copy > 0U) { (void)copy_to_user(user_addr, kaddr, to_copy); }
+        (void)copy_to_user(user_addrlen, &out_len, sizeof(out_len));
     }
     return newfd;
+}
+
+static int64_t sys_sendto(int fd, uint64_t user_buf, size_t len, uint32_t flags,
+                          uint64_t user_addr, size_t addrlen)
+{
+    if (len > SYSCALL_IO_CHUNK) { len = SYSCALL_IO_CHUNK; }
+    uint8_t *kbuf = NULL;
+    if (len > 0U) {
+        kbuf = (uint8_t *)kmalloc(len);
+        if (kbuf == NULL) { return -ENOMEM; }
+        int rc = copy_from_user(kbuf, user_buf, len);
+        if (rc < 0) { kfree(kbuf); return rc; }
+    }
+
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    const void *addr_ptr = NULL;
+    if (user_addr != 0 && addrlen > 0U) {
+        if (addrlen > SYSCALL_SOCKADDR_MAX) {
+            if (kbuf != NULL) { kfree(kbuf); }
+            return -EINVAL;
+        }
+        int rc = copy_from_user(kaddr, user_addr, addrlen);
+        if (rc < 0) {
+            if (kbuf != NULL) { kfree(kbuf); }
+            return rc;
+        }
+        addr_ptr = kaddr;
+    }
+
+    int64_t sent = net_sock_sendto(sched_current_fd_table(), fd, kbuf, len, flags, addr_ptr, addrlen);
+    if (kbuf != NULL) { kfree(kbuf); }
+    return sent;
+}
+
+static int64_t sys_recvfrom(int fd, uint64_t user_buf, size_t len, uint32_t flags,
+                            uint64_t user_addr, uint64_t user_addrlen)
+{
+    if (len > SYSCALL_IO_CHUNK) { len = SYSCALL_IO_CHUNK; }
+    if (len > 0U && !vmm_check_user_range(sched_current_address_space(), user_buf, len, true)) {
+        return -EFAULT;
+    }
+
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    memset(kaddr, 0, sizeof(kaddr));
+    uint32_t ulen = 0U;
+    bool want_addr = (user_addr != 0 && user_addrlen != 0);
+    if (want_addr) {
+        int rc = copy_from_user(&ulen, user_addrlen, sizeof(ulen));
+        if (rc < 0) { return rc; }
+        if (ulen > SYSCALL_SOCKADDR_MAX) { ulen = SYSCALL_SOCKADDR_MAX; }
+    }
+
+    uint8_t *kbuf = NULL;
+    if (len > 0U) {
+        kbuf = (uint8_t *)kmalloc(len);
+        if (kbuf == NULL) { return -ENOMEM; }
+    }
+
+    uint32_t out_len = ulen;
+    int64_t n = net_sock_recvfrom(sched_current_fd_table(), fd, kbuf, len, flags,
+                                  want_addr ? kaddr : NULL,
+                                  want_addr ? &out_len : NULL);
+    if (n > 0 && kbuf != NULL) {
+        int rc = copy_to_user(user_buf, kbuf, (size_t)n);
+        if (rc < 0) { kfree(kbuf); return rc; }
+    }
+    if (kbuf != NULL) { kfree(kbuf); }
+
+    if (n >= 0 && want_addr) {
+        uint32_t to_copy = (out_len < ulen) ? out_len : ulen;
+        if (to_copy > 0U) {
+            int rc = copy_to_user(user_addr, kaddr, to_copy);
+            if (rc < 0) { return rc; }
+        }
+        int rc = copy_to_user(user_addrlen, &out_len, sizeof(out_len));
+        if (rc < 0) { return rc; }
+    }
+    return n;
+}
+
+static int64_t sys_getsockname_common(int fd, uint64_t user_addr, uint64_t user_addrlen, bool peer)
+{
+    if (user_addr == 0 || user_addrlen == 0) { return -EFAULT; }
+    uint32_t ulen = 0U;
+    int rc = copy_from_user(&ulen, user_addrlen, sizeof(ulen));
+    if (rc < 0) { return rc; }
+    if (ulen > SYSCALL_SOCKADDR_MAX) { ulen = SYSCALL_SOCKADDR_MAX; }
+
+    uint8_t kaddr[SYSCALL_SOCKADDR_MAX];
+    memset(kaddr, 0, sizeof(kaddr));
+    uint32_t out_len = ulen;
+    rc = peer ? net_sock_getpeername(sched_current_fd_table(), fd, kaddr, &out_len)
+              : net_sock_getsockname(sched_current_fd_table(), fd, kaddr, &out_len);
+    if (rc < 0) { return rc; }
+
+    uint32_t to_copy = (out_len < ulen) ? out_len : ulen;
+    if (to_copy > 0U) {
+        rc = copy_to_user(user_addr, kaddr, to_copy);
+        if (rc < 0) { return rc; }
+    }
+    return copy_to_user(user_addrlen, &out_len, sizeof(out_len));
+}
+
+static int64_t sys_setsockopt(int fd, int level, int optname, uint64_t user_val, size_t optlen)
+{
+    if (user_val == 0 || optlen == 0U || optlen > 64U) { return -EINVAL; }
+    uint8_t kval[64];
+    int rc = copy_from_user(kval, user_val, optlen);
+    if (rc < 0) { return rc; }
+    return net_sock_setsockopt(sched_current_fd_table(), fd, level, optname, kval, optlen);
+}
+
+static int64_t sys_getsockopt(int fd, int level, int optname, uint64_t user_val, uint64_t user_len)
+{
+    if (user_val == 0 || user_len == 0) { return -EFAULT; }
+    uint32_t ulen = 0U;
+    int rc = copy_from_user(&ulen, user_len, sizeof(ulen));
+    if (rc < 0) { return rc; }
+    if (ulen == 0U || ulen > 64U) { return -EINVAL; }
+
+    uint8_t kval[64];
+    memset(kval, 0, sizeof(kval));
+    uint32_t out_len = ulen;
+    rc = net_sock_getsockopt(sched_current_fd_table(), fd, level, optname, kval, &out_len);
+    if (rc < 0) { return rc; }
+
+    uint32_t to_copy = (out_len < ulen) ? out_len : ulen;
+    if (to_copy > 0U) {
+        rc = copy_to_user(user_val, kval, to_copy);
+        if (rc < 0) { return rc; }
+    }
+    return copy_to_user(user_len, &out_len, sizeof(out_len));
 }
 
 static int64_t sys_socketpair(int domain, int type, int protocol, uint64_t user_fds_ptr)
@@ -706,6 +832,7 @@ static int64_t sys_poll(uint64_t user_fds, size_t nfds, int timeout_ms)
 
     struct vfs_fd_table *table = sched_current_fd_table();
     for (;;) {
+        net_poll();
         int ready = 0;
         for (size_t i = 0; i < nfds; i++) {
             kfds[i].revents = 0;
@@ -883,17 +1010,23 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_GETTID:        ret = (int64_t)sched_current_tid(); break;
         case SYS_FUTEX_WAIT:    ret = sys_futex_wait(a1, (int)a2, a3); break;
         case SYS_FUTEX_WAKE:    ret = sched_futex_wake(a1, (int)a2); break;
-        case SYS_SOCKET:        ret = unix_socket_create(sched_current_fd_table(), (int)a1, (int)a2, (int)a3); break;
+        case SYS_SOCKET:        ret = net_sock_create(sched_current_fd_table(), (int)a1, (int)a2, (int)a3); break;
         case SYS_BIND:          ret = sys_bind((int)a1, a2, (size_t)a3); break;
-        case SYS_LISTEN:        ret = unix_socket_listen(sched_current_fd_table(), (int)a1, (int)a2); break;
+        case SYS_LISTEN:        ret = net_sock_listen(sched_current_fd_table(), (int)a1, (int)a2); break;
         case SYS_ACCEPT:        ret = sys_accept((int)a1, a2, a3, (uint32_t)a4); break;
         case SYS_CONNECT:       ret = sys_connect((int)a1, a2, (size_t)a3); break;
         case SYS_SOCKETPAIR:    ret = sys_socketpair((int)a1, (int)a2, (int)a3, a4); break;
-        case SYS_SHUTDOWN:      ret = unix_socket_shutdown(sched_current_fd_table(), (int)a1, (int)a2); break;
+        case SYS_SHUTDOWN:      ret = net_sock_shutdown(sched_current_fd_table(), (int)a1, (int)a2); break;
         case SYS_POLL:          ret = sys_poll(a1, (size_t)a2, (int)a3); break;
         case SYS_NET_INFO:      ret = sys_net_info((uint32_t)a1, a2); break;
         case SYS_NET_CONFIG:    ret = sys_net_config(a1); break;
         case SYS_NET_PING:      ret = sys_net_ping(a1); break;
+        case SYS_SENDTO:        ret = sys_sendto((int)a1, a2, (size_t)a3, (uint32_t)a4, a5, (size_t)a6); break;
+        case SYS_RECVFROM:      ret = sys_recvfrom((int)a1, a2, (size_t)a3, (uint32_t)a4, a5, a6); break;
+        case SYS_GETSOCKNAME:   ret = sys_getsockname_common((int)a1, a2, a3, false); break;
+        case SYS_GETPEERNAME:   ret = sys_getsockname_common((int)a1, a2, a3, true); break;
+        case SYS_SETSOCKOPT:    ret = sys_setsockopt((int)a1, (int)a2, (int)a3, a4, (size_t)a5); break;
+        case SYS_GETSOCKOPT:    ret = sys_getsockopt((int)a1, (int)a2, (int)a3, a4, a5); break;
         default:                ret = -ENOSYS; break;
     }
 

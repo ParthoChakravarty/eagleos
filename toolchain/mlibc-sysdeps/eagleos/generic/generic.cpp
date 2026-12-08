@@ -644,19 +644,137 @@ int sys_shutdown(int sockfd, int how) {
     return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
-ssize_t sys_sendto(int fd, const void *buffer, size_t size, int, const struct sockaddr *, socklen_t, ssize_t *length) {
-    int64_t rc = raw_syscall3(SYS_WRITE, static_cast<uint64_t>(fd),
-                              reinterpret_cast<uint64_t>(buffer), size);
+ssize_t sys_sendto(int fd, const void *buffer, size_t size, int flags,
+                   const struct sockaddr *sock_addr, socklen_t addr_length, ssize_t *length) {
+    int64_t rc = raw_syscall6(SYS_SENDTO,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(buffer),
+                              static_cast<uint64_t>(size),
+                              static_cast<uint64_t>(static_cast<uint32_t>(flags)),
+                              reinterpret_cast<uint64_t>(sock_addr),
+                              static_cast<uint64_t>(addr_length));
     if (rc < 0) return static_cast<ssize_t>(-rc);
-    *length = static_cast<ssize_t>(rc);
+    if (length) *length = static_cast<ssize_t>(rc);
     return 0;
 }
 
-ssize_t sys_recvfrom(int fd, void *buffer, size_t size, int, struct sockaddr *, socklen_t *, ssize_t *length) {
-    int64_t rc = raw_syscall3(SYS_READ, static_cast<uint64_t>(fd),
-                              reinterpret_cast<uint64_t>(buffer), size);
+ssize_t sys_recvfrom(int fd, void *buffer, size_t size, int flags,
+                     struct sockaddr *sock_addr, socklen_t *addr_length, ssize_t *length) {
+    uint32_t alen = (sock_addr && addr_length) ? static_cast<uint32_t>(*addr_length) : 0U;
+    int64_t rc = raw_syscall6(SYS_RECVFROM,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(buffer),
+                              static_cast<uint64_t>(size),
+                              static_cast<uint64_t>(static_cast<uint32_t>(flags)),
+                              reinterpret_cast<uint64_t>(sock_addr),
+                              reinterpret_cast<uint64_t>((sock_addr && addr_length) ? &alen : nullptr));
     if (rc < 0) return static_cast<ssize_t>(-rc);
-    *length = static_cast<ssize_t>(rc);
+    if (sock_addr && addr_length) *addr_length = static_cast<socklen_t>(alen);
+    if (length) *length = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+int sys_msg_send(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
+    if (!hdr) return EINVAL;
+    if (hdr->msg_iovlen == 0) {
+        return static_cast<int>(sys_sendto(fd, nullptr, 0, flags,
+            static_cast<const struct sockaddr *>(hdr->msg_name), hdr->msg_namelen, length));
+    }
+    if (hdr->msg_iovlen == 1) {
+        return static_cast<int>(sys_sendto(fd, hdr->msg_iov[0].iov_base, hdr->msg_iov[0].iov_len, flags,
+            static_cast<const struct sockaddr *>(hdr->msg_name), hdr->msg_namelen, length));
+    }
+    uint8_t tmp[4096];
+    size_t total = 0;
+    for (int i = 0; i < hdr->msg_iovlen; i++) {
+        if (total + hdr->msg_iov[i].iov_len > sizeof(tmp)) return EMSGSIZE;
+        memcpy(tmp + total, hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len);
+        total += hdr->msg_iov[i].iov_len;
+    }
+    return static_cast<int>(sys_sendto(fd, tmp, total, flags,
+        static_cast<const struct sockaddr *>(hdr->msg_name), hdr->msg_namelen, length));
+}
+
+int sys_msg_recv(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
+    if (!hdr) return EINVAL;
+    socklen_t alen = hdr->msg_namelen;
+    if (hdr->msg_iovlen == 1) {
+        int err = static_cast<int>(sys_recvfrom(fd, hdr->msg_iov[0].iov_base, hdr->msg_iov[0].iov_len, flags,
+            static_cast<struct sockaddr *>(hdr->msg_name), hdr->msg_name ? &alen : nullptr, length));
+        if (err == 0 && hdr->msg_name) hdr->msg_namelen = alen;
+        return err;
+    }
+    uint8_t tmp[4096];
+    size_t cap = 0;
+    for (int i = 0; i < hdr->msg_iovlen; i++) cap += hdr->msg_iov[i].iov_len;
+    if (cap > sizeof(tmp)) cap = sizeof(tmp);
+    ssize_t got = 0;
+    int err = static_cast<int>(sys_recvfrom(fd, tmp, cap, flags,
+        static_cast<struct sockaddr *>(hdr->msg_name), hdr->msg_name ? &alen : nullptr, &got));
+    if (err != 0) return err;
+    if (hdr->msg_name) hdr->msg_namelen = alen;
+    size_t off = 0;
+    for (int i = 0; i < hdr->msg_iovlen && off < static_cast<size_t>(got); i++) {
+        size_t chunk = hdr->msg_iov[i].iov_len;
+        if (chunk > static_cast<size_t>(got) - off) chunk = static_cast<size_t>(got) - off;
+        memcpy(hdr->msg_iov[i].iov_base, tmp + off, chunk);
+        off += chunk;
+    }
+    if (length) *length = got;
+    return 0;
+}
+
+int sys_sockname(int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length) {
+    uint32_t alen = static_cast<uint32_t>(max_addr_length);
+    int64_t rc = raw_syscall3(SYS_GETSOCKNAME,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(addr_ptr),
+                              reinterpret_cast<uint64_t>(&alen));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (actual_length) *actual_length = static_cast<socklen_t>(alen);
+    return 0;
+}
+
+int sys_peername(int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length) {
+    uint32_t alen = static_cast<uint32_t>(max_addr_length);
+    int64_t rc = raw_syscall3(SYS_GETPEERNAME,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(addr_ptr),
+                              reinterpret_cast<uint64_t>(&alen));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (actual_length) *actual_length = static_cast<socklen_t>(alen);
+    return 0;
+}
+
+int sys_setsockopt(int fd, int layer, int number, const void *buffer, socklen_t size) {
+    int64_t rc = raw_syscall6(SYS_SETSOCKOPT,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              static_cast<uint64_t>(static_cast<int64_t>(layer)),
+                              static_cast<uint64_t>(static_cast<int64_t>(number)),
+                              reinterpret_cast<uint64_t>(buffer),
+                              static_cast<uint64_t>(size),
+                              0ULL);
+    if (rc < 0) {
+        errno = static_cast<int>(-rc);
+        return -1;
+    }
+    return 0;
+}
+
+int sys_getsockopt(int fd, int layer, int number, void *__restrict buffer, socklen_t *__restrict size) {
+    uint32_t ulen = size ? static_cast<uint32_t>(*size) : 0U;
+    int64_t rc = raw_syscall6(SYS_GETSOCKOPT,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              static_cast<uint64_t>(static_cast<int64_t>(layer)),
+                              static_cast<uint64_t>(static_cast<int64_t>(number)),
+                              reinterpret_cast<uint64_t>(buffer),
+                              reinterpret_cast<uint64_t>(&ulen),
+                              0ULL);
+    if (rc < 0) {
+        errno = static_cast<int>(-rc);
+        return -1;
+    }
+    if (size) *size = static_cast<socklen_t>(ulen);
     return 0;
 }
 
