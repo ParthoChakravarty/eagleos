@@ -1,5 +1,7 @@
 #include <eagleos/syscall.h>
 #include <eagleos/console.h>
+#include <eagleos/devfs.h>
+#include <eagleos/framebuffer.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
 #include <eagleos/gdt.h>
@@ -360,10 +362,32 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
     struct vfs_fd_table *table = sched_current_fd_table();
     if (table == NULL || fd < 0 || (size_t)fd >= VFS_MAX_FDS) { return -EBADF; }
 
-    /* Verify fd refers to a character device (console TTY). */
     struct vfs_file *f = table->entries[fd];
     if (f == NULL) { return -EBADF; }
     if (f->node == NULL || f->node->type != VFS_TYPE_CHARDEV) { return -ENOTTY; }
+
+    /* /dev/fb0 framebuffer ioctls */
+    if (devfs_is_fb_node(f->node)) {
+        switch (req) {
+            case EAGLEOS_FBIOGET_INFO: {
+                struct eagleos_fb_info info;
+                if (!framebuffer_get_info(&info)) { return -ENODEV; }
+                return copy_to_user(user_arg, &info, sizeof(info));
+            }
+            case EAGLEOS_FBIOSET_MODE: {
+                uint32_t mode = 0U;
+                int rc = copy_from_user(&mode, user_arg, sizeof(mode));
+                if (rc < 0) { return rc; }
+                console_set_graphics_mode(mode != 0U, sched_current_pid());
+                return 0;
+            }
+            default:
+                return -ENOTTY;
+        }
+    }
+
+    /* Console TTY ioctls */
+    if (f->node != console_get_vnode()) { return -ENOTTY; }
 
     switch (req) {
         case EAGLEOS_TCGETS: {
@@ -476,8 +500,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.10.1", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.10.1 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.11.0-11.1", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.11.0-11.1 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -862,7 +886,9 @@ static int64_t sys_poll(uint64_t user_fds, size_t nfds, int timeout_ms)
             return -EINTR;
         }
 
-        sched_yield();
+        uint64_t next_tick = timer_get_ticks() + 1ULL;
+        if (timeout_ms > 0 && deadline < next_tick) { next_tick = deadline; }
+        sched_wait_console_timeout(next_tick, true);
     }
 }
 

@@ -2,6 +2,7 @@
 #include <eagleos/framebuffer.h>
 #include <eagleos/heap.h>
 #include <eagleos/string.h>
+#include <eagleos/vmm.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +17,10 @@ struct framebuffer_state {
     uint64_t width;
     uint64_t height;
     uint64_t pitch_pixels;
+    uint64_t pitch_bytes;
+    uint64_t vram_virt;
+    uint64_t vram_phys;
+    uint32_t bpp;
 
     uint8_t red_mask_size;
     uint8_t red_mask_shift;
@@ -331,6 +336,10 @@ bool framebuffer_init(struct limine_framebuffer *fb)
     fb_state.width = fb->width;
     fb_state.height = fb->height;
     fb_state.pitch_pixels = fb->pitch / 4;
+    fb_state.pitch_bytes = fb->pitch;
+    fb_state.vram_virt = (uint64_t)(uintptr_t)fb->address;
+    fb_state.vram_phys = 0ULL;
+    fb_state.bpp = fb->bpp;
 
     fb_state.red_mask_size = fb->red_mask_size;
     fb_state.red_mask_shift = fb->red_mask_shift;
@@ -787,4 +796,47 @@ uint32_t framebuffer_font_width(void)
 uint32_t framebuffer_font_height(void)
 {
     return CONSOLE_FONT_HEIGHT;
+}
+
+
+uint64_t framebuffer_get_phys_base(void)
+{
+    if (!fb_state.initialized) { return 0ULL; }
+    if (fb_state.vram_phys == 0ULL && vmm_is_initialized()) {
+        uint64_t phys = 0ULL;
+        if (vmm_translate(vmm_kernel_space(), fb_state.vram_virt, &phys)) {
+            fb_state.vram_phys = phys;
+        }
+    }
+    return fb_state.vram_phys;
+}
+
+uint64_t framebuffer_get_size_bytes(void)
+{
+    if (!fb_state.initialized) { return 0ULL; }
+    return fb_state.pitch_bytes * fb_state.height;
+}
+
+bool framebuffer_get_info(struct eagleos_fb_info *out)
+{
+    if (!fb_state.initialized || out == NULL) { return false; }
+    memset(out, 0, sizeof(*out));
+    out->width       = (uint32_t)fb_state.width;
+    out->height      = (uint32_t)fb_state.height;
+    out->pitch       = (uint32_t)fb_state.pitch_bytes;
+    out->bpp         = fb_state.bpp;
+    out->size        = (uint32_t)(fb_state.pitch_bytes * fb_state.height);
+    out->red_shift   = fb_state.red_mask_shift;
+    out->red_size    = fb_state.red_mask_size;
+    out->green_shift = fb_state.green_mask_shift;
+    out->green_size  = fb_state.green_mask_size;
+    out->blue_shift  = fb_state.blue_mask_shift;
+    out->blue_size   = fb_state.blue_mask_size;
+    return true;
+}
+
+void framebuffer_refresh_from_backbuffer(void)
+{
+    if (!fb_state.initialized || fb_state.backbuf == NULL) { return; }
+    blit_rect_to_vram(0ULL, 0ULL, fb_state.width, fb_state.height);
 }

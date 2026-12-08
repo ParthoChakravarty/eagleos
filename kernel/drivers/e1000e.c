@@ -144,9 +144,10 @@ static bool e1000e_verbose = false;
 
 static void e1000e_log(const char *msg)
 {
-    serial_write(msg);
     if (e1000e_verbose) {
         console_write(msg);
+    } else {
+        serial_write(msg);
     }
 }
 
@@ -473,7 +474,7 @@ bool e1000e_init(bool verbose)
         memcpy(mac, fallback, 6U);
     }
 
-    /* 2. Intel PCH-safe quiesce + MAC reset (follows ich8lan sequence). */
+    /* 2. Intel PCH-safe quiesce + MAC reset (ich8lan sequence). */
     e1000e_log("  [e1000e] Quiescing DMA and resetting MAC...\n");
     mmio_write32(mmio, E1000_REG_IMC, 0xFFFFFFFFU);
     mmio_write32(mmio, E1000_REG_RCTL, 0U);

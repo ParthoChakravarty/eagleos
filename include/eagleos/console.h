@@ -11,6 +11,9 @@
 bool console_init(void);
 void console_set_keyboard_available(bool available);
 void console_force_unlock(void);
+void console_set_graphics_mode(bool enabled, uint32_t owner_pid);
+bool console_is_graphics_mode(void);
+void console_on_process_exit(uint32_t pid);
 
 void console_putc(char c);
 void console_write(const char *text);

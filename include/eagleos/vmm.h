@@ -15,6 +15,7 @@
 #define VMM_FLAG_CACHE_DISABLE (1ULL << 4)
 #define VMM_FLAG_COW           (1ULL << 9)
 #define VMM_FLAG_SHARED        (1ULL << 10)
+#define VMM_FLAG_DEVICE        (1ULL << 11)
 #define VMM_FLAG_NO_EXECUTE    (1ULL << 63)
 
 struct vmm_address_space {

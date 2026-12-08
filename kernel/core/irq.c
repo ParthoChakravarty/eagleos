@@ -3,6 +3,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/idt.h>
 #include <eagleos/keyboard.h>
+#include <eagleos/mouse.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
 #include <eagleos/sched.h>
@@ -65,6 +66,8 @@ void irq_dispatch(uint64_t vector)
         keyboard_handle_irq();
     } else if (vector == IRQ_COM1_VECTOR) {
         serial_handle_irq();
+    } else if (vector == IRQ_MOUSE_VECTOR) {
+        mouse_handle_irq();
     } else if (!apic_mode) {
         /* Unhandled legacy PIC lines are disabled so they cannot storm the CPU. */
         pic_mask(irq);

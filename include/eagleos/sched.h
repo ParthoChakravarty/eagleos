@@ -89,6 +89,7 @@ bool sched_has_ready_work(void);
 void sched_yield(void);
 void sched_sleep_ms(uint64_t milliseconds);
 void sched_wait_console(void);
+void sched_wait_console_timeout(uint64_t deadline_tick, bool has_deadline);
 void sched_wake_console(void);
 void sched_on_tick(void);
 void sched_reap_zombies(void);

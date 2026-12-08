@@ -31,6 +31,7 @@ SOURCES := \
     kernel/drivers/ioapic.c \
     kernel/drivers/keyboard.c \
     kernel/drivers/lapic.c \
+    kernel/drivers/mouse.c \
     kernel/drivers/pci.c \
     kernel/drivers/pic.c \
     kernel/drivers/rtc.c \
@@ -109,7 +110,8 @@ USER_BINS := \
     $(USER_BUILD)/bin/ifconfig \
     $(USER_BUILD)/bin/ping \
     $(USER_BUILD)/bin/abitest \
-    $(USER_BUILD)/bin/faulttest
+    $(USER_BUILD)/bin/faulttest \
+    $(USER_BUILD)/bin/fbdemo
 
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
 
@@ -250,7 +252,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.10.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.11.0-11.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed

@@ -1,4 +1,5 @@
 #include <eagleos/keyboard.h>
+#include <eagleos/mouse.h>
 #include <eagleos/ioapic.h>
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
@@ -6,6 +7,7 @@
 #include <eagleos/console.h>
 #include <eagleos/sched.h>
 #include <eagleos/spinlock.h>
+#include <eagleos/timer.h>
 
 #include <stdint.h>
 #include <stddef.h>
@@ -24,10 +26,12 @@
 
 #define TIMEOUT              100000U
 #define KEYBOARD_BUFFER_SIZE 128U
+#define RAW_EVENT_BUF_SIZE   128U
 
-static spinlock_t keyboard_lock = SPINLOCK_INIT;
+static spinlock_t ps2_lock = SPINLOCK_INIT;
 static bool shift_pressed = false;
 static bool ctrl_pressed = false;
+static bool alt_pressed = false;
 static bool caps_lock = false;
 static bool caps_down = false;
 static bool extended_code = false;
@@ -36,6 +40,10 @@ static uint8_t pause_bytes = 0;
 static volatile char rx_buffer[KEYBOARD_BUFFER_SIZE];
 static volatile uint8_t rx_head = 0;
 static volatile uint8_t rx_tail = 0;
+
+static struct eagleos_key_event raw_buffer[RAW_EVENT_BUF_SIZE];
+static volatile uint8_t raw_head = 0;
+static volatile uint8_t raw_tail = 0;
 
 static inline void outb(uint16_t port, uint8_t value)
 {
@@ -139,6 +147,32 @@ static char shift_character(char c)
     }
 }
 
+static uint8_t current_modifiers(void)
+{
+    uint8_t m = 0U;
+    if (shift_pressed) { m |= EAGLEOS_MOD_SHIFT; }
+    if (ctrl_pressed)  { m |= EAGLEOS_MOD_CTRL; }
+    if (alt_pressed)   { m |= EAGLEOS_MOD_ALT; }
+    if (caps_lock)     { m |= EAGLEOS_MOD_CAPS; }
+    return m;
+}
+
+static void raw_push(uint16_t scancode, bool pressed, uint32_t codepoint)
+{
+    uint8_t next = (uint8_t)((raw_head + 1U) % RAW_EVENT_BUF_SIZE);
+    if (next == raw_tail) {
+        /* Drop oldest event if ring overflows so newest input stays responsive. */
+        raw_tail = (uint8_t)((raw_tail + 1U) % RAW_EVENT_BUF_SIZE);
+    }
+    struct eagleos_key_event *ev = &raw_buffer[raw_head];
+    ev->scancode = scancode;
+    ev->state = pressed ? EAGLEOS_KEY_STATE_PRESS : EAGLEOS_KEY_STATE_RELEASE;
+    ev->modifiers = current_modifiers();
+    ev->codepoint = codepoint;
+    ev->timestamp_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+    raw_head = next;
+}
+
 static void buffer_push(char c)
 {
     uint8_t next = (uint8_t)((rx_head + 1U) % KEYBOARD_BUFFER_SIZE);
@@ -171,11 +205,19 @@ static bool process_scancode(uint8_t scancode)
 
     bool released = (scancode & 0x80U) != 0;
     uint8_t key = scancode & 0x7FU;
+    bool gfx = console_is_graphics_mode();
 
     if (extended_code) {
         extended_code = false;
-        if (key == 0x1D) { ctrl_pressed = !released; return false; }
-        if (released) { return false; }
+        if (key == 0x1D) { ctrl_pressed = !released; }
+        else if (key == 0x38) { alt_pressed = !released; }
+
+        uint32_t cp = 0U;
+        if (key == 0x1C) { cp = '\n'; }
+        else if (key == 0x35) { cp = '/'; }
+        raw_push((uint16_t)(0x100U | key), !released, cp);
+
+        if (released || gfx) { return true; }
         switch (key) {
             case 0x1C: buffer_push('\n'); return true;
             case 0x35: buffer_push('/'); return true;
@@ -186,66 +228,92 @@ static bool process_scancode(uint8_t scancode)
             case 0x47: buffer_push_str("\x1b[H"); return true;
             case 0x4F: buffer_push_str("\x1b[F"); return true;
             case 0x53: buffer_push_str("\x1b[3~"); return true;
-            default: return false;
+            default: return true;
         }
     }
 
-    if (key == 0x2A || key == 0x36) { shift_pressed = !released; return false; }
-    if (key == 0x1D) { ctrl_pressed = !released; return false; }
-    if (key == 0x3A) {
+    if (key == 0x2A || key == 0x36) { shift_pressed = !released; }
+    else if (key == 0x1D) { ctrl_pressed = !released; }
+    else if (key == 0x38) { alt_pressed = !released; }
+    else if (key == 0x3A) {
         if (released) { caps_down = false; }
         else if (!caps_down) { caps_lock = !caps_lock; caps_down = true; }
-        return false;
     }
-    if (released) { return false; }
 
     char c = keymap[key];
-    if (c == '\0') { return false; }
+    char cooked = c;
+    if (c != '\0') {
+        if (ctrl_pressed && c >= 'a' && c <= 'z') {
+            cooked = (char)(c - 'a' + 1);
+        } else {
+            bool letter = (c >= 'a' && c <= 'z');
+            if (letter) {
+                if (shift_pressed != caps_lock) { cooked = (char)(c - 'a' + 'A'); }
+            } else if (shift_pressed) {
+                cooked = shift_character(c);
+            }
+        }
+    }
 
+    raw_push((uint16_t)key, !released, (uint32_t)(uint8_t)cooked);
+
+    if (released || c == '\0') { return true; }
+
+    /* Always honor Ctrl+C SIGINT emergency escape even in graphics mode. */
     if (ctrl_pressed && c >= 'a' && c <= 'z') {
         char ctrl = (char)(c - 'a' + 1);
         if (console_handle_sig_char(ctrl)) {
             return true;
         }
-        buffer_push(ctrl);
+        if (!gfx) { buffer_push(ctrl); }
         return true;
     }
 
-    bool letter = c >= 'a' && c <= 'z';
-    if (letter) {
-        if (shift_pressed != caps_lock) { c = (char)(c - 'a' + 'A'); }
-    } else if (shift_pressed) {
-        c = shift_character(c);
+    if (!gfx) {
+        buffer_push(cooked);
     }
-
-    buffer_push(c);
     return true;
 }
 
-static bool drain_controller(void)
+static bool drain_controller_locked(void)
 {
     bool got_any = false;
-    for (unsigned int i = 0; i < 32; i++) {
+    for (unsigned int i = 0; i < 64; i++) {
         uint8_t status = inb(PS2_STATUS_PORT);
         if (!(status & PS2_STATUS_OUTPUT)) { break; }
         uint8_t data = inb(PS2_DATA_PORT);
-        if (status & PS2_STATUS_AUX) { continue; }
-        if (process_scancode(data)) { got_any = true; }
+        if (status & PS2_STATUS_AUX) {
+            if (mouse_feed_byte(data)) { got_any = true; }
+        } else {
+            if (process_scancode(data)) { got_any = true; }
+        }
     }
+    return got_any;
+}
+
+bool ps2_drain_shared(void)
+{
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    bool got_any = drain_controller_locked();
+    spinlock_irq_restore(&ps2_lock, flags);
+    if (got_any) { sched_wake_console(); }
     return got_any;
 }
 
 bool keyboard_init(void)
 {
-    spinlock_init(&keyboard_lock);
+    spinlock_init(&ps2_lock);
     shift_pressed = false;
     ctrl_pressed = false;
+    alt_pressed = false;
     caps_lock = false;
     caps_down = false;
     extended_code = false;
     pause_bytes = 0;
     rx_head = 0;
     rx_tail = 0;
+    raw_head = 0;
+    raw_tail = 0;
 
     if (!controller_command(0xAD) || !controller_command(0xA7)) { return false; }
     flush_output_buffer();
@@ -274,27 +342,47 @@ bool keyboard_init(void)
 
 void keyboard_handle_irq(void)
 {
-    uint64_t flags = spinlock_irq_save(&keyboard_lock);
-    bool got_any = drain_controller();
-    spinlock_irq_restore(&keyboard_lock, flags);
-    if (got_any) { sched_wake_console(); }
+    (void)ps2_drain_shared();
 }
 
 bool keyboard_poll(char *character)
 {
     if (character == NULL) { return false; }
-    uint64_t flags = spinlock_irq_save(&keyboard_lock);
-    if (rx_head == rx_tail) { (void)drain_controller(); }
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    if (rx_head == rx_tail) { (void)drain_controller_locked(); }
     bool available = buffer_pop(character);
-    spinlock_irq_restore(&keyboard_lock, flags);
+    spinlock_irq_restore(&ps2_lock, flags);
     return available;
 }
 
 bool keyboard_has_data(void)
 {
-    uint64_t flags = spinlock_irq_save(&keyboard_lock);
-    if (rx_head == rx_tail) { (void)drain_controller(); }
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    if (rx_head == rx_tail) { (void)drain_controller_locked(); }
     bool avail = (rx_head != rx_tail);
-    spinlock_irq_restore(&keyboard_lock, flags);
+    spinlock_irq_restore(&ps2_lock, flags);
     return avail;
+}
+
+bool keyboard_has_raw_events(void)
+{
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    if (raw_head == raw_tail) { (void)drain_controller_locked(); }
+    bool avail = (raw_head != raw_tail);
+    spinlock_irq_restore(&ps2_lock, flags);
+    return avail;
+}
+
+size_t keyboard_read_raw_events(struct eagleos_key_event *out, size_t max_events)
+{
+    if (out == NULL || max_events == 0U) { return 0U; }
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    if (raw_head == raw_tail) { (void)drain_controller_locked(); }
+    size_t count = 0U;
+    while (count < max_events && raw_head != raw_tail) {
+        out[count++] = raw_buffer[raw_tail];
+        raw_tail = (uint8_t)((raw_tail + 1U) % RAW_EVENT_BUF_SIZE);
+    }
+    spinlock_irq_restore(&ps2_lock, flags);
+    return count;
 }

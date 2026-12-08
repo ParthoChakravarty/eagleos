@@ -54,6 +54,8 @@ static uint32_t bg_color = DEFAULT_BG_COLOR;
 static bool bold_attr = false;
 
 static bool initialized = false;
+static bool graphics_mode = false;
+static uint32_t graphics_owner_pid = 0U;
 static bool keyboard_available = false;
 static bool cursor_drawn = false;
 
@@ -129,7 +131,7 @@ static void console_newline_locked(void)
 
 static void console_clear_locked(void)
 {
-    if (!initialized) { return; }
+    if (!initialized || graphics_mode) { return; }
     cursor_drawn = false;
     framebuffer_clear(DEFAULT_BG_COLOR);
     cursor_col = 0;
@@ -254,7 +256,7 @@ static void console_putc_locked(char c)
 {
     uint8_t byte = (uint8_t)c;
 
-    if (!initialized) {
+    if (!initialized || graphics_mode) {
         serial_putc(c);
         return;
     }
@@ -411,7 +413,52 @@ bool console_init(void)
 }
 
 void console_set_keyboard_available(bool available) { keyboard_available = available; }
-void console_force_unlock(void) { spinlock_init(&console_lock); }
+void console_force_unlock(void)
+{
+    spinlock_init(&console_lock);
+    if (graphics_mode) {
+        graphics_mode = false;
+        graphics_owner_pid = 0U;
+        framebuffer_refresh_from_backbuffer();
+    }
+}
+
+void console_set_graphics_mode(bool enabled, uint32_t owner_pid)
+{
+    uint64_t flags = spinlock_irq_save(&console_lock);
+    bool was = graphics_mode;
+    graphics_mode = enabled;
+    graphics_owner_pid = enabled ? owner_pid : 0U;
+    if (was && !enabled) {
+        if (framebuffer_has_backbuffer()) {
+            framebuffer_refresh_from_backbuffer();
+        } else {
+            console_clear_locked();
+        }
+    }
+    spinlock_irq_restore(&console_lock, flags);
+}
+
+bool console_is_graphics_mode(void)
+{
+    return __atomic_load_n(&graphics_mode, __ATOMIC_ACQUIRE);
+}
+
+void console_on_process_exit(uint32_t pid)
+{
+    if (pid == 0U) { return; }
+    uint64_t flags = spinlock_irq_save(&console_lock);
+    if (graphics_mode && graphics_owner_pid == pid) {
+        graphics_mode = false;
+        graphics_owner_pid = 0U;
+        if (framebuffer_has_backbuffer()) {
+            framebuffer_refresh_from_backbuffer();
+        } else {
+            console_clear_locked();
+        }
+    }
+    spinlock_irq_restore(&console_lock, flags);
+}
 
 void console_putc(char c)
 {

@@ -277,8 +277,10 @@ bool vmm_clone_address_space_cow(
                                   ((uint64_t)pd_i << 21) |
                                   ((uint64_t)pt_i << 12);
 
-                    /* Mark private writable pages read-only + CoW; keep MAP_SHARED pages writable in both. */
-                    if ((pte & VMM_FLAG_WRITABLE) != 0 && (pte & VMM_FLAG_SHARED) == 0) {
+                    bool is_device = (pte & VMM_FLAG_DEVICE) != 0;
+
+                    /* Mark private writable pages read-only + CoW; keep MAP_SHARED/DEVICE writable. */
+                    if (!is_device && (pte & VMM_FLAG_WRITABLE) != 0 && (pte & VMM_FLAG_SHARED) == 0) {
                         pte = (pte & ~VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
                         src_pt[pt_i] = pte;
                         if (src_active) {
@@ -286,7 +288,7 @@ bool vmm_clone_address_space_cow(
                         }
                     }
 
-                    if (!pmm_ref_phys(phys)) {
+                    if (!is_device && !pmm_ref_phys(phys)) {
                         spinlock_irq_restore(&src_space->lock, irq);
                         (void)vmm_destroy_address_space(dst_space, true);
                         return false;
@@ -296,8 +298,10 @@ bool vmm_clone_address_space_cow(
                     uint64_t *dst_pd = (dst_pdpt != NULL) ? get_or_create_table(dst_pdpt, pdpt_i, true) : NULL;
                     uint64_t *dst_pt = (dst_pd != NULL) ? get_or_create_table(dst_pd, pd_i, true) : NULL;
                     if (dst_pt == NULL) {
-                        void *pv = pmm_phys_to_virt(phys);
-                        if (pv != NULL) { (void)pmm_free_page(pv); }
+                        if (!is_device) {
+                            void *pv = pmm_phys_to_virt(phys);
+                            if (pv != NULL) { (void)pmm_free_page(pv); }
+                        }
                         spinlock_irq_restore(&src_space->lock, irq);
                         (void)vmm_destroy_address_space(dst_space, true);
                         return false;
@@ -436,7 +440,7 @@ bool vmm_destroy_address_space(struct vmm_address_space *space, bool free_user_p
                 if (free_user_pages) {
                     for (size_t pt_i = 0; pt_i < 512U; pt_i++) {
                         uint64_t pte = pt[pt_i];
-                        if ((pte & VMM_FLAG_PRESENT) != 0) {
+                        if ((pte & VMM_FLAG_PRESENT) != 0 && (pte & VMM_FLAG_DEVICE) == 0) {
                             void *leaf = pmm_phys_to_virt(pte & VMM_ADDR_MASK);
                             if (leaf != NULL) {
                                 (void)pmm_free_page(leaf);
@@ -587,7 +591,7 @@ bool vmm_unmap_page_in(
     }
 
     if (phys_out != NULL) {
-        *phys_out = pte & VMM_ADDR_MASK;
+        *phys_out = ((pte & VMM_FLAG_DEVICE) != 0) ? 0ULL : (pte & VMM_ADDR_MASK);
     }
 
     pt[pt_i] = 0;

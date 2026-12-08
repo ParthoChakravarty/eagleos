@@ -16,6 +16,7 @@
 #include <eagleos/ioapic.h>
 #include <eagleos/irq.h>
 #include <eagleos/keyboard.h>
+#include <eagleos/mouse.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
 #include <eagleos/pci.h>
@@ -37,7 +38,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.10.1"
+#define EAGLEOS_VERSION "0.11.0-11.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -101,9 +102,11 @@ static bool cmdline_has_token(const char *cmd, const char *tok)
 
 static void boot_log(const char *msg)
 {
-    serial_write(msg);
+    /* console_write() already echoes to COM1 serial; avoid duplicating lines on serial. */
     if (boot_verbose) {
         console_write(msg);
+    } else {
+        serial_write(msg);
     }
 }
 
@@ -206,7 +209,7 @@ void kmain(void)
             struct vfs_node *dev_root = devfs_create_root();
             if (dev_root != NULL && vfs_mount("/dev", dev_root, "devfs", "none") == 0) {
                 vfs_node_unref(dev_root);
-                boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/null, /dev/zero).\n");
+                boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/fb0, /dev/input/*, /dev/null, /dev/zero).\n");
             }
         }
     }
@@ -303,11 +306,16 @@ void kmain(void)
     (void)rtc_init();
     boot_log("[OK] CMOS RTC wall-clock initialized.\n");
 
-    boot_log("[..] Initializing PS/2 keyboard...\n");
+    boot_log("[..] Initializing PS/2 keyboard & mouse...\n");
     bool keyboard_ready = keyboard_init();
     console_set_keyboard_available(keyboard_ready);
     boot_log(keyboard_ready ? "[OK] PS/2 keyboard IRQ1 initialized.\n"
-                                : "[WARN] PS/2 keyboard unavailable; serial input remains enabled.\n");
+                            : "[WARN] PS/2 keyboard unavailable; serial input remains enabled.\n");
+    bool mouse_ready = mouse_init();
+    boot_log(mouse_ready ? (mouse_has_scroll_wheel()
+                                ? "[OK] PS/2 IntelliMouse IRQ12 online (scroll wheel).\n"
+                                : "[OK] PS/2 mouse IRQ12 online.\n")
+                         : "[WARN] PS/2 mouse unavailable.\n");
 
     if (serial_is_present()) {
         serial_enable_irq();

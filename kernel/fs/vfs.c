@@ -1190,7 +1190,18 @@ int64_t vfs_read(struct vfs_fd_table *table, int fd, void *buf, size_t count)
 
     uint64_t irq = spinlock_irq_save(&file->lock);
     uint64_t off = file->offset;
+    uint32_t fl = file->flags;
     spinlock_irq_restore(&file->lock, irq);
+
+    if ((fl & VFS_O_NONBLOCK) != 0U &&
+        file->node->type == VFS_TYPE_CHARDEV &&
+        file->node->ops->poll != NULL) {
+        int rev = file->node->ops->poll(file->node, 0x0001U);
+        if ((rev & (0x0001 | 0x0010 | 0x0008)) == 0) {
+            vfs_file_unref(file);
+            return -EAGAIN;
+        }
+    }
 
     int64_t n = file->node->ops->read(file->node, off, buf, count);
     if (n > 0) {

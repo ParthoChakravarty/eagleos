@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.10.0 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+/* Native EagleOS v0.11.0 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
 #define SYS_EXIT          0ULL
 #define SYS_READ          1ULL
 #define SYS_WRITE         2ULL
@@ -339,6 +339,56 @@ struct eagleos_ping_req {
     uint16_t reply_bytes; /* Out: ICMP bytes received */
     uint8_t reply_ttl;    /* Out: IPv4 TTL of reply */
     uint8_t pad;
+};
+
+
+/* Phase 11.1 Framebuffer (/dev/fb0) ioctls & metadata ABI */
+#define EAGLEOS_FBIOGET_INFO 0x4601U
+#define EAGLEOS_FBIOSET_MODE 0x4602U /* arg: uint32_t (0 = text console, 1 = graphics) */
+
+struct eagleos_fb_info {
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;          /* bytes per scanline */
+    uint32_t bpp;            /* bits per pixel (32) */
+    uint32_t size;           /* total framebuffer bytes (pitch * height) */
+    uint8_t  red_shift;
+    uint8_t  red_size;
+    uint8_t  green_shift;
+    uint8_t  green_size;
+    uint8_t  blue_shift;
+    uint8_t  blue_size;
+    uint16_t reserved;
+};
+
+/* Phase 11.1 Raw Input (/dev/input/mouse0 & /dev/input/kbd0) ABI */
+#define EAGLEOS_MOUSE_BTN_LEFT   (1U << 0)
+#define EAGLEOS_MOUSE_BTN_RIGHT  (1U << 1)
+#define EAGLEOS_MOUSE_BTN_MIDDLE (1U << 2)
+
+struct eagleos_mouse_event {
+    int16_t  dx;             /* relative X (+right) */
+    int16_t  dy;             /* relative Y (+down, screen coordinates) */
+    int8_t   dz;             /* scroll wheel delta (+up, -down) */
+    uint8_t  buttons;        /* bit0=left, bit1=right, bit2=middle */
+    uint16_t reserved;
+    uint64_t timestamp_ms;
+};
+
+#define EAGLEOS_KEY_STATE_RELEASE 0U
+#define EAGLEOS_KEY_STATE_PRESS   1U
+
+#define EAGLEOS_MOD_SHIFT (1U << 0)
+#define EAGLEOS_MOD_CTRL  (1U << 1)
+#define EAGLEOS_MOD_ALT   (1U << 2)
+#define EAGLEOS_MOD_CAPS  (1U << 3)
+
+struct eagleos_key_event {
+    uint16_t scancode;       /* PS/2 Set 1 scancode (0x100 | code for E0 extended) */
+    uint8_t  state;          /* EAGLEOS_KEY_STATE_RELEASE / PRESS */
+    uint8_t  modifiers;      /* EAGLEOS_MOD_* bitmask */
+    uint32_t codepoint;      /* ASCII/Unicode char or 0 for non-printable */
+    uint64_t timestamp_ms;
 };
 
 #ifdef EAGLEOS_KERNEL

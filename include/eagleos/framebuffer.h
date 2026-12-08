@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <limine.h>
+#include <eagleos/syscall.h>
 
 bool framebuffer_init(struct limine_framebuffer *fb);
 bool framebuffer_enable_backbuffer(void);
@@ -41,6 +42,10 @@ uint32_t framebuffer_font_height(void);
 bool framebuffer_is_initialized(void);
 uint64_t framebuffer_get_width(void);
 uint64_t framebuffer_get_height(void);
+uint64_t framebuffer_get_phys_base(void);
+uint64_t framebuffer_get_size_bytes(void);
+bool framebuffer_get_info(struct eagleos_fb_info *out);
+void framebuffer_refresh_from_backbuffer(void);
 
 void framebuffer_scroll_region(
     uint64_t x,

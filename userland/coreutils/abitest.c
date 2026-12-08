@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.10.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.11.0-11.1 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -669,6 +669,64 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 10.3 AF_INET TCP");
     if (!tcp_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.10.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 17. Phase 11.1 /dev/fb0 & /dev/input (FBIOGET_INFO, VRAM mmap+fork, mouse/kbd poll) */
+    bool gfx_ok = false;
+    {
+        int fb = sys_open("/dev/fb0", EAGLEOS_O_RDWR, 0U);
+        int mf = sys_open("/dev/input/mouse0", EAGLEOS_O_RDONLY | EAGLEOS_O_NONBLOCK, 0U);
+        int kf = sys_open("/dev/input/kbd0", EAGLEOS_O_RDONLY | EAGLEOS_O_NONBLOCK, 0U);
+        if (fb >= 0 && mf >= 0 && kf >= 0) {
+            struct eagleos_fb_info fi;
+            memset(&fi, 0, sizeof(fi));
+            bool ok = (sys_ioctl(fb, EAGLEOS_FBIOGET_INFO, &fi) == 0) &&
+                      (fi.width > 0U) && (fi.height > 0U) &&
+                      (fi.bpp == 32U) && (fi.pitch >= fi.width * 4U) &&
+                      (fi.size >= fi.pitch * fi.height);
+
+            /* Verify /dev/fb0 VRAM mmap + fork() safety (VMM_FLAG_DEVICE) */
+            void *vm = ok ? sys_mmap_file(NULL, 4096U,
+                                          EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                          EAGLEOS_MAP_SHARED, fb, 0)
+                          : NULL;
+            ok = ok && (vm != NULL);
+            if (ok) {
+                int cpid = sys_fork();
+                if (cpid == 0) {
+                    volatile uint32_t *p = (volatile uint32_t *)vm;
+                    uint32_t sample = p[0];
+                    (void)sample;
+                    sys_exit(0);
+                } else if (cpid > 0) {
+                    int st = -1;
+                    ok = (sys_waitpid(cpid, &st) == cpid) && (st == 0);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_munmap(vm, 4096U) == 0);
+            }
+
+            /* Verify non-spinning poll() & O_NONBLOCK read on /dev/input/mouse0 + kbd0 */
+            struct eagleos_pollfd ipfds[2] = {
+                { mf, EAGLEOS_POLLIN, 0 },
+                { kf, EAGLEOS_POLLIN, 0 }
+            };
+            ok = ok && (sys_poll(ipfds, 2U, 10) >= 0);
+
+            struct eagleos_mouse_event mev;
+            int64_t mr = sys_read(mf, &mev, sizeof(mev));
+            ok = ok && (mr == -EAGAIN || mr == (int64_t)sizeof(mev));
+
+            gfx_ok = ok;
+        }
+        if (kf >= 0) { (void)sys_close(kf); }
+        if (mf >= 0) { (void)sys_close(mf); }
+        if (fb >= 0) { (void)sys_close(fb); }
+    }
+    println(gfx_ok ? "  [PASS] Phase 11.1 /dev/fb0 & /dev/input (FBIOGET_INFO, VRAM mmap+fork, poll)"
+                   : "  [FAIL] Phase 11.1 /dev/fb0 & /dev/input");
+    if (!gfx_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.11.0-11.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

@@ -1,5 +1,7 @@
 #include <eagleos/sched.h>
 #include <eagleos/console.h>
+#include <eagleos/devfs.h>
+#include <eagleos/framebuffer.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
 #include <eagleos/gdt.h>
@@ -772,6 +774,9 @@ void sched_exit_current(int exit_code)
 
     uint32_t dying_pid = cur->pid;
     uint32_t parent_pid = cur->ppid;
+    if (cur->is_user && dying_pid != 0U) {
+        console_on_process_exit(dying_pid);
+    }
 
     struct vmm_address_space *spaces_to_drop[SCHED_MAX_THREADS];
     struct vfs_fd_table *fds_to_drop[SCHED_MAX_THREADS];
@@ -991,21 +996,40 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
 {
     if (!sched_ready || !threads[current_slot].is_user || len == 0) { return -EINVAL; }
 
-    bool is_anon = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
-    if (!is_anon) {
-        if (fd < 0 || offset < 0 || ((uint64_t)offset & (VMM_PAGE_SIZE - 1ULL)) != 0) {
-            return -EINVAL;
-        }
-        struct vfs_stat st;
-        int src = vfs_fstat(threads[current_slot].fd_table, fd, &st);
-        if (src < 0) { return src; }
-        if (st.st_type != VFS_TYPE_FILE) { return -ENODEV; }
-    }
-
     struct kthread *cur = &threads[current_slot];
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
     if (aligned_len == 0 || aligned_len > (64ULL * 1024ULL * 1024ULL)) {
         return -ENOMEM;
+    }
+
+    bool is_anon = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
+    bool is_fb = false;
+    uint64_t fb_phys_base = 0ULL;
+
+    if (!is_anon) {
+        if (fd < 0 || offset < 0 || ((uint64_t)offset & (VMM_PAGE_SIZE - 1ULL)) != 0) {
+            return -EINVAL;
+        }
+        struct vfs_file *f = vfs_fd_get_file(cur->fd_table, fd);
+        if (f == NULL) { return -EBADF; }
+        bool fb_node = (f->node != NULL) && devfs_is_fb_node(f->node);
+        enum vfs_node_type ntype = (f->node != NULL) ? f->node->type : VFS_TYPE_FILE;
+        vfs_file_put(f);
+
+        if (fb_node) {
+            uint64_t fb_size = framebuffer_get_size_bytes();
+            uint64_t fb_aligned = (fb_size + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+            fb_phys_base = framebuffer_get_phys_base();
+            if (!framebuffer_is_initialized() || fb_phys_base == 0ULL || fb_aligned == 0ULL) {
+                return -ENODEV;
+            }
+            if ((uint64_t)offset > fb_aligned || aligned_len > fb_aligned - (uint64_t)offset) {
+                return -EINVAL;
+            }
+            is_fb = true;
+        } else if (ntype != VFS_TYPE_FILE) {
+            return -ENODEV;
+        }
     }
 
     uint64_t base;
@@ -1017,7 +1041,7 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
         base = addr;
         for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
             uint64_t old_phys = 0;
-            if (vmm_unmap_page_in(cur->addr_space, base + off, &old_phys)) {
+            if (vmm_unmap_page_in(cur->addr_space, base + off, &old_phys) && old_phys != 0ULL) {
                 void *pv = pmm_phys_to_virt(old_phys);
                 if (pv != NULL) { (void)pmm_free_page(pv); }
             }
@@ -1036,12 +1060,29 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
     if ((prot & EAGLEOS_PROT_EXEC) == 0U)  { vmm_flags |= VMM_FLAG_NO_EXECUTE; }
     if ((flags & EAGLEOS_MAP_SHARED) != 0U) { vmm_flags |= VMM_FLAG_SHARED; }
 
+    if (is_fb) {
+        uint64_t fb_flags = vmm_flags | VMM_FLAG_SHARED | VMM_FLAG_DEVICE | VMM_FLAG_WRITE_THROUGH;
+        for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
+            uint64_t phys = fb_phys_base + (uint64_t)offset + off;
+            if (!vmm_map_page_in(cur->addr_space, base + off, phys, fb_flags)) {
+                for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
+                    (void)vmm_unmap_page_in(cur->addr_space, base + u, NULL);
+                }
+                return -ENOMEM;
+            }
+        }
+        if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
+            cur->addr_space->mmap_next = base + aligned_len;
+        }
+        return (int64_t)base;
+    }
+
     for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
         void *page = pmm_alloc_page();
         if (page == NULL) {
             for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
                 uint64_t phys = 0;
-                if (vmm_unmap_page_in(cur->addr_space, base + u, &phys)) {
+                if (vmm_unmap_page_in(cur->addr_space, base + u, &phys) && phys != 0ULL) {
                     (void)pmm_free_page(pmm_phys_to_virt(phys));
                 }
             }
@@ -1059,7 +1100,7 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
             (void)pmm_free_page(page);
             for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
                 uint64_t old_p = 0;
-                if (vmm_unmap_page_in(cur->addr_space, base + u, &old_p)) {
+                if (vmm_unmap_page_in(cur->addr_space, base + u, &old_p) && old_p != 0ULL) {
                     (void)pmm_free_page(pmm_phys_to_virt(old_p));
                 }
             }
@@ -1114,7 +1155,7 @@ int process_munmap(uint64_t addr, size_t len)
 
     for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
         uint64_t phys = 0;
-        if (vmm_unmap_page_in(cur->addr_space, addr + off, &phys)) {
+        if (vmm_unmap_page_in(cur->addr_space, addr + off, &phys) && phys != 0ULL) {
             void *pv = pmm_phys_to_virt(phys);
             if (pv != NULL) { (void)pmm_free_page(pv); }
         }
@@ -1448,19 +1489,28 @@ void sched_sleep_ms(uint64_t milliseconds)
     }
 }
 
-void sched_wait_console(void)
+void sched_wait_console_timeout(uint64_t deadline_tick, bool has_deadline)
 {
     if (!sched_ready) { __asm__ volatile ("sti\n\thlt" ::: "memory"); return; }
 
     uint32_t seq_before = __atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = spinlock_irq_save(&sched_lock);
     if (__atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
-        !sched_has_pending_fatal_signal()) {
+        !sched_has_pending_fatal_signal() &&
+        (!has_deadline || timer_get_ticks() < deadline_tick)) {
         threads[current_slot].waiting_console = true;
+        threads[current_slot].wake_tick = has_deadline ? deadline_tick : 0ULL;
         threads[current_slot].state = KTHREAD_BLOCKED;
         schedule_locked();
+        threads[current_slot].waiting_console = false;
+        threads[current_slot].wake_tick = 0ULL;
     }
     spinlock_irq_restore(&sched_lock, flags);
+}
+
+void sched_wait_console(void)
+{
+    sched_wait_console_timeout(0ULL, false);
 }
 
 void sched_wake_console(void)
@@ -1471,6 +1521,7 @@ void sched_wake_console(void)
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_console) {
             threads[i].waiting_console = false;
+            threads[i].wake_tick = 0ULL;
             threads[i].state = KTHREAD_READY;
         }
     }
@@ -1494,6 +1545,14 @@ void sched_on_tick(void)
                    now >= threads[i].wake_tick) {
             threads[i].waiting_futex = false;
             threads[i].futex_timed_out = true;
+            threads[i].wake_tick = 0ULL;
+            threads[i].state = KTHREAD_READY;
+            woke_any = true;
+        } else if (threads[i].state == KTHREAD_BLOCKED &&
+                   threads[i].waiting_console &&
+                   threads[i].wake_tick != 0ULL &&
+                   now >= threads[i].wake_tick) {
+            threads[i].waiting_console = false;
             threads[i].wake_tick = 0ULL;
             threads[i].state = KTHREAD_READY;
             woke_any = true;
