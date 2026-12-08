@@ -3,6 +3,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/console.h>
 #include <eagleos/sched.h>
 #include <eagleos/spinlock.h>
 
@@ -13,11 +14,14 @@
 #define PS2_DATA_PORT        0x60
 #define PS2_STATUS_PORT      0x64
 #define PS2_COMMAND_PORT     0x64
+
 #define PS2_STATUS_OUTPUT    0x01
 #define PS2_STATUS_INPUT     0x02
 #define PS2_STATUS_AUX       0x20
+
 #define PS2_ACK              0xFA
 #define PS2_RESEND           0xFE
+
 #define TIMEOUT              100000U
 #define KEYBOARD_BUFFER_SIZE 128U
 
@@ -77,18 +81,14 @@ static void flush_output_buffer(void)
 
 static bool controller_command(uint8_t command)
 {
-    if (!wait_input_clear()) {
-        return false;
-    }
+    if (!wait_input_clear()) { return false; }
     outb(PS2_COMMAND_PORT, command);
     return true;
 }
 
 static bool controller_write(uint8_t value)
 {
-    if (!wait_input_clear()) {
-        return false;
-    }
+    if (!wait_input_clear()) { return false; }
     outb(PS2_DATA_PORT, value);
     return true;
 }
@@ -96,19 +96,12 @@ static bool controller_write(uint8_t value)
 static bool keyboard_send(uint8_t command)
 {
     for (unsigned int attempt = 0; attempt < 3; attempt++) {
-        if (!controller_write(command)) {
-            return false;
-        }
-        if (!wait_output_full()) {
+        if (!controller_write(command) || !wait_output_full()) {
             return false;
         }
         uint8_t response = inb(PS2_DATA_PORT);
-        if (response == PS2_ACK) {
-            return true;
-        }
-        if (response != PS2_RESEND) {
-            return false;
-        }
+        if (response == PS2_ACK) { return true; }
+        if (response != PS2_RESEND) { return false; }
     }
     return false;
 }
@@ -164,9 +157,7 @@ static void buffer_push_str(const char *s)
 
 static bool buffer_pop(char *character)
 {
-    if (rx_head == rx_tail) {
-        return false;
-    }
+    if (rx_head == rx_tail) { return false; }
     *character = rx_buffer[rx_tail];
     rx_tail = (uint8_t)((rx_tail + 1U) % KEYBOARD_BUFFER_SIZE);
     return true;
@@ -174,32 +165,17 @@ static bool buffer_pop(char *character)
 
 static bool process_scancode(uint8_t scancode)
 {
-    if (pause_bytes > 0) {
-        pause_bytes--;
-        return false;
-    }
-    if (scancode == 0xE1) {
-        extended_code = false;
-        pause_bytes = 5;
-        return false;
-    }
-    if (scancode == 0xE0) {
-        extended_code = true;
-        return false;
-    }
+    if (pause_bytes > 0) { pause_bytes--; return false; }
+    if (scancode == 0xE1) { extended_code = false; pause_bytes = 5; return false; }
+    if (scancode == 0xE0) { extended_code = true; return false; }
 
     bool released = (scancode & 0x80U) != 0;
     uint8_t key = scancode & 0x7FU;
 
     if (extended_code) {
         extended_code = false;
-        if (key == 0x1D) {
-            ctrl_pressed = !released;
-            return false;
-        }
-        if (released) {
-            return false;
-        }
+        if (key == 0x1D) { ctrl_pressed = !released; return false; }
+        if (released) { return false; }
         switch (key) {
             case 0x1C: buffer_push('\n'); return true;
             case 0x35: buffer_push('/'); return true;
@@ -214,41 +190,30 @@ static bool process_scancode(uint8_t scancode)
         }
     }
 
-    if (key == 0x2A || key == 0x36) {
-        shift_pressed = !released;
-        return false;
-    }
-    if (key == 0x1D) {
-        ctrl_pressed = !released;
-        return false;
-    }
+    if (key == 0x2A || key == 0x36) { shift_pressed = !released; return false; }
+    if (key == 0x1D) { ctrl_pressed = !released; return false; }
     if (key == 0x3A) {
-        if (released) {
-            caps_down = false;
-        } else if (!caps_down) {
-            caps_lock = !caps_lock;
-            caps_down = true;
-        }
+        if (released) { caps_down = false; }
+        else if (!caps_down) { caps_lock = !caps_lock; caps_down = true; }
         return false;
     }
-    if (released) {
-        return false;
-    }
+    if (released) { return false; }
 
     char c = keymap[key];
-    if (c == '\0') {
-        return false;
-    }
+    if (c == '\0') { return false; }
+
     if (ctrl_pressed && c >= 'a' && c <= 'z') {
-        buffer_push((char)(c - 'a' + 1));
+        char ctrl = (char)(c - 'a' + 1);
+        if (console_handle_sig_char(ctrl)) {
+            return true;
+        }
+        buffer_push(ctrl);
         return true;
     }
 
     bool letter = c >= 'a' && c <= 'z';
     if (letter) {
-        if (shift_pressed != caps_lock) {
-            c = (char)(c - 'a' + 'A');
-        }
+        if (shift_pressed != caps_lock) { c = (char)(c - 'a' + 'A'); }
     } else if (shift_pressed) {
         c = shift_character(c);
     }
@@ -262,16 +227,10 @@ static bool drain_controller(void)
     bool got_any = false;
     for (unsigned int i = 0; i < 32; i++) {
         uint8_t status = inb(PS2_STATUS_PORT);
-        if (!(status & PS2_STATUS_OUTPUT)) {
-            break;
-        }
+        if (!(status & PS2_STATUS_OUTPUT)) { break; }
         uint8_t data = inb(PS2_DATA_PORT);
-        if (status & PS2_STATUS_AUX) {
-            continue;
-        }
-        if (process_scancode(data)) {
-            got_any = true;
-        }
+        if (status & PS2_STATUS_AUX) { continue; }
+        if (process_scancode(data)) { got_any = true; }
     }
     return got_any;
 }
@@ -288,14 +247,10 @@ bool keyboard_init(void)
     rx_head = 0;
     rx_tail = 0;
 
-    if (!controller_command(0xAD) || !controller_command(0xA7)) {
-        return false;
-    }
+    if (!controller_command(0xAD) || !controller_command(0xA7)) { return false; }
     flush_output_buffer();
+    if (!controller_command(0x20) || !wait_output_full()) { return false; }
 
-    if (!controller_command(0x20) || !wait_output_full()) {
-        return false;
-    }
     uint8_t config = inb(PS2_DATA_PORT);
     config &= (uint8_t)~0x9A;
     config |= 0x61;
@@ -303,15 +258,10 @@ bool keyboard_init(void)
     if (!controller_command(0x60) || !controller_write(config) || !controller_command(0xAE)) {
         return false;
     }
-    if (!keyboard_send(0xF5)) {
-        return false;
-    }
-    if (keyboard_send(0xF0)) {
-        (void)keyboard_send(0x02);
-    }
-    if (!keyboard_send(0xF4)) {
-        return false;
-    }
+    if (!keyboard_send(0xF5)) { return false; }
+    if (keyboard_send(0xF0)) { (void)keyboard_send(0x02); }
+    if (!keyboard_send(0xF4)) { return false; }
+
     flush_output_buffer();
 
     if (irq_is_apic_mode()) {
@@ -327,20 +277,14 @@ void keyboard_handle_irq(void)
     uint64_t flags = spinlock_irq_save(&keyboard_lock);
     bool got_any = drain_controller();
     spinlock_irq_restore(&keyboard_lock, flags);
-    if (got_any) {
-        sched_wake_console();
-    }
+    if (got_any) { sched_wake_console(); }
 }
 
 bool keyboard_poll(char *character)
 {
-    if (character == NULL) {
-        return false;
-    }
+    if (character == NULL) { return false; }
     uint64_t flags = spinlock_irq_save(&keyboard_lock);
-    if (rx_head == rx_tail) {
-        (void)drain_controller();
-    }
+    if (rx_head == rx_tail) { (void)drain_controller(); }
     bool available = buffer_pop(character);
     spinlock_irq_restore(&keyboard_lock, flags);
     return available;

@@ -16,21 +16,42 @@ static void show_motd(void)
 int main(int argc, char **argv, char **envp)
 {
     (void)argc; (void)argv; (void)envp;
-    print("[init] EagleOS Ring 3 init started (PID ");
+    (void)sys_sigaction(SIGINT, SIG_IGN);
+
+    print("\x1b[32m[init]\x1b[0m EagleOS Ring 3 init started (PID ");
     print_i64(sys_getpid());
     print(", exec=");
     print(__eagleos_execfn);
     println(")");
-
     show_motd();
     println("");
 
     for (;;) {
-        const char *sh_argv[] = { "/bin/sh", NULL };
-        int sh_pid = sys_spawn("/bin/sh", sh_argv);
-        if (sh_pid < 0) { print_err("init", "/bin/sh", sh_pid); return 1; }
-        int status = 0;
-        (void)sys_waitpid(sh_pid, &status);
-        print("\n[init] /bin/sh exited (status="); print_i64(status); println("); respawning...\n");
+        int sh_pid = sys_fork();
+        if (sh_pid < 0) {
+            print_err("init", "fork", sh_pid);
+            return 1;
+        }
+        if (sh_pid == 0) {
+            const char *sh_argv[] = { "/bin/sh", NULL };
+            (void)sys_execve("/bin/sh", sh_argv);
+            print_err("init", "/bin/sh", -ENOENT);
+            sys_exit(127);
+        }
+
+        /* Reap orphaned children until /bin/sh itself exits. */
+        for (;;) {
+            int status = 0;
+            int reaped = sys_waitpid(-1, &status);
+            if (reaped == sh_pid) {
+                print("\n\x1b[33m[init]\x1b[0m /bin/sh exited (status=");
+                print_i64(status);
+                println("); respawning...\n");
+                break;
+            }
+            if (reaped < 0) {
+                break;
+            }
+        }
     }
 }

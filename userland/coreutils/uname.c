@@ -19,9 +19,9 @@ int main(int argc, char **argv, char **envp)
 {
     (void)envp;
     bool show_s = false, show_n = false, show_r = false, show_m = false;
-    if (argc < 2) {
-        show_s = true;
-    } else {
+
+    if (argc < 2) { show_s = true; }
+    else {
         for (int i = 1; i < argc; i++) {
             if (argv[i][0] != '-') { continue; }
             for (size_t j = 1U; argv[i][j] != '\0'; j++) {
@@ -32,7 +32,8 @@ int main(int argc, char **argv, char **envp)
                     case 'r': show_r = true; break;
                     case 'm': show_m = true; break;
                     default:
-                        write_str_fd(2, "uname: unknown option -"); putc_fd(2, argv[i][j]); putc_fd(2, '\n');
+                        write_str_fd(2, "uname: unknown option -");
+                        putc_fd(2, argv[i][j]); putc_fd(2, '\n');
                         return 1;
                 }
             }
@@ -41,11 +42,12 @@ int main(int argc, char **argv, char **envp)
 
     char host[64];
     read_hostname(host, sizeof(host));
-    bool need_space = false;
-    if (show_s) { print("EagleOS"); need_space = true; }
-    if (show_n) { if (need_space) { putc_fd(1, ' '); } print(host); need_space = true; }
-    if (show_r) { if (need_space) { putc_fd(1, ' '); } print("0.5.0"); need_space = true; }
-    if (show_m) { if (need_space) { putc_fd(1, ' '); } print("x86_64"); }
+
+    bool sp = false;
+    if (show_s) { print("EagleOS"); sp = true; }
+    if (show_n) { if (sp) { putc_fd(1, ' '); } print(host); sp = true; }
+    if (show_r) { if (sp) { putc_fd(1, ' '); } print("0.6.0"); sp = true; }
+    if (show_m) { if (sp) { putc_fd(1, ' '); } print("x86_64"); }
     putc_fd(1, '\n');
     return 0;
 }

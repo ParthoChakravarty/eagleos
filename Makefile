@@ -3,6 +3,8 @@ AR         ?= ar
 HOSTCC     ?= cc
 QEMU       ?= qemu-system-x86_64
 TAR        ?= tar
+PYTHON3    ?= python3
+FONT_TTF   ?=
 BUILD_TYPE ?= debug
 
 BUILD          := build
@@ -37,6 +39,7 @@ SOURCES := \
     kernel/fs/ramfs.c \
     kernel/fs/tarfs.c \
     kernel/fs/vfs.c \
+    kernel/ipc/pipe.c \
     kernel/mm/heap.c \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \
@@ -57,9 +60,18 @@ OBJECTS := \
     $(SOURCES:%.c=$(BUILD)/%.o) \
     $(ASM_SOURCES:%.S=$(BUILD)/%.o)
 
-LIBC_C_SOURCES := libc/syscall.c libc/string.c libc/stdio.c
-LIBC_S_SOURCES := libc/crt0.S
-LIBC_OBJECTS   := $(LIBC_C_SOURCES:%.c=$(USER_BUILD)/%.o) $(LIBC_S_SOURCES:%.S=$(USER_BUILD)/%.o)
+LIBC_C_SOURCES := \
+    libc/syscall.c \
+    libc/string.c \
+    libc/stdio.c \
+    libc/malloc.c
+
+LIBC_S_SOURCES := \
+    libc/crt0.S
+
+LIBC_OBJECTS := \
+    $(LIBC_C_SOURCES:%.c=$(USER_BUILD)/%.o) \
+    $(LIBC_S_SOURCES:%.S=$(USER_BUILD)/%.o)
 
 USER_BINS := \
     $(USER_BUILD)/bin/init \
@@ -68,6 +80,10 @@ USER_BINS := \
     $(USER_BUILD)/bin/ls \
     $(USER_BUILD)/bin/cat \
     $(USER_BUILD)/bin/uname \
+    $(USER_BUILD)/bin/grep \
+    $(USER_BUILD)/bin/wc \
+    $(USER_BUILD)/bin/sleep \
+    $(USER_BUILD)/bin/forktest \
     $(USER_BUILD)/bin/faulttest
 
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
@@ -93,31 +109,45 @@ ASFLAGS := -g -m64 -fno-pic -fno-pie
 
 LDFLAGS := \
     -nostdlib -static -no-pie \
-    -Wl,-z,max-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections \
-    -Wl,-m,elf_x86_64 -Wl,-T,linker.ld
+    -Wl,-z,max-page-size=0x1000 \
+    -Wl,-z,noexecstack \
+    -Wl,--gc-sections \
+    -Wl,-m,elf_x86_64 \
+    -Wl,-T,linker.ld
 
 USER_CPPFLAGS := -Iinclude -Ilibc/include
 
+# Ring 3 userland runs with hardware SSE/FPU context switching (FXSAVE/FXRSTOR).
 USER_CFLAGS := \
     -std=gnu11 $(OPT_FLAGS) -Wall -Wextra -Wshadow -Wconversion \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-stack-check \
     -fno-PIC -fno-PIE -fno-common \
     -fno-asynchronous-unwind-tables -fno-unwind-tables \
     -ffunction-sections -fdata-sections -fcf-protection=none \
-    -m64 -march=x86-64 -mno-mmx -mno-sse -mno-80387 -mno-red-zone
+    -m64 -march=x86-64 -mno-red-zone
 
 USER_LDFLAGS := \
     -nostdlib -static -no-pie \
-    -Wl,-z,max-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections \
-    -Wl,-m,elf_x86_64 -Wl,-T,userland/user.ld
+    -Wl,-z,max-page-size=0x1000 \
+    -Wl,-z,noexecstack \
+    -Wl,--gc-sections \
+    -Wl,-m,elf_x86_64 \
+    -Wl,-T,userland/user.ld
 
-.PHONY: all kernel userland initramfs image iso run run-iso run-bios check clean help
+.PHONY: all kernel userland initramfs image iso run run-iso run-bios font check clean help
 
 all: image
 
 help:
-	@echo "Targets: all image kernel userland initramfs iso run run-iso run-bios check clean"
-	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release"
+	@echo "Targets: all image kernel userland initramfs iso run run-iso run-bios font check clean"
+	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release | FONT_TTF=/path/to/FiraCode.ttf"
+	@echo "  font      Regenerate anti-aliased console_font.h (auto-detects Fira Code on Fedora)"
+	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
+	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
+	@echo "  run       Boot UEFI image in QEMU using an OVMF firmware file"
+
+font:
+	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
 
 kernel: $(KERNEL)
 userland: $(USER_BINS)
@@ -217,14 +247,13 @@ run-bios: iso
 	    -boot d -serial stdio -monitor none
 
 check: $(KERNEL) $(USER_BINS)
-	@echo "Checking kernel ELF..."
+	@echo "Checking kernel ELF (must have zero unresolved symbols and zero SSE/x87)..."
 	readelf -h $(KERNEL) | grep -E 'Class:|Machine:|Entry point'
 	@! nm -u $(KERNEL) | grep . || { echo "Unresolved symbols found in kernel."; exit 1; }
 	@! objdump -d $(KERNEL) | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 instructions in kernel."; exit 1; }
 	@echo "Checking Ring 3 userland ELF64 binaries..."
 	@for bin in $(USER_BINS); do \
 	    ! nm -u "$$bin" | grep . || { echo "Unresolved symbols in $$bin"; exit 1; }; \
-	    ! objdump -d "$$bin" | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 in $$bin"; exit 1; }; \
 	done
 	@echo "Kernel and all Ring 3 binaries passed ELF checks."
 

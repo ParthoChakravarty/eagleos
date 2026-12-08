@@ -1,6 +1,7 @@
 #ifndef EAGLEOS_SCHED_H
 #define EAGLEOS_SCHED_H
 
+#include <eagleos/syscall.h>
 #include <eagleos/vfs.h>
 #include <eagleos/vmm.h>
 
@@ -8,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCHED_MAX_THREADS  32U
+#define SCHED_MAX_THREADS  48U
 #define SCHED_NAME_MAX     32U
 #define SCHED_TIME_SLICE   5U
 
@@ -25,6 +26,7 @@ enum kthread_state {
 
 struct kthread_info {
     uint32_t tid;
+    uint32_t ppid;
     enum kthread_state state;
     bool is_user;
     uint64_t ticks;
@@ -39,11 +41,26 @@ int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinabl
 int kthread_join(int tid);
 __attribute__((noreturn)) void kthread_exit(void);
 
+/* Unix process lifecycle */
 int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc);
-int process_waitpid(int pid, int *status_out);
+int process_fork(const struct syscall_frame *parent_frame);
+int process_execve(const char *path, const char *const *argv, size_t argc, void *free_before_jump);
+int process_waitpid(int pid, int *status_out, uint32_t flags);
 __attribute__((noreturn)) void sched_exit_current(int exit_code);
 
+/* User memory management (brk / mmap / munmap) */
+int64_t process_brk(uint64_t new_brk);
+int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags);
+int process_munmap(uint64_t addr, size_t len);
+
+/* POSIX signals */
+int sched_send_signal(int pid, int sig);
+int sched_set_sigaction(int sig, uint64_t handler);
+bool sched_has_pending_fatal_signal(void);
+void sched_check_pending_signals(void);
+
 uint32_t sched_current_tid(void);
+uint32_t sched_current_ppid(void);
 const char *sched_current_name(void);
 bool sched_current_is_user(void);
 struct vmm_address_space *sched_current_address_space(void);

@@ -7,12 +7,12 @@
 #include <eagleos/idt.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
+#include <eagleos/vmm.h>
 
 struct exception_frame {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
     uint64_t rsi, rdi, rbp, rdx, rcx, rbx, rax;
-    uint64_t vector;
-    uint64_t error_code;
+    uint64_t vector, error_code;
     uint64_t rip, cs, rflags, rsp, ss;
 };
 
@@ -40,16 +40,17 @@ static const char *const exception_names[32] = {
     "Stack-Segment Fault", "General Protection Fault", "Page Fault", "Reserved",
     "x87 Floating-Point Exception", "Alignment Check", "Machine Check",
     "SIMD Floating-Point Exception", "Virtualization Exception",
-    "Control Protection Exception", "Reserved", "Reserved", "Reserved",
+    "Control Protection Exception", "Reserved", "Reserved",
     "Reserved", "Reserved", "Reserved", "Reserved",
-    "VMM Communication Exception", "Security Exception", "Reserved"
+    "Reserved", "VMM Communication Exception", "Security Exception", "Reserved"
 };
 
 void exceptions_init(void)
 {
     __asm__ volatile ("cli" ::: "memory");
     for (uint8_t i = 0; i < 32; i++) {
-        idt_set_gate(i, exception_stubs[i], (i == 8) ? 1 : 0);
+        uint8_t ist_index = (i == 8) ? 1 : 0;
+        idt_set_gate(i, exception_stubs[i], ist_index);
     }
     idt_load();
 }
@@ -71,17 +72,12 @@ static void write_u64_both(uint64_t value)
 {
     char digits[24];
     size_t used = 0;
-    if (value == 0) {
-        console_putc('0');
-        return;
-    }
+    if (value == 0) { console_putc('0'); return; }
     while (value != 0 && used < sizeof(digits)) {
         digits[used++] = (char)('0' + (value % 10ULL));
         value /= 10ULL;
     }
-    while (used > 0) {
-        console_putc(digits[--used]);
-    }
+    while (used > 0) { console_putc(digits[--used]); }
 }
 
 static int signal_for_vector(uint64_t vector)
@@ -93,7 +89,6 @@ static int signal_for_vector(uint64_t vector)
     }
 }
 
-__attribute__((noreturn))
 void exception_handler(struct exception_frame *frame)
 {
     __asm__ volatile ("cli" ::: "memory");
@@ -103,8 +98,20 @@ void exception_handler(struct exception_frame *frame)
         __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
     }
 
+    /* Ring 3 Copy-on-Write write fault: err bits Present(1) | Write(2) | User(4) == 7. */
+    if ((frame->cs & 3ULL) != 0ULL &&
+        frame->vector == 14 &&
+        (frame->error_code & 0x7ULL) == 0x7ULL &&
+        sched_is_initialized()) {
+        struct vmm_address_space *space = sched_current_address_space();
+        if (vmm_handle_cow_fault(space, cr2)) {
+            return; /* Resume user instruction transparently! */
+        }
+    }
+
     if ((frame->cs & 3ULL) != 0ULL && sched_is_initialized()) {
         __asm__ volatile ("sti" ::: "memory");
+
         console_write("\n[proc] PID ");
         write_u64_both(sched_current_tid());
         console_write(" (");
@@ -120,10 +127,12 @@ void exception_handler(struct exception_frame *frame)
         console_write(", err=");
         write_hex_both(frame->error_code);
         console_write(")\n");
+
         sched_exit_current(128 + signal_for_vector(frame->vector));
     }
 
     console_force_unlock();
+
     console_write("\n\n========================================\n");
     console_write("          EagleOS KERNEL FAULT          \n");
     console_write("========================================\n");

@@ -28,9 +28,20 @@ struct gdt_register {
     uint64_t base;
 } __attribute__((packed));
 
+/*
+ * GDT layout (matches x86-64 SYSCALL/SYSRET selector math):
+ *   0 (0x00): Null
+ *   1 (0x08): Kernel code (64-bit, DPL=0)
+ *   2 (0x10): Kernel data (DPL=0)
+ *   3 (0x18): User data   (DPL=3) -> SYSRET SS = (0x10 + 8) | 3 = 0x1B
+ *   4 (0x20): User code   (64-bit, DPL=3) -> SYSRET CS = (0x10 + 16) | 3 = 0x23
+ *   5-6 (0x28): 64-bit TSS
+ */
 static uint64_t gdt[7] __attribute__((aligned(16)));
 static struct tss64 tss;
-static uint8_t double_fault_stack[DOUBLE_FAULT_STACK_SIZE] __attribute__((aligned(16)));
+
+static uint8_t double_fault_stack[DOUBLE_FAULT_STACK_SIZE]
+    __attribute__((aligned(16)));
 
 bool gdt_is_ist1_stack(uintptr_t address)
 {
@@ -55,8 +66,8 @@ static void gdt_set_tss(uint64_t *low, uint64_t *high)
 {
     uintptr_t base = (uintptr_t)&tss;
     uint32_t limit = sizeof(tss) - 1;
-    uint64_t descriptor = 0;
 
+    uint64_t descriptor = 0;
     descriptor |= (uint64_t)(limit & 0xFFFF);
     descriptor |= (uint64_t)(base & 0xFFFF) << 16;
     descriptor |= (uint64_t)((base >> 16) & 0xFF) << 32;

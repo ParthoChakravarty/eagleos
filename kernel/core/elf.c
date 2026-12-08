@@ -19,6 +19,7 @@
 #define ET_EXEC         2U
 #define EM_X86_64       62U
 #define PT_LOAD         1U
+
 #define PF_X            0x1U
 #define PF_W            0x2U
 
@@ -28,16 +29,30 @@
 
 struct elf64_ehdr {
     uint8_t  e_ident[16];
-    uint16_t e_type, e_machine;
+    uint16_t e_type;
+    uint16_t e_machine;
     uint32_t e_version;
-    uint64_t e_entry, e_phoff, e_shoff;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
     uint32_t e_flags;
-    uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
 } __attribute__((packed));
 
 struct elf64_phdr {
-    uint32_t p_type, p_flags;
-    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
 } __attribute__((packed));
 
 static bool write_to_space(
@@ -53,18 +68,15 @@ static bool write_to_space(
     while (done < len) {
         uint64_t va = user_va + (uint64_t)done;
         uint64_t phys = 0;
-        if (!vmm_translate(space, va, &phys)) {
-            return false;
-        }
+        if (!vmm_translate(space, va, &phys)) { return false; }
+
         size_t page_off = (size_t)(va & (VMM_PAGE_SIZE - 1ULL));
         size_t chunk = (size_t)VMM_PAGE_SIZE - page_off;
-        if (chunk > len - done) {
-            chunk = len - done;
-        }
+        if (chunk > len - done) { chunk = len - done; }
+
         void *dst = pmm_phys_to_virt(phys);
-        if (dst == NULL) {
-            return false;
-        }
+        if (dst == NULL) { return false; }
+
         memcpy(dst, in + done, chunk);
         done += chunk;
     }
@@ -85,12 +97,11 @@ static int build_initial_user_stack(
 
     for (size_t i = 0; i < ELF_USER_STACK_PAGES; i++) {
         void *page = pmm_alloc_page();
-        if (page == NULL) {
-            return -ENOMEM;
-        }
+        if (page == NULL) { return -ENOMEM; }
         uint64_t phys = pmm_virt_to_phys(page);
         uint64_t va = stack_bottom + (uint64_t)i * VMM_PAGE_SIZE;
-        if (!vmm_map_page_in(space, va, phys, VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE)) {
+        if (!vmm_map_page_in(space, va, phys,
+                             VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE)) {
             (void)pmm_free_page(page);
             return -ENOMEM;
         }
@@ -101,48 +112,33 @@ static int build_initial_user_stack(
     };
     const size_t envc = sizeof(default_env) / sizeof(default_env[0]);
 
-    if (argc > ELF_MAX_ARGS) {
-        argc = ELF_MAX_ARGS;
-    }
-
+    if (argc > ELF_MAX_ARGS) { argc = ELF_MAX_ARGS; }
     uint64_t sp = ELF_USER_STACK_TOP;
 
     const char *fn = (exec_path != NULL && exec_path[0] != '\0') ? exec_path : "/";
     size_t fn_len = strlen(fn) + 1U;
-    if (fn_len > 256U || sp - fn_len < stack_bottom + 512U) {
-        return -E2BIG;
-    }
+    if (fn_len > 256U || sp - fn_len < stack_bottom + 512U) { return -E2BIG; }
     sp -= fn_len;
     uint64_t execfn_user_ptr = sp;
-    if (!write_to_space(space, sp, fn, fn_len)) {
-        return -EFAULT;
-    }
+    if (!write_to_space(space, sp, fn, fn_len)) { return -EFAULT; }
 
     uint64_t env_ptrs[8];
     for (size_t i = envc; i > 0; i--) {
         size_t len = strlen(default_env[i - 1U]) + 1U;
-        if (sp - len < stack_bottom + 512U) {
-            return -E2BIG;
-        }
+        if (sp - len < stack_bottom + 512U) { return -E2BIG; }
         sp -= len;
         env_ptrs[i - 1U] = sp;
-        if (!write_to_space(space, sp, default_env[i - 1U], len)) {
-            return -EFAULT;
-        }
+        if (!write_to_space(space, sp, default_env[i - 1U], len)) { return -EFAULT; }
     }
 
     uint64_t arg_ptrs[ELF_MAX_ARGS];
     for (size_t i = argc; i > 0; i--) {
         const char *s = (argv != NULL && argv[i - 1U] != NULL) ? argv[i - 1U] : "";
         size_t len = strlen(s) + 1U;
-        if (len > 256U || sp - len < stack_bottom + 512U) {
-            return -E2BIG;
-        }
+        if (len > 256U || sp - len < stack_bottom + 512U) { return -E2BIG; }
         sp -= len;
         arg_ptrs[i - 1U] = sp;
-        if (!write_to_space(space, sp, s, len)) {
-            return -EFAULT;
-        }
+        if (!write_to_space(space, sp, s, len)) { return -EFAULT; }
     }
 
     sp &= ~15ULL;
@@ -155,17 +151,11 @@ static int build_initial_user_stack(
         AT_EXECFN, execfn_user_ptr,
         AT_NULL,   0ULL
     };
-    const size_t aux_qwords = 12U;
-    const size_t total_qwords = 1U + argc + 1U + envc + 1U + aux_qwords;
-
-    if ((total_qwords & 1U) != 0U) {
-        sp -= 8ULL;
-    }
+    const size_t total_qwords = 1U + argc + 1U + envc + 1U + 12U;
+    if ((total_qwords & 1U) != 0U) { sp -= 8ULL; }
 
     uint64_t frame_bytes = (uint64_t)total_qwords * sizeof(uint64_t);
-    if (sp < stack_bottom + frame_bytes) {
-        return -E2BIG;
-    }
+    if (sp < stack_bottom + frame_bytes) { return -E2BIG; }
 
     uint64_t cursor = sp - frame_bytes;
     uint64_t final_rsp = cursor;
@@ -174,18 +164,21 @@ static int build_initial_user_stack(
 
     if (!write_to_space(space, cursor, &argc64, 8U)) { return -EFAULT; }
     cursor += 8ULL;
+
     for (size_t i = 0; i < argc; i++) {
         if (!write_to_space(space, cursor, &arg_ptrs[i], 8U)) { return -EFAULT; }
         cursor += 8ULL;
     }
     if (!write_to_space(space, cursor, &zero, 8U)) { return -EFAULT; }
     cursor += 8ULL;
+
     for (size_t i = 0; i < envc; i++) {
         if (!write_to_space(space, cursor, &env_ptrs[i], 8U)) { return -EFAULT; }
         cursor += 8ULL;
     }
     if (!write_to_space(space, cursor, &zero, 8U)) { return -EFAULT; }
     cursor += 8ULL;
+
     if (!write_to_space(space, cursor, auxv, sizeof(auxv))) { return -EFAULT; }
 
     *user_rsp_out = final_rsp;
@@ -202,7 +195,8 @@ int elf_load_image(
     struct elf_load_result *out
 )
 {
-    if (image == NULL || space == NULL || out == NULL || image_size < sizeof(struct elf64_ehdr)) {
+    if (image == NULL || space == NULL || out == NULL ||
+        image_size < sizeof(struct elf64_ehdr)) {
         return -ENOEXEC;
     }
 
@@ -212,8 +206,11 @@ int elf_load_image(
         ehdr->e_ident[4] != ELFCLASS64 || ehdr->e_ident[5] != ELFDATA2LSB ||
         ehdr->e_ident[6] != EV_CURRENT || ehdr->e_type != ET_EXEC ||
         ehdr->e_machine != EM_X86_64 || ehdr->e_phentsize < sizeof(struct elf64_phdr) ||
-        ehdr->e_phnum == 0 || ehdr->e_phnum > 32U ||
-        ehdr->e_entry < ELF_USER_MIN_VA || ehdr->e_entry >= ELF_USER_MAX_VA) {
+        ehdr->e_phnum == 0 || ehdr->e_phnum > 32U) {
+        return -ENOEXEC;
+    }
+
+    if (ehdr->e_entry < ELF_USER_MIN_VA || ehdr->e_entry >= ELF_USER_MAX_VA) {
         return -ENOEXEC;
     }
 
@@ -223,13 +220,14 @@ int elf_load_image(
     }
 
     size_t loaded_segments = 0;
+    uint64_t highest_va_end = 0x0000000000400000ULL;
+
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
         const struct elf64_phdr *ph = (const struct elf64_phdr *)(
             image + ehdr->e_phoff + (uint64_t)i * (uint64_t)ehdr->e_phentsize
         );
-        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) {
-            continue;
-        }
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) { continue; }
+
         if (ph->p_filesz > ph->p_memsz || ph->p_offset > image_size ||
             ph->p_filesz > image_size - ph->p_offset ||
             ph->p_vaddr < ELF_USER_MIN_VA || ph->p_vaddr >= ELF_USER_MAX_VA ||
@@ -249,27 +247,20 @@ int elf_load_image(
 
         for (uint64_t va = page_start; va < page_end; va += VMM_PAGE_SIZE) {
             uint64_t phys = 0;
-            bool already_mapped = vmm_translate(space, va, &phys);
             void *page_virt = NULL;
 
-            if (already_mapped) {
+            if (vmm_translate(space, va, &phys)) {
                 phys &= ~(VMM_PAGE_SIZE - 1ULL);
                 page_virt = pmm_phys_to_virt(phys);
-                if (page_virt == NULL) {
-                    return -EFAULT;
-                }
+                if (page_virt == NULL) { return -EFAULT; }
                 uint64_t merged_flags = page_flags;
                 if (vmm_check_user_range(space, va, VMM_PAGE_SIZE, true)) {
                     merged_flags |= VMM_FLAG_WRITABLE;
                 }
-                if (!vmm_map_page_in(space, va, phys, merged_flags)) {
-                    return -ENOMEM;
-                }
+                if (!vmm_map_page_in(space, va, phys, merged_flags)) { return -ENOMEM; }
             } else {
                 page_virt = pmm_alloc_page();
-                if (page_virt == NULL) {
-                    return -ENOMEM;
-                }
+                if (page_virt == NULL) { return -ENOMEM; }
                 phys = pmm_virt_to_phys(page_virt);
                 if (!vmm_map_page_in(space, va, phys, page_flags)) {
                     (void)pmm_free_page(page_virt);
@@ -278,30 +269,27 @@ int elf_load_image(
             }
 
             uint64_t copy_lo = (va > seg_start) ? va : seg_start;
-            uint64_t copy_hi = (va + VMM_PAGE_SIZE < seg_file_end) ? (va + VMM_PAGE_SIZE) : seg_file_end;
+            uint64_t copy_hi = (va + VMM_PAGE_SIZE < seg_file_end)
+                                   ? (va + VMM_PAGE_SIZE) : seg_file_end;
             if (copy_lo < copy_hi) {
-                memcpy(
-                    (uint8_t *)page_virt + (copy_lo - va),
-                    image + ph->p_offset + (copy_lo - seg_start),
-                    (size_t)(copy_hi - copy_lo)
-                );
+                memcpy((uint8_t *)page_virt + (copy_lo - va),
+                       image + ph->p_offset + (copy_lo - seg_start),
+                       (size_t)(copy_hi - copy_lo));
             }
         }
+        if (page_end > highest_va_end) { highest_va_end = page_end; }
         loaded_segments++;
     }
 
-    if (loaded_segments == 0) {
-        return -ENOEXEC;
-    }
+    if (loaded_segments == 0) { return -ENOEXEC; }
 
     uint64_t user_rsp = 0;
     int rc = build_initial_user_stack(space, exec_path, argv, argc, ehdr, &user_rsp);
-    if (rc < 0) {
-        return rc;
-    }
+    if (rc < 0) { return rc; }
 
     out->entry_rip = ehdr->e_entry;
     out->user_rsp = user_rsp;
+    out->brk_start = highest_va_end;
     return 0;
 }
 
@@ -317,47 +305,35 @@ int elf_load_from_vfs(
     if (!vfs_is_initialized() || path == NULL || space == NULL || out == NULL) {
         return -EINVAL;
     }
+
     char normalized[VFS_PATH_MAX];
     int rc = vfs_normalize_path(cwd, path, normalized, sizeof(normalized));
-    if (rc < 0) {
-        return rc;
-    }
+    if (rc < 0) { return rc; }
+
     struct vfs_stat st;
     rc = vfs_stat("/", normalized, &st);
-    if (rc < 0) {
-        return rc;
-    }
-    if (st.st_type != VFS_TYPE_FILE) {
-        return -EACCES;
-    }
+    if (rc < 0) { return rc; }
+    if (st.st_type != VFS_TYPE_FILE) { return -EACCES; }
     if (st.st_size < sizeof(struct elf64_ehdr) || st.st_size > ELF_MAX_FILE) {
         return -ENOEXEC;
     }
 
     uint8_t *image = (uint8_t *)kmalloc((size_t)st.st_size);
-    if (image == NULL) {
-        return -ENOMEM;
-    }
+    if (image == NULL) { return -ENOMEM; }
+
     struct vfs_fd_table *fds = vfs_kernel_fd_table();
     int fd = vfs_open(fds, "/", normalized, VFS_O_RDONLY, 0);
-    if (fd < 0) {
-        kfree(image);
-        return fd;
-    }
+    if (fd < 0) { kfree(image); return fd; }
+
     size_t total_read = 0;
     while (total_read < (size_t)st.st_size) {
         int64_t n = vfs_read(fds, fd, image + total_read, (size_t)st.st_size - total_read);
-        if (n <= 0) {
-            break;
-        }
+        if (n <= 0) { break; }
         total_read += (size_t)n;
     }
     (void)vfs_close(fds, fd);
 
-    if (total_read != (size_t)st.st_size) {
-        kfree(image);
-        return -EIO;
-    }
+    if (total_read != (size_t)st.st_size) { kfree(image); return -EIO; }
 
     rc = elf_load_image(image, total_read, normalized, argv, argc, space, out);
     kfree(image);

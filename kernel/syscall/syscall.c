@@ -4,6 +4,7 @@
 #include <eagleos/errno.h>
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
+#include <eagleos/pipe.h>
 #include <eagleos/sched.h>
 #include <eagleos/shell.h>
 #include <eagleos/string.h>
@@ -21,6 +22,7 @@
 #define IA32_FMASK_MSR          0xC0000084U
 #define IA32_GS_BASE_MSR        0xC0000101U
 #define IA32_KERNEL_GS_BASE_MSR 0xC0000102U
+
 #define IA32_EFER_SCE           (1ULL << 0)
 #define SYSCALL_FMASK_VALUE     ((1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 18))
 #define SYSCALL_IO_CHUNK        4096U
@@ -51,11 +53,11 @@ void syscall_init(void)
 {
     bsp_cpu_local.kernel_rsp = 0;
     bsp_cpu_local.user_rsp = 0;
+
     write_msr(IA32_GS_BASE_MSR, (uint64_t)(uintptr_t)&bsp_cpu_local);
     write_msr(IA32_KERNEL_GS_BASE_MSR, 0ULL);
 
-    uint64_t efer = read_msr(IA32_EFER_MSR);
-    write_msr(IA32_EFER_MSR, efer | IA32_EFER_SCE);
+    write_msr(IA32_EFER_MSR, read_msr(IA32_EFER_MSR) | IA32_EFER_SCE);
 
     uint64_t star = ((uint64_t)GDT_KERNEL_DATA_SELECTOR << 48) |
                     ((uint64_t)GDT_KERNEL_CODE_SELECTOR << 32);
@@ -96,9 +98,7 @@ static int copy_user_string(char *dst, size_t max_len, uint64_t user_str)
     for (size_t i = 0; i < max_len; i++) {
         uint64_t addr = user_str + (uint64_t)i;
         if (i == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) == 0) {
-            if (!vmm_check_user_range(space, addr, 1U, false)) {
-                return -EFAULT;
-            }
+            if (!vmm_check_user_range(space, addr, 1U, false)) { return -EFAULT; }
         }
         char c = *(const char *)(uintptr_t)addr;
         dst[i] = c;
@@ -106,6 +106,35 @@ static int copy_user_string(char *dst, size_t max_len, uint64_t user_str)
     }
     dst[max_len - 1U] = '\0';
     return -ENAMETOOLONG;
+}
+
+static int copy_user_argv(uint64_t user_argv, char *kargs[ELF_MAX_ARGS],
+                          const char *kargv[ELF_MAX_ARGS], size_t *argc_out)
+{
+    size_t argc = 0;
+    if (user_argv != 0) {
+        for (size_t i = 0; i < ELF_MAX_ARGS; i++) {
+            uint64_t ptr = 0;
+            int rc = copy_from_user(&ptr, user_argv + (uint64_t)i * sizeof(uint64_t), sizeof(ptr));
+            if (rc < 0) { goto fail; }
+            if (ptr == 0) { break; }
+
+            char *buf = (char *)kmalloc(VFS_PATH_MAX);
+            if (buf == NULL) { rc = -ENOMEM; goto fail; }
+            rc = copy_user_string(buf, VFS_PATH_MAX, ptr);
+            if (rc < 0) { kfree(buf); goto fail; }
+            kargs[argc] = buf;
+            kargv[argc] = buf;
+            argc++;
+        }
+    }
+    *argc_out = argc;
+    return 0;
+
+fail:
+    for (size_t i = 0; i < argc; i++) { kfree(kargs[i]); }
+    *argc_out = 0;
+    return -EFAULT;
 }
 
 static int64_t sys_read(int fd, uint64_t user_buf, size_t count)
@@ -117,6 +146,7 @@ static int64_t sys_read(int fd, uint64_t user_buf, size_t count)
     }
     uint8_t *kbuf = (uint8_t *)kmalloc(count);
     if (kbuf == NULL) { return -ENOMEM; }
+
     int64_t n = vfs_read(sched_current_fd_table(), fd, kbuf, count);
     if (n > 0) {
         int rc = copy_to_user(user_buf, kbuf, (size_t)n);
@@ -130,10 +160,13 @@ static int64_t sys_write(int fd, uint64_t user_buf, size_t count)
 {
     if (count == 0) { return 0; }
     if (count > SYSCALL_IO_CHUNK) { count = SYSCALL_IO_CHUNK; }
+
     uint8_t *kbuf = (uint8_t *)kmalloc(count);
     if (kbuf == NULL) { return -ENOMEM; }
+
     int rc = copy_from_user(kbuf, user_buf, count);
     if (rc < 0) { kfree(kbuf); return rc; }
+
     int64_t n = vfs_write(sched_current_fd_table(), fd, kbuf, count);
     kfree(kbuf);
     return n;
@@ -143,7 +176,8 @@ static int64_t sys_open(uint64_t user_path, uint32_t flags, uint32_t mode)
 {
     char path[VFS_PATH_MAX];
     int rc = copy_user_string(path, sizeof(path), user_path);
-    return (rc < 0) ? rc : vfs_open(sched_current_fd_table(), sched_current_cwd(), path, flags, mode);
+    if (rc < 0) { return rc; }
+    return vfs_open(sched_current_fd_table(), sched_current_cwd(), path, flags, mode);
 }
 
 static int64_t sys_stat(uint64_t user_path, uint64_t user_out)
@@ -151,9 +185,11 @@ static int64_t sys_stat(uint64_t user_path, uint64_t user_out)
     char path[VFS_PATH_MAX];
     int rc = copy_user_string(path, sizeof(path), user_path);
     if (rc < 0) { return rc; }
+
     struct vfs_stat vst;
     rc = vfs_stat(sched_current_cwd(), path, &vst);
     if (rc < 0) { return rc; }
+
     struct eagleos_stat est;
     memset(&est, 0, sizeof(est));
     est.st_ino = vst.st_ino;
@@ -161,6 +197,7 @@ static int64_t sys_stat(uint64_t user_path, uint64_t user_out)
     est.st_type = (uint32_t)vst.st_type;
     est.st_size = vst.st_size;
     est.st_nlink = vst.st_nlink;
+
     rc = copy_to_user(user_out, &est, sizeof(est));
     return (rc < 0) ? rc : 0;
 }
@@ -170,9 +207,11 @@ static int64_t sys_readdir(uint64_t user_path, size_t index, uint64_t user_out)
     char path[VFS_PATH_MAX];
     int rc = copy_user_string(path, sizeof(path), user_path);
     if (rc < 0) { return rc; }
+
     struct vfs_dirent vde;
     rc = vfs_readdir(sched_current_cwd(), path, index, &vde);
     if (rc < 0) { return rc; }
+
     struct eagleos_dirent ede;
     memset(&ede, 0, sizeof(ede));
     ede.ino = vde.ino;
@@ -180,6 +219,7 @@ static int64_t sys_readdir(uint64_t user_path, size_t index, uint64_t user_out)
     ede.mode = vde.mode;
     ede.size = vde.size;
     strlcpy(ede.name, vde.name, sizeof(ede.name));
+
     rc = copy_to_user(user_out, &ede, sizeof(ede));
     return (rc < 0) ? rc : 0;
 }
@@ -202,37 +242,49 @@ static int64_t sys_spawn(uint64_t user_path, uint64_t user_argv)
     char *kargs[ELF_MAX_ARGS];
     const char *kargv[ELF_MAX_ARGS];
     size_t argc = 0;
+    rc = copy_user_argv(user_argv, kargs, kargv, &argc);
+    if (rc < 0) { return rc; }
 
+    rc = process_spawn(sched_current_cwd(), path, argc > 0 ? kargv : NULL, argc);
+    for (size_t i = 0; i < argc; i++) { kfree(kargs[i]); }
+    return rc;
+}
+
+static int64_t sys_execve(uint64_t user_path, uint64_t user_argv)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+
+    char *arg_pool = (char *)kmalloc(ELF_MAX_ARGS * VFS_PATH_MAX);
+    if (arg_pool == NULL) { return -ENOMEM; }
+
+    const char *kargv[ELF_MAX_ARGS];
+    size_t argc = 0;
     if (user_argv != 0) {
         for (size_t i = 0; i < ELF_MAX_ARGS; i++) {
             uint64_t ptr = 0;
             rc = copy_from_user(&ptr, user_argv + (uint64_t)i * sizeof(uint64_t), sizeof(ptr));
-            if (rc < 0) { goto cleanup; }
+            if (rc < 0) { kfree(arg_pool); return rc; }
             if (ptr == 0) { break; }
-            char *buf = (char *)kmalloc(VFS_PATH_MAX);
-            if (buf == NULL) { rc = -ENOMEM; goto cleanup; }
-            rc = copy_user_string(buf, VFS_PATH_MAX, ptr);
-            if (rc < 0) { kfree(buf); goto cleanup; }
-            kargs[argc] = buf;
-            kargv[argc] = buf;
-            argc++;
+
+            char *slot = arg_pool + i * VFS_PATH_MAX;
+            rc = copy_user_string(slot, VFS_PATH_MAX, ptr);
+            if (rc < 0) { kfree(arg_pool); return rc; }
+            kargv[argc++] = slot;
         }
     }
 
-    rc = process_spawn(sched_current_cwd(), path, argc > 0 ? kargv : NULL, argc);
-
-cleanup:
-    for (size_t i = 0; i < argc; i++) {
-        kfree(kargs[i]);
-    }
+    rc = process_execve(path, argc > 0 ? kargv : NULL, argc, arg_pool);
+    kfree(arg_pool);
     return rc;
 }
 
-static int64_t sys_waitpid(int pid, uint64_t user_status_ptr)
+static int64_t sys_waitpid(int pid, uint64_t user_status_ptr, uint32_t wait_flags)
 {
     int status = 0;
-    int rc = process_waitpid(pid, &status);
-    if (rc < 0) { return rc; }
+    int rc = process_waitpid(pid, &status, wait_flags);
+    if (rc <= 0) { return rc; }
     if (user_status_ptr != 0) {
         int copy_rc = copy_to_user(user_status_ptr, &status, sizeof(status));
         if (copy_rc < 0) { return copy_rc; }
@@ -240,49 +292,131 @@ static int64_t sys_waitpid(int pid, uint64_t user_status_ptr)
     return rc;
 }
 
+static int64_t sys_pipe(uint64_t user_fds_ptr)
+{
+    int fds[2] = { -1, -1 };
+    int rc = pipe_create(sched_current_fd_table(), fds);
+    if (rc < 0) { return rc; }
+
+    int copy_rc = copy_to_user(user_fds_ptr, fds, sizeof(fds));
+    if (copy_rc < 0) {
+        (void)vfs_close(sched_current_fd_table(), fds[0]);
+        (void)vfs_close(sched_current_fd_table(), fds[1]);
+        return copy_rc;
+    }
+    return 0;
+}
+
+static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
+{
+    struct vfs_fd_table *table = sched_current_fd_table();
+    if (table == NULL || fd < 0 || (size_t)fd >= VFS_MAX_FDS) { return -EBADF; }
+
+    /* Verify fd refers to a character device (console TTY). */
+    struct vfs_file *f = table->entries[fd];
+    if (f == NULL) { return -EBADF; }
+    if (f->node == NULL || f->node->type != VFS_TYPE_CHARDEV) { return -ENOTTY; }
+
+    switch (req) {
+        case EAGLEOS_TCGETS: {
+            struct eagleos_termios t;
+            int rc = console_ioctl(req, &t);
+            if (rc < 0) { return rc; }
+            return copy_to_user(user_arg, &t, sizeof(t));
+        }
+        case EAGLEOS_TCSETS: {
+            struct eagleos_termios t;
+            int rc = copy_from_user(&t, user_arg, sizeof(t));
+            if (rc < 0) { return rc; }
+            return console_ioctl(req, &t);
+        }
+        case EAGLEOS_TIOCGPGRP: {
+            int pgrp = 0;
+            int rc = console_ioctl(req, &pgrp);
+            if (rc < 0) { return rc; }
+            return copy_to_user(user_arg, &pgrp, sizeof(pgrp));
+        }
+        case EAGLEOS_TIOCSPGRP: {
+            int pgrp = 0;
+            int rc = copy_from_user(&pgrp, user_arg, sizeof(pgrp));
+            if (rc < 0) { return rc; }
+            return console_ioctl(req, &pgrp);
+        }
+        case EAGLEOS_TIOCGWINSZ: {
+            struct eagleos_winsize ws;
+            int rc = console_ioctl(req, &ws);
+            if (rc < 0) { return rc; }
+            return copy_to_user(user_arg, &ws, sizeof(ws));
+        }
+        default:
+            return -ENOTTY;
+    }
+}
+
 int64_t syscall_dispatch(struct syscall_frame *frame)
 {
     uint64_t num = frame->rax;
-    uint64_t a1 = frame->rdi, a2 = frame->rsi, a3 = frame->rdx;
+    uint64_t a1 = frame->rdi;
+    uint64_t a2 = frame->rsi;
+    uint64_t a3 = frame->rdx;
+    uint64_t a4 = frame->r10;
+    int64_t ret = -ENOSYS;
 
     switch (num) {
         case SYS_EXIT:      sched_exit_current((int)a1);
-        case SYS_READ:      return sys_read((int)a1, a2, (size_t)a3);
-        case SYS_WRITE:     return sys_write((int)a1, a2, (size_t)a3);
-        case SYS_OPEN:      return sys_open(a1, (uint32_t)a2, (uint32_t)a3);
-        case SYS_CLOSE:     return vfs_close(sched_current_fd_table(), (int)a1);
-        case SYS_LSEEK:     return vfs_lseek(sched_current_fd_table(), (int)a1, (int64_t)a2, (int)a3);
-        case SYS_STAT:      return sys_stat(a1, a2);
-        case SYS_READDIR:   return sys_readdir(a1, (size_t)a2, a3);
+        case SYS_READ:      ret = sys_read((int)a1, a2, (size_t)a3); break;
+        case SYS_WRITE:     ret = sys_write((int)a1, a2, (size_t)a3); break;
+        case SYS_OPEN:      ret = sys_open(a1, (uint32_t)a2, (uint32_t)a3); break;
+        case SYS_CLOSE:     ret = vfs_close(sched_current_fd_table(), (int)a1); break;
+        case SYS_LSEEK:     ret = vfs_lseek(sched_current_fd_table(), (int)a1, (int64_t)a2, (int)a3); break;
+        case SYS_STAT:      ret = sys_stat(a1, a2); break;
+        case SYS_READDIR:   ret = sys_readdir(a1, (size_t)a2, a3); break;
         case SYS_MKDIR: {
             char path[VFS_PATH_MAX];
             int rc = copy_user_string(path, sizeof(path), a1);
-            return (rc < 0) ? rc : vfs_mkdir(sched_current_cwd(), path, (uint32_t)a2);
+            ret = (rc < 0) ? rc : vfs_mkdir(sched_current_cwd(), path, (uint32_t)a2);
+            break;
         }
         case SYS_UNLINK: {
             char path[VFS_PATH_MAX];
             int rc = copy_user_string(path, sizeof(path), a1);
-            return (rc < 0) ? rc : vfs_unlink(sched_current_cwd(), path);
+            ret = (rc < 0) ? rc : vfs_unlink(sched_current_cwd(), path);
+            break;
         }
         case SYS_RMDIR: {
             char path[VFS_PATH_MAX];
             int rc = copy_user_string(path, sizeof(path), a1);
-            return (rc < 0) ? rc : vfs_rmdir(sched_current_cwd(), path);
+            ret = (rc < 0) ? rc : vfs_rmdir(sched_current_cwd(), path);
+            break;
         }
-        case SYS_GETCWD:    return sys_getcwd(a1, (size_t)a2);
+        case SYS_GETCWD:    ret = sys_getcwd(a1, (size_t)a2); break;
         case SYS_CHDIR: {
             char path[VFS_PATH_MAX];
             int rc = copy_user_string(path, sizeof(path), a1);
-            return (rc < 0) ? rc : sched_set_current_cwd(path);
+            ret = (rc < 0) ? rc : sched_set_current_cwd(path);
+            break;
         }
-        case SYS_GETPID:    return (int64_t)sched_current_tid();
-        case SYS_SLEEP_MS:  sched_sleep_ms(a1 > 60000ULL ? 60000ULL : a1); return 0;
-        case SYS_SPAWN:     return sys_spawn(a1, a2);
-        case SYS_WAITPID:   return sys_waitpid((int)a1, a2);
-        case SYS_UPTIME_MS: return (int64_t)(timer_get_ticks() * (1000ULL / TIMER_HZ));
-        case SYS_DUP:       return vfs_dup(sched_current_fd_table(), (int)a1);
-        case SYS_DUP2:      return vfs_dup2(sched_current_fd_table(), (int)a1, (int)a2);
-        case SYS_SYSCTL:    return kernel_sysctl((uint32_t)a1);
-        default:            return -ENOSYS;
+        case SYS_GETPID:    ret = (int64_t)sched_current_tid(); break;
+        case SYS_GETPPID:   ret = (int64_t)sched_current_ppid(); break;
+        case SYS_SLEEP_MS:  sched_sleep_ms(a1 > 60000ULL ? 60000ULL : a1); ret = 0; break;
+        case SYS_SPAWN:     ret = sys_spawn(a1, a2); break;
+        case SYS_WAITPID:   ret = sys_waitpid((int)a1, a2, (uint32_t)a3); break;
+        case SYS_UPTIME_MS: ret = (int64_t)(timer_get_ticks() * (1000ULL / TIMER_HZ)); break;
+        case SYS_DUP:       ret = vfs_dup(sched_current_fd_table(), (int)a1); break;
+        case SYS_DUP2:      ret = vfs_dup2(sched_current_fd_table(), (int)a1, (int)a2); break;
+        case SYS_SYSCTL:    ret = kernel_sysctl((uint32_t)a1); break;
+        case SYS_FORK:      ret = process_fork(frame); break;
+        case SYS_EXECVE:    ret = sys_execve(a1, a2); break;
+        case SYS_PIPE:      ret = sys_pipe(a1); break;
+        case SYS_BRK:       ret = process_brk(a1); break;
+        case SYS_MMAP:      ret = process_mmap(a1, (size_t)a2, (uint32_t)a3, (uint32_t)a4); break;
+        case SYS_MUNMAP:    ret = process_munmap(a1, (size_t)a2); break;
+        case SYS_KILL:      ret = sched_send_signal((int)a1, (int)a2); break;
+        case SYS_SIGACTION: ret = sched_set_sigaction((int)a1, a2); break;
+        case SYS_IOCTL:     ret = sys_ioctl((int)a1, (uint32_t)a2, a3); break;
+        default:            ret = -ENOSYS; break;
     }
+
+    sched_check_pending_signals();
+    return ret;
 }

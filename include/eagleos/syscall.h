@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+/* Native EagleOS v0.6.0 x86-64 SYSCALL numbers (Path A / POSIX-oriented). */
 #define SYS_EXIT      0ULL
 #define SYS_READ      1ULL
 #define SYS_WRITE     2ULL
@@ -24,7 +25,18 @@
 #define SYS_DUP       18ULL
 #define SYS_DUP2      19ULL
 #define SYS_SYSCTL    20ULL
+#define SYS_FORK      21ULL
+#define SYS_EXECVE    22ULL
+#define SYS_PIPE      23ULL
+#define SYS_BRK       24ULL
+#define SYS_MMAP      25ULL
+#define SYS_MUNMAP    26ULL
+#define SYS_KILL      27ULL
+#define SYS_SIGACTION 28ULL
+#define SYS_IOCTL     29ULL
+#define SYS_GETPPID   30ULL
 
+/* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
 #define SYSCTL_HALT     2U
 #define SYSCTL_PS       3U
@@ -36,6 +48,57 @@
 #define SYSCTL_VERSION  9U
 #define SYSCTL_ALLOC    10U
 
+/* Standard POSIX signals */
+#define SIGHUP   1
+#define SIGINT   2
+#define SIGQUIT  3
+#define SIGILL   4
+#define SIGFPE   8
+#define SIGKILL  9
+#define SIGSEGV  11
+#define SIGPIPE  13
+#define SIGTERM  15
+#define SIGCHLD  17
+
+#define SIG_DFL  0ULL
+#define SIG_IGN  1ULL
+
+/* mmap protection & flags */
+#define EAGLEOS_PROT_NONE   0x0U
+#define EAGLEOS_PROT_READ   0x1U
+#define EAGLEOS_PROT_WRITE  0x2U
+#define EAGLEOS_PROT_EXEC   0x4U
+
+#define EAGLEOS_MAP_PRIVATE   0x02U
+#define EAGLEOS_MAP_ANONYMOUS 0x20U
+
+/* waitpid flags */
+#define EAGLEOS_WNOHANG 1U
+
+/* TTY / termios ioctls */
+#define EAGLEOS_TCGETS     0x5401U
+#define EAGLEOS_TCSETS     0x5402U
+#define EAGLEOS_TIOCGPGRP  0x540FU
+#define EAGLEOS_TIOCSPGRP  0x5410U
+#define EAGLEOS_TIOCGWINSZ 0x5413U
+
+#define EAGLEOS_ISIG   0x0001U
+#define EAGLEOS_ICANON 0x0002U
+#define EAGLEOS_ECHO   0x0008U
+
+struct eagleos_termios {
+    uint32_t c_lflag;
+    uint32_t reserved[3];
+};
+
+struct eagleos_winsize {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
+
+/* Stable VFS ABI constants */
 #define EAGLEOS_NAME_MAX 63U
 #define EAGLEOS_PATH_MAX 256U
 
@@ -54,6 +117,7 @@
 #define EAGLEOS_TYPE_FILE    1U
 #define EAGLEOS_TYPE_DIR     2U
 #define EAGLEOS_TYPE_CHARDEV 3U
+#define EAGLEOS_TYPE_PIPE    4U
 
 struct eagleos_stat {
     uint64_t st_ino;

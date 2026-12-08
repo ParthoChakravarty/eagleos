@@ -14,13 +14,14 @@ void println(const char *s) { write_str_fd(1, s); putc_fd(1, '\n'); }
 
 void print_u64(uint64_t value)
 {
-    char digits[24], out[24];
+    char digits[24];
     size_t used = 0;
     if (value == 0) { putc_fd(1, '0'); return; }
     while (value != 0 && used < sizeof(digits)) {
         digits[used++] = (char)('0' + (value % 10ULL));
         value /= 10ULL;
     }
+    char out[24];
     for (size_t i = 0; i < used; i++) { out[i] = digits[used - 1U - i]; }
     (void)sys_write(1, out, used);
 }
@@ -37,12 +38,11 @@ void print_i64(int64_t value)
 
 void print_octal_mode(uint32_t mode)
 {
-    char buf[4] = {
-        '0',
-        (char)('0' + ((mode >> 6) & 7U)),
-        (char)('0' + ((mode >> 3) & 7U)),
-        (char)('0' + (mode & 7U))
-    };
+    char buf[4];
+    buf[0] = '0';
+    buf[1] = (char)('0' + ((mode >> 6) & 7U));
+    buf[2] = (char)('0' + ((mode >> 3) & 7U));
+    buf[3] = (char)('0' + (mode & 7U));
     (void)sys_write(1, buf, 4U);
 }
 
@@ -72,18 +72,29 @@ const char *strerror_code(int err)
 
 void print_err(const char *prog, const char *target, int rc)
 {
-    write_str_fd(2, prog); write_str_fd(2, ": ");
-    if (target != NULL && target[0] != '\0') { write_str_fd(2, target); write_str_fd(2, ": "); }
-    write_str_fd(2, strerror_code(rc)); putc_fd(2, '\n');
+    write_str_fd(2, prog);
+    write_str_fd(2, ": ");
+    if (target != NULL && target[0] != '\0') {
+        write_str_fd(2, target);
+        write_str_fd(2, ": ");
+    }
+    write_str_fd(2, strerror_code(rc));
+    putc_fd(2, '\n');
 }
 
 uint64_t parse_u64_str(const char *s, bool *ok_out)
 {
-    if (s == NULL || *s == '\0') { if (ok_out != NULL) { *ok_out = false; } return 0; }
+    if (s == NULL || *s == '\0') {
+        if (ok_out != NULL) { *ok_out = false; }
+        return 0;
+    }
     uint64_t value = 0;
     while (*s >= '0' && *s <= '9') {
         uint64_t digit = (uint64_t)(*s - '0');
-        if (value > (UINT64_MAX - digit) / 10ULL) { if (ok_out != NULL) { *ok_out = false; } return 0; }
+        if (value > (UINT64_MAX - digit) / 10ULL) {
+            if (ok_out != NULL) { *ok_out = false; }
+            return 0;
+        }
         value = value * 10ULL + digit;
         s++;
     }

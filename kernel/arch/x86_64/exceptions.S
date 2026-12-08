@@ -52,6 +52,11 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
+/*
+ * Common exception handler.
+ * If exception_handler() resolves the fault (e.g. Ring 3 CoW page fault)
+ * and returns, restore all GPRs and IRETQ back to the faulting instruction.
+ */
 .global isr_common
 .type isr_common, @function
 isr_common:
@@ -79,13 +84,35 @@ isr_common:
     cld
 
     movq %rsp, %rdi
+    movq %rsp, %r12
     andq $-16, %rsp
 
     call exception_handler
 
-2:
+    movq %r12, %rsp
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+
     cli
-    hlt
-    jmp 2b
+    testq $3, 24(%rsp)
+    jz 2f
+    swapgs
+2:
+    addq $16, %rsp
+    iretq
 
 .section .note.GNU-stack,"",@progbits

@@ -29,7 +29,8 @@
 enum vfs_node_type {
     VFS_TYPE_FILE = 1,
     VFS_TYPE_DIR = 2,
-    VFS_TYPE_CHARDEV = 3
+    VFS_TYPE_CHARDEV = 3,
+    VFS_TYPE_PIPE = 4
 };
 
 struct vfs_node;
@@ -100,6 +101,8 @@ void vfs_node_unref(struct vfs_node *node);
 void vfs_fd_table_init(struct vfs_fd_table *table);
 void vfs_fd_table_destroy(struct vfs_fd_table *table);
 bool vfs_fd_table_attach_stdio(struct vfs_fd_table *table, struct vfs_node *console_node);
+bool vfs_fd_table_clone(struct vfs_fd_table *dst, struct vfs_fd_table *src);
+int vfs_install_vnode_fd(struct vfs_fd_table *table, struct vfs_node *node, uint32_t flags);
 
 int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_cap);
 

@@ -5,6 +5,7 @@
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
 #include <eagleos/panic.h>
+#include <eagleos/pmm.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/string.h>
 #include <eagleos/syscall.h>
@@ -13,10 +14,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KTHREAD_STACK_SIZE 16384U
+#define KTHREAD_STACK_SIZE  16384U
+#define USER_BRK_MAX_SPAN   (64ULL * 1024ULL * 1024ULL)
+#define USER_MMAP_BASE      0x0000400000000000ULL
+#define USER_MMAP_LIMIT     0x0000700000000000ULL
 
 struct kthread {
     uint32_t tid;
+    uint32_t ppid;
     enum kthread_state state;
     uint64_t *rsp;
     void *stack_base;
@@ -29,22 +34,34 @@ struct kthread {
     bool is_idle;
     bool is_user;
     bool waiting_console;
+    bool waiting_child;
+    int wait_target_pid;
     int exit_code;
-    int joiner_slot;
+    uint32_t pending_signals;
+    uint32_t ignored_signals;
     uint64_t user_entry_rip;
     uint64_t user_initial_rsp;
+    uint64_t brk_base;
+    uint64_t brk_end;
+    uint64_t mmap_next;
+    struct syscall_frame fork_frame;
     struct vmm_address_space *addr_space;
     struct vfs_fd_table *fd_table;
     char cwd[VFS_PATH_MAX];
     char name[SCHED_NAME_MAX];
+    uint8_t fpu_state[512] __attribute__((aligned(16)));
 };
 
 extern void context_switch(uint64_t **old_rsp_ptr, uint64_t *new_rsp);
 extern void kthread_trampoline(void);
 extern void enter_usermode(uint64_t user_rip, uint64_t user_rsp) __attribute__((noreturn));
+extern void fork_child_return(const struct syscall_frame *frame) __attribute__((noreturn));
+extern void fpu_save_state(void *buf512);
+extern void fpu_restore_state(const void *buf512);
 
 static spinlock_t sched_lock = SPINLOCK_INIT;
-static struct kthread threads[SCHED_MAX_THREADS];
+static struct kthread threads[SCHED_MAX_THREADS] __attribute__((aligned(16)));
+static uint8_t default_fpu_state[512] __attribute__((aligned(16)));
 static size_t current_slot = 0;
 static size_t idle_slot = 1;
 static uint32_t next_tid = 1;
@@ -73,16 +90,26 @@ static void user_process_entry(void *arg)
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     vmm_switch_address_space(cur->addr_space);
+    fpu_restore_state(cur->fpu_state);
     enter_usermode(cur->user_entry_rip, cur->user_initial_rsp);
+}
+
+static void fork_child_entry(void *arg)
+{
+    (void)arg;
+    struct kthread *cur = &threads[current_slot];
+    gdt_set_kernel_stack(cur->kernel_stack_top);
+    syscall_set_kernel_stack(cur->kernel_stack_top);
+    vmm_switch_address_space(cur->addr_space);
+    fpu_restore_state(cur->fpu_state);
+    fork_child_return(&cur->fork_frame);
 }
 
 void kthread_bootstrap(kthread_fn_t entry, void *arg)
 {
     spinlock_release(&sched_lock);
     __asm__ volatile ("sti" ::: "memory");
-    if (entry != NULL) {
-        entry(arg);
-    }
+    if (entry != NULL) { entry(arg); }
     sched_exit_current(0);
 }
 
@@ -90,9 +117,8 @@ static size_t pick_next_slot_locked(void)
 {
     for (size_t offset = 1U; offset <= SCHED_MAX_THREADS; offset++) {
         size_t idx = (current_slot + offset) % SCHED_MAX_THREADS;
-        if (idx != idle_slot && threads[idx].state == KTHREAD_READY) {
-            return idx;
-        }
+        if (idx == idle_slot) { continue; }
+        if (threads[idx].state == KTHREAD_READY) { return idx; }
     }
     if (current_slot != idle_slot &&
         (threads[current_slot].state == KTHREAD_READY ||
@@ -102,16 +128,25 @@ static size_t pick_next_slot_locked(void)
     return idle_slot;
 }
 
-static void activate_thread_hw_state(const struct kthread *next)
+static void activate_thread_hw_state(struct kthread *prev, const struct kthread *next)
 {
+    if (prev->is_user) {
+        fpu_save_state(prev->fpu_state);
+    }
+
     if (next->kernel_stack_top != 0) {
         gdt_set_kernel_stack(next->kernel_stack_top);
         syscall_set_kernel_stack(next->kernel_stack_top);
     }
-    const struct vmm_address_space *target_space =
+
+    const struct vmm_address_space *target =
         (next->addr_space != NULL) ? next->addr_space : vmm_kernel_space();
-    if (target_space != NULL) {
-        vmm_switch_address_space(target_space);
+    if (target != NULL) {
+        vmm_switch_address_space(target);
+    }
+
+    if (next->is_user) {
+        fpu_restore_state(next->fpu_state);
     }
 }
 
@@ -119,31 +154,26 @@ static void schedule_locked(void)
 {
     size_t prev_idx = current_slot;
     struct kthread *prev = &threads[prev_idx];
-    if (prev->state == KTHREAD_RUNNING) {
-        prev->state = KTHREAD_READY;
-    }
+    if (prev->state == KTHREAD_RUNNING) { prev->state = KTHREAD_READY; }
 
     size_t next_idx = pick_next_slot_locked();
     struct kthread *next = &threads[next_idx];
     next->state = KTHREAD_RUNNING;
     next->slice_remaining = SCHED_TIME_SLICE;
 
-    if (next_idx == prev_idx) {
-        return;
-    }
+    if (next_idx == prev_idx) { return; }
 
     current_slot = next_idx;
     next->switches++;
-    activate_thread_hw_state(next);
+
+    activate_thread_hw_state(prev, next);
     context_switch(&prev->rsp, next->rsp);
 }
 
 static int allocate_slot_locked(void)
 {
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (threads[i].state == KTHREAD_UNUSED) {
-            return (int)i;
-        }
+        if (threads[i].state == KTHREAD_UNUSED) { return (int)i; }
     }
     return -1;
 }
@@ -160,6 +190,7 @@ static void setup_thread_stack(struct kthread *t, void *stack_base, kthread_fn_t
     *(--sp) = (uint64_t)(uintptr_t)arg;
     *(--sp) = 0ULL;
     *(--sp) = 0ULL;
+
     t->stack_base = stack_base;
     t->kernel_stack_top = (uint64_t)top;
     t->rsp = sp;
@@ -167,33 +198,36 @@ static void setup_thread_stack(struct kthread *t, void *stack_base, kthread_fn_t
 
 bool sched_init(void)
 {
-    if (!heap_is_initialized()) {
-        return false;
-    }
+    if (!heap_is_initialized()) { return false; }
+
     spinlock_init(&sched_lock);
     memset(threads, 0, sizeof(threads));
+    fpu_save_state(default_fpu_state);
+
+    /* Next user PID starts at 1 so /bin/init becomes POSIX PID 1! */
     next_tid = 1;
     console_wake_seq = 0;
 
+    /* Slot 0: kernel bootstrap context (PID 0). */
     struct kthread *boot = &threads[0];
-    boot->tid = next_tid++;
+    boot->tid = 0;
+    boot->ppid = 0;
     boot->state = KTHREAD_RUNNING;
     boot->slice_remaining = SCHED_TIME_SLICE;
-    boot->joiner_slot = -1;
     strlcpy(boot->cwd, "/", sizeof(boot->cwd));
     strlcpy(boot->name, "kernel", sizeof(boot->name));
     current_slot = 0;
 
+    /* Slot 1: dedicated idle loop (PID 0). */
     void *idle_stack = kmalloc(KTHREAD_STACK_SIZE);
-    if (idle_stack == NULL) {
-        return false;
-    }
+    if (idle_stack == NULL) { return false; }
+
     struct kthread *idle = &threads[1];
     idle->tid = 0;
+    idle->ppid = 0;
     idle->state = KTHREAD_READY;
     idle->slice_remaining = SCHED_TIME_SLICE;
     idle->is_idle = true;
-    idle->joiner_slot = -1;
     strlcpy(idle->cwd, "/", sizeof(idle->cwd));
     strlcpy(idle->name, "idle", sizeof(idle->name));
     setup_thread_stack(idle, idle_stack, idle_thread_main, NULL);
@@ -203,46 +237,38 @@ bool sched_init(void)
     return true;
 }
 
-bool sched_is_initialized(void)
-{
-    return sched_ready;
-}
+bool sched_is_initialized(void) { return sched_ready; }
 
 void sched_reap_zombies(void)
 {
-    if (!sched_ready) {
-        return;
-    }
+    if (!sched_ready) { return; }
     for (;;) {
         void *stack_to_free = NULL;
         uint64_t flags = spinlock_irq_save(&sched_lock);
         for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-            if (i != current_slot && threads[i].state == KTHREAD_ZOMBIE && !threads[i].joinable) {
-                stack_to_free = threads[i].stack_base;
-                memset(&threads[i], 0, sizeof(struct kthread));
-                threads[i].state = KTHREAD_UNUSED;
-                threads[i].joiner_slot = -1;
+            if (i == current_slot) { continue; }
+            struct kthread *t = &threads[i];
+            if (t->state == KTHREAD_ZOMBIE && !t->joinable) {
+                stack_to_free = t->stack_base;
+                memset(t, 0, sizeof(*t));
+                t->state = KTHREAD_UNUSED;
                 break;
             }
         }
         spinlock_irq_restore(&sched_lock, flags);
-        if (stack_to_free == NULL) {
-            break;
-        }
+        if (stack_to_free == NULL) { break; }
         kfree(stack_to_free);
     }
 }
 
 int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinable)
 {
-    if (!sched_ready || entry == NULL) {
-        return -EINVAL;
-    }
+    if (!sched_ready || entry == NULL) { return -EINVAL; }
     sched_reap_zombies();
+
     void *stack = kmalloc(KTHREAD_STACK_SIZE);
-    if (stack == NULL) {
-        return -ENOMEM;
-    }
+    if (stack == NULL) { return -ENOMEM; }
+
     uint64_t flags = spinlock_irq_save(&sched_lock);
     int slot = allocate_slot_locked();
     if (slot < 0) {
@@ -250,16 +276,18 @@ int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinabl
         kfree(stack);
         return -EAGAIN;
     }
+
     struct kthread *t = &threads[slot];
     memset(t, 0, sizeof(*t));
     t->tid = next_tid++;
+    t->ppid = threads[current_slot].tid;
     t->state = KTHREAD_READY;
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = joinable;
-    t->joiner_slot = -1;
     strlcpy(t->cwd, "/", sizeof(t->cwd));
     strlcpy(t->name, (name != NULL && name[0] != '\0') ? name : "kthread", sizeof(t->name));
     setup_thread_stack(t, stack, entry, arg);
+
     int tid = (int)t->tid;
     spinlock_irq_restore(&sched_lock, flags);
     return tid;
@@ -267,41 +295,28 @@ int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinabl
 
 static const char *basename_of(const char *path)
 {
-    if (path == NULL || path[0] == '\0') {
-        return "user";
-    }
+    if (path == NULL || path[0] == '\0') { return "user"; }
     const char *last = path;
     for (const char *p = path; *p != '\0'; p++) {
-        if (*p == '/' && p[1] != '\0') {
-            last = p + 1;
-        }
+        if (*p == '/' && p[1] != '\0') { last = p + 1; }
     }
     return last;
 }
 
 int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc)
 {
-    if (!sched_ready || path == NULL || path[0] == '\0') {
-        return -EINVAL;
-    }
+    if (!sched_ready || path == NULL || path[0] == '\0') { return -EINVAL; }
     sched_reap_zombies();
 
     const char *effective_cwd = (cwd != NULL && cwd[0] == '/') ? cwd : "/";
     char normalized[VFS_PATH_MAX];
     int rc = vfs_normalize_path(effective_cwd, path, normalized, sizeof(normalized));
-    if (rc < 0) {
-        return rc;
-    }
+    if (rc < 0) { return rc; }
 
     struct vmm_address_space *space =
         (struct vmm_address_space *)kcalloc(1U, sizeof(struct vmm_address_space));
-    if (space == NULL) {
-        return -ENOMEM;
-    }
-    if (!vmm_create_address_space(space)) {
-        kfree(space);
-        return -ENOMEM;
-    }
+    if (space == NULL) { return -ENOMEM; }
+    if (!vmm_create_address_space(space)) { kfree(space); return -ENOMEM; }
 
     const char *fallback_argv[1] = { normalized };
     const char *const *use_argv = (argv != NULL && argc > 0) ? argv : fallback_argv;
@@ -353,15 +368,19 @@ int process_spawn(const char *cwd, const char *path, const char *const *argv, si
     struct kthread *t = &threads[slot];
     memset(t, 0, sizeof(*t));
     t->tid = next_tid++;
+    t->ppid = threads[current_slot].tid;
     t->state = KTHREAD_READY;
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = true;
     t->is_user = true;
-    t->joiner_slot = -1;
     t->user_entry_rip = loaded.entry_rip;
     t->user_initial_rsp = loaded.user_rsp;
+    t->brk_base = loaded.brk_start;
+    t->brk_end = loaded.brk_start;
+    t->mmap_next = USER_MMAP_BASE;
     t->addr_space = space;
     t->fd_table = fds;
+    memcpy(t->fpu_state, default_fpu_state, sizeof(t->fpu_state));
     strlcpy(t->cwd, effective_cwd, sizeof(t->cwd));
     strlcpy(t->name, basename_of(normalized), sizeof(t->name));
     setup_thread_stack(t, kstack, user_process_entry, NULL);
@@ -371,74 +390,226 @@ int process_spawn(const char *cwd, const char *path, const char *const *argv, si
     return pid;
 }
 
-int process_waitpid(int pid, int *status_out)
+int process_fork(const struct syscall_frame *parent_frame)
 {
-    if (!sched_ready || pid <= 0) {
+    if (!sched_ready || parent_frame == NULL || !threads[current_slot].is_user) {
         return -EINVAL;
+    }
+
+    sched_reap_zombies();
+
+    struct kthread *parent = &threads[current_slot];
+
+    /* Save parent's live FPU/SSE registers so the child inherits them cleanly. */
+    fpu_save_state(parent->fpu_state);
+
+    struct vmm_address_space *child_space =
+        (struct vmm_address_space *)kcalloc(1U, sizeof(struct vmm_address_space));
+    if (child_space == NULL) { return -ENOMEM; }
+
+    if (!vmm_clone_address_space_cow(child_space, parent->addr_space)) {
+        kfree(child_space);
+        return -ENOMEM;
+    }
+
+    struct vfs_fd_table *child_fds =
+        (struct vfs_fd_table *)kcalloc(1U, sizeof(struct vfs_fd_table));
+    if (child_fds == NULL) {
+        (void)vmm_destroy_address_space(child_space, true);
+        kfree(child_space);
+        return -ENOMEM;
+    }
+    if (!vfs_fd_table_clone(child_fds, parent->fd_table)) {
+        kfree(child_fds);
+        (void)vmm_destroy_address_space(child_space, true);
+        kfree(child_space);
+        return -ENOMEM;
+    }
+
+    void *kstack = kmalloc(KTHREAD_STACK_SIZE);
+    if (kstack == NULL) {
+        vfs_fd_table_destroy(child_fds);
+        kfree(child_fds);
+        (void)vmm_destroy_address_space(child_space, true);
+        kfree(child_space);
+        return -ENOMEM;
     }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    int target_slot = -1;
-    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (threads[i].state != KTHREAD_UNUSED && (int)threads[i].tid == pid) {
-            target_slot = (int)i;
-            break;
-        }
-    }
-    if (target_slot < 0) {
+    int slot = allocate_slot_locked();
+    if (slot < 0) {
         spinlock_irq_restore(&sched_lock, flags);
-        return -ECHILD;
+        kfree(kstack);
+        vfs_fd_table_destroy(child_fds);
+        kfree(child_fds);
+        (void)vmm_destroy_address_space(child_space, true);
+        kfree(child_space);
+        return -EAGAIN;
     }
-    if ((size_t)target_slot == current_slot || !threads[target_slot].joinable) {
-        spinlock_irq_restore(&sched_lock, flags);
+
+    struct kthread *child = &threads[slot];
+    memset(child, 0, sizeof(*child));
+    child->tid = next_tid++;
+    child->ppid = parent->tid;
+    child->state = KTHREAD_READY;
+    child->slice_remaining = SCHED_TIME_SLICE;
+    child->joinable = true;
+    child->is_user = true;
+    child->ignored_signals = parent->ignored_signals;
+    child->brk_base = parent->brk_base;
+    child->brk_end = parent->brk_end;
+    child->mmap_next = parent->mmap_next;
+    child->fork_frame = *parent_frame;
+    child->addr_space = child_space;
+    child->fd_table = child_fds;
+    memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    strlcpy(child->cwd, parent->cwd, sizeof(child->cwd));
+    strlcpy(child->name, parent->name, sizeof(child->name));
+    setup_thread_stack(child, kstack, fork_child_entry, NULL);
+
+    int child_pid = (int)child->tid;
+    spinlock_irq_restore(&sched_lock, flags);
+    return child_pid;
+}
+
+int process_execve(const char *path, const char *const *argv, size_t argc, void *free_before_jump)
+{
+    if (!sched_ready || path == NULL || path[0] == '\0' || !threads[current_slot].is_user) {
         return -EINVAL;
     }
-    if (threads[target_slot].joiner_slot >= 0) {
-        spinlock_irq_restore(&sched_lock, flags);
-        return -EBUSY;
+
+    struct kthread *cur = &threads[current_slot];
+
+    char normalized[VFS_PATH_MAX];
+    int rc = vfs_normalize_path(cur->cwd, path, normalized, sizeof(normalized));
+    if (rc < 0) { return rc; }
+
+    struct vmm_address_space *new_space =
+        (struct vmm_address_space *)kcalloc(1U, sizeof(struct vmm_address_space));
+    if (new_space == NULL) { return -ENOMEM; }
+    if (!vmm_create_address_space(new_space)) { kfree(new_space); return -ENOMEM; }
+
+    const char *fallback_argv[1] = { normalized };
+    const char *const *use_argv = (argv != NULL && argc > 0) ? argv : fallback_argv;
+    size_t use_argc = (argv != NULL && argc > 0) ? argc : 1U;
+
+    struct elf_load_result loaded;
+    rc = elf_load_from_vfs(cur->cwd, normalized, use_argv, use_argc, new_space, &loaded);
+    if (rc < 0) {
+        (void)vmm_destroy_address_space(new_space, true);
+        kfree(new_space);
+        return rc;
     }
 
-    while (threads[target_slot].state != KTHREAD_ZOMBIE) {
-        threads[target_slot].joiner_slot = (int)current_slot;
+    /* Commit: switch to new address space and destroy the old one. */
+    struct vmm_address_space *old_space = cur->addr_space;
+    cur->addr_space = new_space;
+    cur->user_entry_rip = loaded.entry_rip;
+    cur->user_initial_rsp = loaded.user_rsp;
+    cur->brk_base = loaded.brk_start;
+    cur->brk_end = loaded.brk_start;
+    cur->mmap_next = USER_MMAP_BASE;
+    cur->pending_signals = 0;
+    memcpy(cur->fpu_state, default_fpu_state, sizeof(cur->fpu_state));
+    strlcpy(cur->name, basename_of(normalized), sizeof(cur->name));
+
+    vmm_switch_address_space(new_space);
+    if (old_space != NULL) {
+        (void)vmm_destroy_address_space(old_space, true);
+        kfree(old_space);
+    }
+
+    gdt_set_kernel_stack(cur->kernel_stack_top);
+    syscall_set_kernel_stack(cur->kernel_stack_top);
+    fpu_restore_state(cur->fpu_state);
+
+    if (free_before_jump != NULL) { kfree(free_before_jump); }
+    /* Never returns on success: jumps straight into the new Ring 3 image. */
+    enter_usermode(loaded.entry_rip, loaded.user_rsp);
+}
+
+int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
+{
+    if (!sched_ready || (pid == 0 || pid < -1)) { return -EINVAL; }
+
+    uint32_t my_tid = threads[current_slot].tid;
+
+    for (;;) {
+        uint64_t flags = spinlock_irq_save(&sched_lock);
+
+        int zombie_slot = -1;
+        bool has_matching_child = false;
+
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (i == current_slot || threads[i].state == KTHREAD_UNUSED || !threads[i].joinable) {
+                continue;
+            }
+
+            bool match = false;
+            if (pid == -1) {
+                match = (threads[i].ppid == my_tid);
+            } else {
+                match = ((int)threads[i].tid == pid);
+            }
+
+            if (!match) { continue; }
+            has_matching_child = true;
+            if (threads[i].state == KTHREAD_ZOMBIE) {
+                zombie_slot = (int)i;
+                break;
+            }
+        }
+
+        if (zombie_slot >= 0) {
+            int reaped_pid = (int)threads[zombie_slot].tid;
+            int exit_code = threads[zombie_slot].exit_code;
+            void *stack_to_free = threads[zombie_slot].stack_base;
+            memset(&threads[zombie_slot], 0, sizeof(struct kthread));
+            threads[zombie_slot].state = KTHREAD_UNUSED;
+            spinlock_irq_restore(&sched_lock, flags);
+
+            if (stack_to_free != NULL) { kfree(stack_to_free); }
+            if (status_out != NULL) { *status_out = exit_code; }
+            return reaped_pid;
+        }
+
+        if (!has_matching_child) {
+            spinlock_irq_restore(&sched_lock, flags);
+            return -ECHILD;
+        }
+
+        if ((wait_flags & EAGLEOS_WNOHANG) != 0U) {
+            spinlock_irq_restore(&sched_lock, flags);
+            return 0;
+        }
+
+        if (sched_has_pending_fatal_signal()) {
+            spinlock_irq_restore(&sched_lock, flags);
+            return -EINTR;
+        }
+
+        threads[current_slot].waiting_child = true;
+        threads[current_slot].wait_target_pid = pid;
         threads[current_slot].state = KTHREAD_BLOCKED;
         schedule_locked();
+        spinlock_irq_restore(&sched_lock, flags);
     }
-
-    int exit_code = threads[target_slot].exit_code;
-    void *stack_to_free = threads[target_slot].stack_base;
-    memset(&threads[target_slot], 0, sizeof(struct kthread));
-    threads[target_slot].state = KTHREAD_UNUSED;
-    threads[target_slot].joiner_slot = -1;
-    spinlock_irq_restore(&sched_lock, flags);
-
-    if (stack_to_free != NULL) {
-        kfree(stack_to_free);
-    }
-    if (status_out != NULL) {
-        *status_out = exit_code;
-    }
-    return pid;
 }
 
 int kthread_join(int tid)
 {
-    int rc = process_waitpid(tid, NULL);
-    if (rc == -ECHILD) {
-        return -ESRCH;
-    }
+    int rc = process_waitpid(tid, NULL, 0U);
+    if (rc == -ECHILD) { return -ESRCH; }
     return (rc > 0) ? 0 : rc;
 }
 
 __attribute__((noreturn))
 void sched_exit_current(int exit_code)
 {
-    if (!sched_ready) {
-        PANIC("sched_exit_current called before sched_init");
-    }
+    if (!sched_ready) { PANIC("sched_exit_current called before sched_init"); }
+
     struct kthread *cur = &threads[current_slot];
-    if (cur->is_idle) {
-        PANIC("Idle thread attempted to exit");
-    }
+    if (cur->is_idle) { PANIC("Idle thread attempted to exit"); }
 
     struct vmm_address_space *space = cur->addr_space;
     struct vfs_fd_table *fds = cur->fd_table;
@@ -456,39 +627,272 @@ void sched_exit_current(int exit_code)
     }
 
     (void)spinlock_irq_save(&sched_lock);
+    uint32_t dying_tid = cur->tid;
+    uint32_t parent_tid = cur->ppid;
+
+    /* Reparent any surviving children to PID 1 (/bin/init). */
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state != KTHREAD_UNUSED && threads[i].ppid == dying_tid) {
+            threads[i].ppid = 1U;
+        }
+    }
+
     cur->exit_code = exit_code;
     cur->state = KTHREAD_ZOMBIE;
-    if (cur->joiner_slot >= 0 && (size_t)cur->joiner_slot < SCHED_MAX_THREADS) {
-        struct kthread *joiner = &threads[cur->joiner_slot];
-        if (joiner->state == KTHREAD_BLOCKED) {
-            joiner->state = KTHREAD_READY;
+
+    /* Wake parent (or any waiter targeting this PID). */
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_child) {
+            int want = threads[i].wait_target_pid;
+            if ((want == -1 && threads[i].tid == parent_tid) ||
+                (want == (int)dying_tid)) {
+                threads[i].waiting_child = false;
+                threads[i].state = KTHREAD_READY;
+            }
         }
-        cur->joiner_slot = -1;
     }
+
     schedule_locked();
     PANIC("Returned to exited zombie thread");
 }
 
 __attribute__((noreturn))
-void kthread_exit(void)
+void kthread_exit(void) { sched_exit_current(0); }
+
+int64_t process_brk(uint64_t new_brk)
 {
-    sched_exit_current(0);
+    if (!sched_ready || !threads[current_slot].is_user) { return -EINVAL; }
+    struct kthread *cur = &threads[current_slot];
+
+    if (new_brk == 0) {
+        return (int64_t)cur->brk_end;
+    }
+    if (new_brk < cur->brk_base || new_brk > cur->brk_base + USER_BRK_MAX_SPAN) {
+        return (int64_t)cur->brk_end;
+    }
+
+    uint64_t old_page_end = (cur->brk_end + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+    uint64_t new_page_end = (new_brk + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+
+    if (new_page_end > old_page_end) {
+        for (uint64_t va = old_page_end; va < new_page_end; va += VMM_PAGE_SIZE) {
+            void *page = pmm_alloc_page();
+            if (page == NULL) {
+                for (uint64_t u = old_page_end; u < va; u += VMM_PAGE_SIZE) {
+                    uint64_t phys = 0;
+                    if (vmm_unmap_page_in(cur->addr_space, u, &phys)) {
+                        (void)pmm_free_page(pmm_phys_to_virt(phys));
+                    }
+                }
+                return (int64_t)cur->brk_end;
+            }
+            uint64_t phys = pmm_virt_to_phys(page);
+            if (!vmm_map_page_in(cur->addr_space, va, phys,
+                                 VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE)) {
+                (void)pmm_free_page(page);
+                for (uint64_t u = old_page_end; u < va; u += VMM_PAGE_SIZE) {
+                    uint64_t old_p = 0;
+                    if (vmm_unmap_page_in(cur->addr_space, u, &old_p)) {
+                        (void)pmm_free_page(pmm_phys_to_virt(old_p));
+                    }
+                }
+                return (int64_t)cur->brk_end;
+            }
+        }
+    } else if (new_page_end < old_page_end) {
+        for (uint64_t va = new_page_end; va < old_page_end; va += VMM_PAGE_SIZE) {
+            uint64_t phys = 0;
+            if (vmm_unmap_page_in(cur->addr_space, va, &phys)) {
+                void *pv = pmm_phys_to_virt(phys);
+                if (pv != NULL) { (void)pmm_free_page(pv); }
+            }
+        }
+    }
+
+    cur->brk_end = new_brk;
+    return (int64_t)cur->brk_end;
+}
+
+int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags)
+{
+    if (!sched_ready || !threads[current_slot].is_user) { return -EINVAL; }
+    if (len == 0 || (flags & EAGLEOS_MAP_ANONYMOUS) == 0U) { return -EINVAL; }
+
+    struct kthread *cur = &threads[current_slot];
+    uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+    if (aligned_len == 0 || aligned_len > (64ULL * 1024ULL * 1024ULL)) {
+        return -ENOMEM;
+    }
+
+    uint64_t base = (addr != 0 && (addr & (VMM_PAGE_SIZE - 1ULL)) == 0 &&
+                     addr >= USER_MMAP_BASE && addr < USER_MMAP_LIMIT - aligned_len)
+                        ? addr
+                        : cur->mmap_next;
+
+    if (base + aligned_len > USER_MMAP_LIMIT) {
+        return -ENOMEM;
+    }
+
+    uint64_t vmm_flags = VMM_FLAG_USER;
+    if ((prot & EAGLEOS_PROT_WRITE) != 0U) { vmm_flags |= VMM_FLAG_WRITABLE; }
+    if ((prot & EAGLEOS_PROT_EXEC) == 0U)  { vmm_flags |= VMM_FLAG_NO_EXECUTE; }
+
+    for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
+        void *page = pmm_alloc_page();
+        if (page == NULL) {
+            for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
+                uint64_t phys = 0;
+                if (vmm_unmap_page_in(cur->addr_space, base + u, &phys)) {
+                    (void)pmm_free_page(pmm_phys_to_virt(phys));
+                }
+            }
+            return -ENOMEM;
+        }
+        uint64_t phys = pmm_virt_to_phys(page);
+        if (!vmm_map_page_in(cur->addr_space, base + off, phys, vmm_flags)) {
+            (void)pmm_free_page(page);
+            for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
+                uint64_t old_p = 0;
+                if (vmm_unmap_page_in(cur->addr_space, base + u, &old_p)) {
+                    (void)pmm_free_page(pmm_phys_to_virt(old_p));
+                }
+            }
+            return -ENOMEM;
+        }
+    }
+
+    if (base + aligned_len > cur->mmap_next) {
+        cur->mmap_next = base + aligned_len;
+    }
+    return (int64_t)base;
+}
+
+int process_munmap(uint64_t addr, size_t len)
+{
+    if (!sched_ready || !threads[current_slot].is_user ||
+        len == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
+        addr < USER_MMAP_BASE || addr >= USER_MMAP_LIMIT) {
+        return -EINVAL;
+    }
+
+    struct kthread *cur = &threads[current_slot];
+    uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+    if (aligned_len > USER_MMAP_LIMIT - addr) { return -EINVAL; }
+
+    for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
+        uint64_t phys = 0;
+        if (vmm_unmap_page_in(cur->addr_space, addr + off, &phys)) {
+            void *pv = pmm_phys_to_virt(phys);
+            if (pv != NULL) { (void)pmm_free_page(pv); }
+        }
+    }
+    return 0;
+}
+
+int sched_send_signal(int pid, int sig)
+{
+    if (!sched_ready || pid <= 0 || sig < 1 || sig >= 32) {
+        return -EINVAL;
+    }
+
+    uint32_t bit = (1U << (uint32_t)sig);
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state != KTHREAD_UNUSED &&
+            threads[i].is_user &&
+            (int)threads[i].tid == pid) {
+            if (sig != SIGKILL && (threads[i].ignored_signals & bit) != 0U) {
+                spinlock_irq_restore(&sched_lock, flags);
+                return 0;
+            }
+            threads[i].pending_signals |= bit;
+            /* Wake sleeping/blocked target so it handles the signal immediately. */
+            if (threads[i].state == KTHREAD_SLEEPING || threads[i].state == KTHREAD_BLOCKED) {
+                threads[i].waiting_console = false;
+                threads[i].waiting_child = false;
+                threads[i].state = KTHREAD_READY;
+            }
+            spinlock_irq_restore(&sched_lock, flags);
+            return 0;
+        }
+    }
+
+    spinlock_irq_restore(&sched_lock, flags);
+    return -ESRCH;
+}
+
+int sched_set_sigaction(int sig, uint64_t handler)
+{
+    if (!sched_ready || sig < 1 || sig >= 32 || sig == SIGKILL) {
+        return -EINVAL;
+    }
+    if (handler != SIG_DFL && handler != SIG_IGN) {
+        return -ENOTSUP;
+    }
+
+    uint32_t bit = (1U << (uint32_t)sig);
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    if (handler == SIG_IGN) {
+        threads[current_slot].ignored_signals |= bit;
+        threads[current_slot].pending_signals &= ~bit;
+    } else {
+        threads[current_slot].ignored_signals &= ~bit;
+    }
+    spinlock_irq_restore(&sched_lock, flags);
+    return 0;
+}
+
+static uint32_t fatal_signal_mask(uint32_t pending, uint32_t ignored)
+{
+    /* SIGCHLD is benign by default; SIGKILL can never be ignored. */
+    uint32_t active = pending & ~(ignored & ~(1U << SIGKILL));
+    active &= ~(1U << SIGCHLD);
+    return active;
+}
+
+bool sched_has_pending_fatal_signal(void)
+{
+    if (!sched_ready || !threads[current_slot].is_user) { return false; }
+    struct kthread *cur = &threads[current_slot];
+    return fatal_signal_mask(cur->pending_signals, cur->ignored_signals) != 0U;
+}
+
+void sched_check_pending_signals(void)
+{
+    if (!sched_ready || !threads[current_slot].is_user) { return; }
+    struct kthread *cur = &threads[current_slot];
+    uint32_t active = fatal_signal_mask(cur->pending_signals, cur->ignored_signals);
+    if (active == 0U) { return; }
+
+    for (int sig = 1; sig < 32; sig++) {
+        if ((active & (1U << (uint32_t)sig)) != 0U) {
+            cur->pending_signals &= ~(1U << (uint32_t)sig);
+            if (sig == SIGINT) {
+                console_write("^C\n");
+            }
+            sched_exit_current(128 + sig);
+        }
+    }
 }
 
 uint32_t sched_current_tid(void) { return sched_ready ? threads[current_slot].tid : 0; }
+uint32_t sched_current_ppid(void) { return sched_ready ? threads[current_slot].ppid : 0; }
 const char *sched_current_name(void) { return sched_ready ? threads[current_slot].name : "kernel"; }
 bool sched_current_is_user(void) { return sched_ready && threads[current_slot].is_user; }
 
 struct vmm_address_space *sched_current_address_space(void)
 {
     if (!sched_ready) { return vmm_kernel_space(); }
-    return (threads[current_slot].addr_space != NULL) ? threads[current_slot].addr_space : vmm_kernel_space();
+    return (threads[current_slot].addr_space != NULL)
+               ? threads[current_slot].addr_space : vmm_kernel_space();
 }
 
 struct vfs_fd_table *sched_current_fd_table(void)
 {
     if (!sched_ready) { return vfs_kernel_fd_table(); }
-    return (threads[current_slot].fd_table != NULL) ? threads[current_slot].fd_table : vfs_kernel_fd_table();
+    return (threads[current_slot].fd_table != NULL)
+               ? threads[current_slot].fd_table : vfs_kernel_fd_table();
 }
 
 const char *sched_current_cwd(void)
@@ -503,10 +907,12 @@ int sched_set_current_cwd(const char *path)
     char normalized[VFS_PATH_MAX];
     int rc = vfs_normalize_path(sched_current_cwd(), path, normalized, sizeof(normalized));
     if (rc < 0) { return rc; }
+
     struct vfs_stat st;
     rc = vfs_stat("/", normalized, &st);
     if (rc < 0) { return rc; }
     if (st.st_type != VFS_TYPE_DIR) { return -ENOTDIR; }
+
     strlcpy(threads[current_slot].cwd, normalized, sizeof(threads[current_slot].cwd));
     return 0;
 }
@@ -517,10 +923,8 @@ bool sched_has_ready_work(void)
     uint64_t flags = spinlock_irq_save(&sched_lock);
     bool found = false;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (i != idle_slot && i != current_slot && threads[i].state == KTHREAD_READY) {
-            found = true;
-            break;
-        }
+        if (i == idle_slot || i == current_slot) { continue; }
+        if (threads[i].state == KTHREAD_READY) { found = true; break; }
     }
     spinlock_irq_restore(&sched_lock, flags);
     return found;
@@ -538,26 +942,36 @@ void sched_sleep_ms(uint64_t milliseconds)
 {
     if (!sched_ready) { return; }
     if (milliseconds == 0) { sched_yield(); return; }
+
     uint64_t wait_ticks = (milliseconds * TIMER_HZ + 999ULL) / 1000ULL;
     if (wait_ticks == 0) { wait_ticks = 1; }
 
-    uint64_t flags = spinlock_irq_save(&sched_lock);
-    struct kthread *cur = &threads[current_slot];
-    cur->wake_tick = timer_get_ticks() + wait_ticks;
-    cur->state = KTHREAD_SLEEPING;
-    schedule_locked();
-    spinlock_irq_restore(&sched_lock, flags);
+    uint64_t target_tick = timer_get_ticks() + wait_ticks;
+
+    for (;;) {
+        if (sched_has_pending_fatal_signal()) {
+            return;
+        }
+        uint64_t flags = spinlock_irq_save(&sched_lock);
+        if (timer_get_ticks() >= target_tick) {
+            spinlock_irq_restore(&sched_lock, flags);
+            return;
+        }
+        threads[current_slot].wake_tick = target_tick;
+        threads[current_slot].state = KTHREAD_SLEEPING;
+        schedule_locked();
+        spinlock_irq_restore(&sched_lock, flags);
+    }
 }
 
 void sched_wait_console(void)
 {
-    if (!sched_ready) {
-        __asm__ volatile ("sti\n\thlt" ::: "memory");
-        return;
-    }
+    if (!sched_ready) { __asm__ volatile ("sti\n\thlt" ::: "memory"); return; }
+
     uint32_t seq_before = __atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    if (__atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE) == seq_before) {
+    if (__atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
+        !sched_has_pending_fatal_signal()) {
         threads[current_slot].waiting_console = true;
         threads[current_slot].state = KTHREAD_BLOCKED;
         schedule_locked();
@@ -584,6 +998,7 @@ void sched_on_tick(void)
     if (!sched_ready) { return; }
     uint64_t flags = spinlock_irq_save(&sched_lock);
     uint64_t now = timer_get_ticks();
+
     bool woke_any = false;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_SLEEPING && now >= threads[i].wake_tick) {
@@ -591,8 +1006,10 @@ void sched_on_tick(void)
             woke_any = true;
         }
     }
+
     struct kthread *cur = &threads[current_slot];
     cur->ticks++;
+
     bool should_preempt = false;
     if (cur->is_idle) {
         should_preempt = woke_any;
@@ -608,9 +1025,8 @@ void sched_on_tick(void)
         if (cur->slice_remaining > 0) { cur->slice_remaining--; }
         if (cur->slice_remaining == 0) { should_preempt = true; }
     }
-    if (should_preempt) {
-        schedule_locked();
-    }
+
+    if (should_preempt) { schedule_locked(); }
     spinlock_irq_restore(&sched_lock, flags);
 }
 
@@ -622,6 +1038,7 @@ size_t sched_snapshot(struct kthread_info *out, size_t max_entries)
     for (size_t i = 0; i < SCHED_MAX_THREADS && count < max_entries; i++) {
         if (threads[i].state == KTHREAD_UNUSED) { continue; }
         out[count].tid = threads[i].tid;
+        out[count].ppid = threads[i].ppid;
         out[count].state = threads[i].state;
         out[count].is_user = threads[i].is_user;
         out[count].ticks = threads[i].ticks;

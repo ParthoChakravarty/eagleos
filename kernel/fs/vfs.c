@@ -794,3 +794,58 @@ int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dire
     vfs_node_unref(node);
     return rc;
 }
+
+bool vfs_fd_table_clone(struct vfs_fd_table *dst, struct vfs_fd_table *src)
+{
+    if (dst == NULL || src == NULL) {
+        return false;
+    }
+
+    vfs_fd_table_init(dst);
+
+    uint64_t irq = spinlock_irq_save(&src->lock);
+    for (size_t i = 0; i < VFS_MAX_FDS; i++) {
+        struct vfs_file *f = src->entries[i];
+        if (f != NULL) {
+            vfs_file_ref(f);
+            dst->entries[i] = f;
+        }
+    }
+    spinlock_irq_restore(&src->lock, irq);
+    return true;
+}
+
+int vfs_install_vnode_fd(struct vfs_fd_table *table, struct vfs_node *node, uint32_t flags)
+{
+    if (!vfs_ready || table == NULL || node == NULL) {
+        return -EINVAL;
+    }
+
+    struct vfs_file *file = (struct vfs_file *)kcalloc(1U, sizeof(struct vfs_file));
+    if (file == NULL) {
+        return -ENOMEM;
+    }
+
+    vfs_node_ref(node);
+    file->node = node;
+    file->offset = 0;
+    file->flags = flags;
+    file->refcount = 1U;
+    spinlock_init(&file->lock);
+
+    uint64_t irq = spinlock_irq_save(&table->lock);
+    int fd = -EMFILE;
+    for (size_t i = 0; i < VFS_MAX_FDS; i++) {
+        if (table->entries[i] == NULL) {
+            table->entries[i] = file;
+            fd = (int)i;
+            break;
+        }
+    }
+    spinlock_irq_restore(&table->lock, irq);
+
+    if (fd < 0) {
+        vfs_file_unref(file);
+    }
+    return fd;
+}

@@ -1,3 +1,4 @@
+#include "console_font.h"
 #include <eagleos/framebuffer.h>
 
 #include <stddef.h>
@@ -633,4 +634,75 @@ void framebuffer_scroll_region(
         rows,
         background
     );
+}
+
+static const uint8_t *lookup_aa_glyph(uint32_t codepoint)
+{
+    if (codepoint >= CONSOLE_FONT_ASCII_FIRST &&
+        codepoint <= CONSOLE_FONT_ASCII_LAST) {
+        return console_font_ascii[codepoint - CONSOLE_FONT_ASCII_FIRST];
+    }
+
+    for (uint32_t i = 0; i < CONSOLE_FONT_EXTRA_COUNT; i++) {
+        if (console_font_extra[i].codepoint == codepoint) {
+            return console_font_extra[i].alpha;
+        }
+    }
+
+    return console_font_ascii['?' - CONSOLE_FONT_ASCII_FIRST];
+}
+
+void framebuffer_draw_glyph_aa(
+    uint64_t x,
+    uint64_t y,
+    uint32_t codepoint,
+    uint32_t fg_rgb,
+    uint32_t bg_rgb
+)
+{
+    if (!fb_state.initialized ||
+        x + CONSOLE_FONT_WIDTH > fb_state.width ||
+        y + CONSOLE_FONT_HEIGHT > fb_state.height) {
+        return;
+    }
+
+    const uint8_t *alpha = lookup_aa_glyph(codepoint);
+    uint32_t fg_r = (fg_rgb >> 16) & 0xFFU;
+    uint32_t fg_g = (fg_rgb >> 8) & 0xFFU;
+    uint32_t fg_b = fg_rgb & 0xFFU;
+    uint32_t bg_r = (bg_rgb >> 16) & 0xFFU;
+    uint32_t bg_g = (bg_rgb >> 8) & 0xFFU;
+    uint32_t bg_b = bg_rgb & 0xFFU;
+    uint32_t fg_packed = pack_color(fg_rgb);
+    uint32_t bg_packed = pack_color(bg_rgb);
+
+    for (uint32_t row = 0; row < CONSOLE_FONT_HEIGHT; row++) {
+        volatile uint32_t *dst =
+            &fb_state.pixels[(y + row) * fb_state.pitch_pixels + x];
+        const uint8_t *src = &alpha[row * CONSOLE_FONT_WIDTH];
+        for (uint32_t col = 0; col < CONSOLE_FONT_WIDTH; col++) {
+            uint32_t a = src[col];
+            if (a == 0U) {
+                dst[col] = bg_packed;
+            } else if (a == 255U) {
+                dst[col] = fg_packed;
+            } else {
+                uint32_t inv = 255U - a;
+                uint32_t r = (fg_r * a + bg_r * inv + 127U) / 255U;
+                uint32_t g = (fg_g * a + bg_g * inv + 127U) / 255U;
+                uint32_t b = (fg_b * a + bg_b * inv + 127U) / 255U;
+                dst[col] = pack_color((r << 16) | (g << 8) | b);
+            }
+        }
+    }
+}
+
+uint32_t framebuffer_font_width(void)
+{
+    return CONSOLE_FONT_WIDTH;
+}
+
+uint32_t framebuffer_font_height(void)
+{
+    return CONSOLE_FONT_HEIGHT;
 }

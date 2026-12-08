@@ -13,6 +13,7 @@
 #define VMM_FLAG_USER          (1ULL << 2)
 #define VMM_FLAG_WRITE_THROUGH (1ULL << 3)
 #define VMM_FLAG_CACHE_DISABLE (1ULL << 4)
+#define VMM_FLAG_COW           (1ULL << 9)
 #define VMM_FLAG_NO_EXECUTE    (1ULL << 63)
 
 struct vmm_address_space {
@@ -25,6 +26,11 @@ bool vmm_is_initialized(void);
 
 struct vmm_address_space *vmm_kernel_space(void);
 bool vmm_create_address_space(struct vmm_address_space *out_space);
+bool vmm_clone_address_space_cow(
+    struct vmm_address_space *dst_space,
+    struct vmm_address_space *src_space
+);
+bool vmm_handle_cow_fault(struct vmm_address_space *space, uint64_t fault_va);
 bool vmm_destroy_address_space(struct vmm_address_space *space, bool free_user_pages);
 void vmm_switch_address_space(const struct vmm_address_space *space);
 

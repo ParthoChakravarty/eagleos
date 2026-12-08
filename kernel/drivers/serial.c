@@ -3,6 +3,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/console.h>
 #include <eagleos/sched.h>
 #include <eagleos/spinlock.h>
 
@@ -42,9 +43,7 @@ static void buffer_push(char c)
 
 static bool buffer_pop(char *character)
 {
-    if (rx_head == rx_tail) {
-        return false;
-    }
+    if (rx_head == rx_tail) { return false; }
     *character = rx_buffer[rx_tail];
     rx_tail = (uint8_t)((rx_tail + 1U) % SERIAL_BUFFER_SIZE);
     return true;
@@ -52,15 +51,11 @@ static bool buffer_pop(char *character)
 
 static bool drain_rx(void)
 {
-    if (!serial_present) {
-        return false;
-    }
+    if (!serial_present) { return false; }
     bool got_any = false;
     for (unsigned int i = 0; i < 64U; i++) {
         uint8_t lsr = inb(COM1 + 5);
-        if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
-            break;
-        }
+        if (lsr == 0xFFU || (lsr & 0x01U) == 0) { break; }
         uint8_t value = inb(COM1);
         if (value == '\r') {
             previous_was_cr = true;
@@ -69,10 +64,7 @@ static bool drain_rx(void)
             continue;
         }
         if (value == '\n') {
-            if (previous_was_cr) {
-                previous_was_cr = false;
-                continue;
-            }
+            if (previous_was_cr) { previous_was_cr = false; continue; }
             buffer_push('\n');
             got_any = true;
             continue;
@@ -83,7 +75,12 @@ static bool drain_rx(void)
             got_any = true;
         } else if (value == '\t' || value == 0x1BU ||
                    (value >= 0x01U && value <= 0x1AU) ||
-                   (value >= 0x20U && value <= 0x7EU)) {
+                   (value >= 0x20U && value <= 0x7EU) ||
+                   value >= 0x80U) {
+            if (console_handle_sig_char((char)value)) {
+                got_any = true;
+                continue;
+            }
             buffer_push((char)value);
             got_any = true;
         }
@@ -100,13 +97,9 @@ void serial_init(void)
     serial_present = false;
 
     outb(COM1 + 7, 0x5AU);
-    if (inb(COM1 + 7) != 0x5AU) {
-        return;
-    }
+    if (inb(COM1 + 7) != 0x5AU) { return; }
     outb(COM1 + 7, 0xA5U);
-    if (inb(COM1 + 7) != 0xA5U) {
-        return;
-    }
+    if (inb(COM1 + 7) != 0xA5U) { return; }
 
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x80);
@@ -115,25 +108,19 @@ void serial_init(void)
     outb(COM1 + 3, 0x03);
     outb(COM1 + 2, 0xC7);
     outb(COM1 + 4, 0x0B);
+
     serial_present = true;
 }
 
-bool serial_is_present(void)
-{
-    return serial_present;
-}
+bool serial_is_present(void) { return serial_present; }
 
 void serial_enable_irq(void)
 {
-    if (!serial_present) {
-        return;
-    }
+    if (!serial_present) { return; }
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
     for (unsigned int i = 0; i < 64U; i++) {
         uint8_t lsr = inb(COM1 + 5);
-        if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
-            break;
-        }
+        if (lsr == 0xFFU || (lsr & 0x01U) == 0) { break; }
         (void)inb(COM1);
     }
     (void)inb(COM1 + 2);
@@ -149,58 +136,37 @@ void serial_enable_irq(void)
 
 void serial_handle_irq(void)
 {
-    if (!serial_present) {
-        return;
-    }
+    if (!serial_present) { return; }
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
     (void)inb(COM1 + 2);
     bool got_any = drain_rx();
     spinlock_irq_restore(&serial_rx_lock, flags);
-    if (got_any) {
-        sched_wake_console();
-    }
+    if (got_any) { sched_wake_console(); }
 }
 
 void serial_putc(char c)
 {
-    if (!serial_present) {
-        return;
-    }
-    if (c == '\n') {
-        serial_putc('\r');
-    }
+    if (!serial_present) { return; }
+    if (c == '\n') { serial_putc('\r'); }
     for (uint32_t i = 0; i < SERIAL_TX_TIMEOUT; i++) {
         uint8_t lsr = inb(COM1 + 5);
-        if (lsr == 0xFFU) {
-            return;
-        }
-        if ((lsr & 0x20U) != 0) {
-            outb(COM1, (uint8_t)c);
-            return;
-        }
+        if (lsr == 0xFFU) { return; }
+        if ((lsr & 0x20U) != 0) { outb(COM1, (uint8_t)c); return; }
         __asm__ volatile ("pause");
     }
 }
 
 void serial_write(const char *text)
 {
-    if (!serial_present || text == 0) {
-        return;
-    }
-    while (*text != '\0') {
-        serial_putc(*text++);
-    }
+    if (!serial_present || text == 0) { return; }
+    while (*text != '\0') { serial_putc(*text++); }
 }
 
 bool serial_try_getc(char *character)
 {
-    if (!serial_present || character == 0) {
-        return false;
-    }
+    if (!serial_present || character == 0) { return false; }
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
-    if (rx_head == rx_tail) {
-        (void)drain_rx();
-    }
+    if (rx_head == rx_tail) { (void)drain_rx(); }
     bool available = buffer_pop(character);
     spinlock_irq_restore(&serial_rx_lock, flags);
     return available;

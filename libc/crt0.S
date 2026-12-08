@@ -6,9 +6,9 @@
 .type _start, @function
 _start:
     xorq %rbp, %rbp
-    movq (%rsp), %rdi
-    leaq 8(%rsp), %rsi
-    leaq 16(%rsp, %rdi, 8), %rdx
+    movq (%rsp), %rdi               /* argc */
+    leaq 8(%rsp), %rsi              /* argv */
+    leaq 16(%rsp, %rdi, 8), %rdx    /* envp */
 
     movq %rdx, %rcx
 1:

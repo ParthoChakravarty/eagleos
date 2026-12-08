@@ -8,6 +8,7 @@
 #include <eagleos/keyboard.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
+#include <eagleos/pipe.h>
 #include <eagleos/pmm.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
@@ -22,7 +23,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.5.0"
+#define VERSION_STRING "0.6.0"
 
 static void write_u64(uint64_t value)
 {
@@ -77,9 +78,11 @@ static void store_u32_le(char *destination, uint32_t value)
     destination[3] = (char)((value >> 24) & 0xFF);
 }
 
-static void cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
+static void cpuid(uint32_t leaf, uint32_t subleaf,
+                  uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
-    __asm__ volatile ("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(subleaf) : "memory");
+    __asm__ volatile ("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
+                      : "a"(leaf), "c"(subleaf) : "memory");
 }
 
 static void diag_cpu(void)
@@ -112,19 +115,29 @@ static void diag_cpu(void)
     cpuid(1, 0, &a, &b, &c, &d);
     console_write("Family/model data: EAX=0x");
     static const char hex[] = "0123456789ABCDEF";
-    for (int shift = 28; shift >= 0; shift -= 4) { console_putc(hex[(a >> shift) & 0xF]); }
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        console_putc(hex[(a >> shift) & 0xF]);
+    }
     console_putc('\n');
 }
 
 static void diag_memory(void)
 {
-    if (!pmm_is_initialized()) { console_write("Physical memory manager is unavailable.\n"); return; }
-    uint64_t total = pmm_total_pages(), free = pmm_free_pages(), used = total - free;
+    if (!pmm_is_initialized()) {
+        console_write("Physical memory manager is unavailable.\n");
+        return;
+    }
+
+    uint64_t total = pmm_total_pages();
+    uint64_t free = pmm_free_pages();
+    uint64_t used = total - free;
+
     console_write("PMM page size:  "); write_u64(PMM_PAGE_SIZE);
-    console_write(" bytes (O(1) bitmap)\nUsable RAM:     "); write_mib_pages(total);
+    console_write(" bytes (O(1) refcounts)\nUsable RAM:     "); write_mib_pages(total);
     console_write("\nCurrently free: "); write_mib_pages(free);
     console_write("\nAllocated now:  "); write_u64(used);
-    console_write(" pages ("); write_u64((used * PMM_PAGE_SIZE) / 1024ULL); console_write(" KiB)\n");
+    console_write(" pages ("); write_u64((used * PMM_PAGE_SIZE) / 1024ULL);
+    console_write(" KiB)\n");
 
     struct pmm_memmap_summary map;
     if (pmm_get_memmap_summary(&map)) {
@@ -143,7 +156,8 @@ static void diag_memory(void)
         console_write("Kernel heap:    mapped="); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
         console_write(" KiB, used="); write_u64((uint64_t)hs.used_bytes);
         console_write(" B, free="); write_u64((uint64_t)hs.free_bytes);
-        console_write(" B ("); write_u64((uint64_t)hs.active_allocations); console_write(" active)\n");
+        console_write(" B ("); write_u64((uint64_t)hs.active_allocations);
+        console_write(" active)\n");
     }
 }
 
@@ -151,6 +165,7 @@ static void diag_heap(void)
 {
     struct heap_stats hs;
     if (!heap_get_stats(&hs)) { console_write("Kernel heap is unavailable.\n"); return; }
+
     console_write("Heap base:    "); write_hex64(vmm_heap_base());
     console_write("\nMapped size:  "); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
     console_write(" KiB ("); write_u64((uint64_t)hs.mapped_bytes);
@@ -166,21 +181,27 @@ static void diag_ps(void)
 {
     if (!sched_is_initialized()) { console_write("Scheduler is unavailable.\n"); return; }
     sched_reap_zombies();
+
     struct kthread_info list[SCHED_MAX_THREADS];
     size_t count = sched_snapshot(list, SCHED_MAX_THREADS);
 
-    console_write("PID  RING  STATE     TICKS    SWITCHES  NAME\n");
+    console_write("PID  PPID  RING  STATE     TICKS    SWITCHES  NAME\n");
     for (size_t i = 0; i < count; i++) {
         write_u64(list[i].tid);
         console_write(list[i].tid < 10U ? "    " : "   ");
+        write_u64(list[i].ppid);
+        console_write(list[i].ppid < 10U ? "     " : "    ");
         console_write(list[i].is_user ? "R3    " : "R0    ");
         const char *st = kthread_state_name(list[i].state);
         console_write(st);
         size_t pad = (strlen(st) < 10U) ? (10U - strlen(st)) : 1U;
         while (pad-- > 0) { console_putc(' '); }
-        write_u64(list[i].ticks); console_write("        ");
-        write_u64(list[i].switches); console_write("         ");
-        console_write(list[i].name); console_putc('\n');
+        write_u64(list[i].ticks);
+        console_write("        ");
+        write_u64(list[i].switches);
+        console_write("         ");
+        console_write(list[i].name);
+        console_putc('\n');
     }
 }
 
@@ -189,6 +210,7 @@ static void diag_apic(void)
     console_write("Interrupt controller: ");
     console_write(irq_is_apic_mode() ? "APIC (LAPIC + IOAPIC, 8259 PIC masked)\n"
                                      : "Legacy 8259 PIC fallback\n");
+
     if (lapic_is_initialized()) {
         console_write("Local APIC: ");
         if (lapic_is_x2apic()) { console_write("x2APIC (MSR)"); }
@@ -199,13 +221,16 @@ static void diag_apic(void)
             console_write(" ticks per 10 ms (div 16)\n");
         }
     }
+
     const struct acpi_apic_info *info = acpi_get_apic_info();
     if (info != NULL) {
         console_write("ACPI MADT CPUs: "); write_u64(info->cpu_count); console_putc('\n');
     }
+
     if (ioapic_is_initialized()) {
-        for (size_t i = 0; i < ioapic_get_count(); i++) {
-            uint8_t id = 0; uint64_t phys = 0; uint32_t gsi_base = 0, pins = 0;
+        size_t count = ioapic_get_count();
+        for (size_t i = 0; i < count; i++) {
+            uint8_t id = 0; uint64_t phys = 0; uint32_t gsi_base = 0; uint32_t pins = 0;
             if (ioapic_get_details(i, &id, &phys, &gsi_base, &pins)) {
                 console_write("IOAPIC #"); write_u64(id);
                 console_write(": "); write_hex64(phys);
@@ -233,7 +258,7 @@ static void diag_alloc(void)
     if (page == NULL) { console_write("Allocation failed: no free physical pages.\n"); return; }
     bool f1 = pmm_free_page(page);
     bool f2 = !pmm_free_page(page);
-    console_write((f1 && f2) ? "Allocated, zeroed, freed (O(1) bitmap), and rejected double-free. OK\n"
+    console_write((f1 && f2) ? "Allocated, zeroed, freed (O(1) refcount), and rejected double-free. OK\n"
                              : "Page allocator check failed.\n");
 }
 
@@ -271,8 +296,8 @@ static void diag_selftest(void)
     bool locked_ok = spinlock_is_locked(&test_lock) && !spinlock_try_acquire(&test_lock);
     spinlock_irq_restore(&test_lock, irq_flags);
     bool unlocked_ok = !spinlock_is_locked(&test_lock);
-    console_write("  ["); console_write((locked_ok && unlocked_ok) ? "PASS" : "FAIL");
-    console_write("] Spinlock acquire/try_acquire/release\n");
+    console_write((locked_ok && unlocked_ok) ? "  [PASS] Spinlock acquire/try_acquire/release\n"
+                                             : "  [FAIL] Spinlock acquire/try_acquire/release\n");
 
     bool pmm_ok = false;
     uint64_t pmm_before = pmm_free_pages();
@@ -280,8 +305,8 @@ static void diag_selftest(void)
     if (p != NULL) {
         pmm_ok = pmm_free_page(p) && !pmm_free_page(p) && (pmm_free_pages() == pmm_before);
     }
-    console_write("  ["); console_write(pmm_ok ? "PASS" : "FAIL");
-    console_write("] PMM O(1) bitmap alloc/free/double-free guard\n");
+    console_write(pmm_ok ? "  [PASS] PMM O(1) refcount alloc/ref/free/double-free guard\n"
+                         : "  [FAIL] PMM O(1) refcount alloc/ref/free/double-free guard\n");
 
     struct heap_stats before_hs, after_hs;
     bool heap_ok = heap_get_stats(&before_hs);
@@ -301,7 +326,8 @@ static void diag_selftest(void)
                 for (size_t i = 0; i < 128U; i++) { if (a2[i] != 0x5AU) { heap_ok = false; } }
                 kfree(a2);
             }
-            kfree(b); kfree(big);
+            kfree(b);
+            kfree(big);
         }
         if (!heap_validate() || !heap_get_stats(&after_hs) ||
             after_hs.active_allocations != before_hs.active_allocations ||
@@ -309,19 +335,25 @@ static void diag_selftest(void)
             heap_ok = false;
         }
     }
-    console_write("  ["); console_write(heap_ok ? "PASS" : "FAIL");
-    console_write("] Kernel heap alloc/calloc/realloc/expand/coalesce\n");
+    console_write(heap_ok ? "  [PASS] Kernel heap alloc/calloc/realloc/expand/coalesce\n"
+                          : "  [FAIL] Kernel heap alloc/calloc/realloc/expand/coalesce\n");
 
     uint64_t free_before = pmm_free_pages();
     bool vmm_ok = false;
     struct vmm_address_space test_space;
     if (vmm_create_address_space(&test_space)) {
-        void *page1 = pmm_alloc_page(), *page2 = pmm_alloc_page();
+        void *page1 = pmm_alloc_page();
+        void *page2 = pmm_alloc_page();
         if (page1 != NULL && page2 != NULL) {
-            uint64_t p1 = pmm_virt_to_phys(page1), p2 = pmm_virt_to_phys(page2);
-            uint64_t va1 = 0x0000000000400000ULL, va2 = 0x0000000000801000ULL;
-            bool mapped = vmm_map_page_in(&test_space, va1, p1, VMM_FLAG_WRITABLE | VMM_FLAG_USER) &&
-                          vmm_map_page_in(&test_space, va2, p2, VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE);
+            uint64_t p1 = pmm_virt_to_phys(page1);
+            uint64_t p2 = pmm_virt_to_phys(page2);
+            uint64_t va1 = 0x0000000000400000ULL;
+            uint64_t va2 = 0x0000000000801000ULL;
+
+            bool mapped =
+                vmm_map_page_in(&test_space, va1, p1, VMM_FLAG_WRITABLE | VMM_FLAG_USER) &&
+                vmm_map_page_in(&test_space, va2, p2, VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE);
+
             uint64_t t1 = 0, t2 = 0, unmapped_phys = 0;
             bool checked = mapped &&
                            vmm_check_user_range(&test_space, va1, 4096U, true) &&
@@ -329,8 +361,11 @@ static void diag_selftest(void)
                            vmm_translate(&test_space, va1 + 0x123ULL, &t1) &&
                            vmm_translate(&test_space, va2 + 0x45ULL, &t2) &&
                            t1 == (p1 + 0x123ULL) && t2 == (p2 + 0x45ULL);
-            bool unmapped = checked && vmm_unmap_page_in(&test_space, va1, &unmapped_phys) &&
+
+            bool unmapped = checked &&
+                            vmm_unmap_page_in(&test_space, va1, &unmapped_phys) &&
                             unmapped_phys == p1 && !vmm_translate(&test_space, va1, NULL);
+
             vmm_ok = unmapped && pmm_free_page(page1) &&
                      vmm_destroy_address_space(&test_space, true) &&
                      (pmm_free_pages() == free_before);
@@ -340,8 +375,8 @@ static void diag_selftest(void)
             (void)vmm_destroy_address_space(&test_space, true);
         }
     }
-    console_write("  ["); console_write(vmm_ok ? "PASS" : "FAIL");
-    console_write("] VMM address space & user-range guard (0 leaked pages)\n");
+    console_write(vmm_ok ? "  [PASS] VMM address space & user-range guard (0 leaked pages)\n"
+                         : "  [FAIL] VMM address space & user-range guard (0 leaked pages)\n");
 
     bool sched_ok = false;
     if (sched_is_initialized()) {
@@ -352,15 +387,17 @@ static void diag_selftest(void)
         int t_spin = kthread_create("test-spin", test_spinner_worker, &ctx, true);
         int t_sleep = kthread_create("test-sleep", test_sleeper_worker, &ctx, true);
         if (t_spin > 0 && t_sleep > 0) {
-            int j1 = kthread_join(t_sleep), j2 = kthread_join(t_spin);
+            int j1 = kthread_join(t_sleep);
+            int j2 = kthread_join(t_spin);
             bool got_s1 = heap_get_stats(&hs_s1);
             sched_ok = (j1 == 0) && (j2 == 0) && (ctx.sleeper_steps == 4ULL) &&
                        (ctx.spin_loops > 0ULL) && got_s0 && got_s1 &&
-                       (hs_s1.active_allocations == hs_s0.active_allocations) && heap_validate();
+                       (hs_s1.active_allocations == hs_s0.active_allocations) &&
+                       heap_validate();
         }
     }
-    console_write("  ["); console_write(sched_ok ? "PASS" : "FAIL");
-    console_write("] Preemptive scheduler create/preempt/sleep/join\n");
+    console_write(sched_ok ? "  [PASS] Preemptive scheduler create/preempt/sleep/join\n"
+                           : "  [FAIL] Preemptive scheduler create/preempt/sleep/join\n");
 
     bool vfs_ok = false;
     if (vfs_is_initialized()) {
@@ -370,7 +407,8 @@ static void diag_selftest(void)
         struct vfs_stat osrel;
         bool has_initrd = (vfs_stat("/", "/etc/os-release", &osrel) == 0 && osrel.st_size > 0);
         int mk = vfs_mkdir("/", "/.selftest", 0755U);
-        int fd1 = vfs_open(fds, "/", "/.selftest/data.txt", VFS_O_RDWR | VFS_O_CREAT | VFS_O_TRUNC, 0644U);
+        int fd1 = vfs_open(fds, "/", "/.selftest/data.txt",
+                           VFS_O_RDWR | VFS_O_CREAT | VFS_O_TRUNC, 0644U);
         int fd2 = (fd1 >= 0) ? vfs_dup(fds, fd1) : -1;
         bool io_ok = false;
         if (mk == 0 && fd1 >= 0 && fd2 >= 0) {
@@ -389,13 +427,64 @@ static void diag_selftest(void)
         int rm_dir = vfs_rmdir("/", "/.selftest");
         bool got_v1 = heap_get_stats(&hs_v1);
         vfs_ok = has_initrd && io_ok && (rm_dir == 0) && got_v0 && got_v1 &&
-                 (hs_v1.active_allocations == hs_v0.active_allocations) && heap_validate();
+                 (hs_v1.active_allocations == hs_v0.active_allocations) &&
+                 heap_validate();
     }
-    console_write("  ["); console_write(vfs_ok ? "PASS" : "FAIL");
-    console_write("] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n");
+    console_write(vfs_ok ? "  [PASS] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n"
+                         : "  [FAIL] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n");
+
+    /* 7. VMM CoW clone + write-fault split + Pipe test */
+    uint64_t cow_free_before = pmm_free_pages();
+    bool cow_ok = false;
+    struct vmm_address_space src_sp, dst_sp;
+    if (vmm_create_address_space(&src_sp)) {
+        void *pg = pmm_alloc_page();
+        if (pg != NULL) {
+            uint64_t orig_phys = pmm_virt_to_phys(pg);
+            uint64_t va = 0x0000000000600000ULL;
+            memset(pg, 0x33, VMM_PAGE_SIZE);
+            if (vmm_map_page_in(&src_sp, va, orig_phys, VMM_FLAG_WRITABLE | VMM_FLAG_USER) &&
+                vmm_clone_address_space_cow(&dst_sp, &src_sp)) {
+                bool shared = (pmm_get_refcount(orig_phys) == 2U);
+                bool split = shared && vmm_handle_cow_fault(&dst_sp, va);
+                uint64_t dst_phys = 0;
+                bool distinct = split && vmm_translate(&dst_sp, va, &dst_phys) &&
+                                dst_phys != orig_phys &&
+                                pmm_get_refcount(orig_phys) == 1U &&
+                                (*(uint8_t *)pmm_phys_to_virt(dst_phys) == 0x33U);
+                bool d1 = vmm_destroy_address_space(&dst_sp, true);
+                bool d2 = vmm_destroy_address_space(&src_sp, true);
+                cow_ok = distinct && d1 && d2 && (pmm_free_pages() == cow_free_before);
+            } else {
+                (void)vmm_destroy_address_space(&src_sp, true);
+            }
+        } else {
+            (void)vmm_destroy_address_space(&src_sp, true);
+        }
+    }
+    console_write(cow_ok ? "  [PASS] VMM Copy-on-Write clone/split/reclaim (0 leaked pages)\n"
+                         : "  [FAIL] VMM Copy-on-Write clone/split/reclaim (0 leaked pages)\n");
+
+    bool pipe_ok = false;
+    {
+        struct vfs_fd_table *fds = vfs_kernel_fd_table();
+        int pfds[2] = { -1, -1 };
+        if (pipe_create(fds, pfds) == 0) {
+            char pbuf[16];
+            memset(pbuf, 0, sizeof(pbuf));
+            int64_t pw = vfs_write(fds, pfds[1], "PipeOK!", 7U);
+            int64_t pr = vfs_read(fds, pfds[0], pbuf, 16U);
+            (void)vfs_close(fds, pfds[1]);
+            int64_t eof = vfs_read(fds, pfds[0], pbuf, 16U);
+            (void)vfs_close(fds, pfds[0]);
+            pipe_ok = (pw == 7) && (pr == 7) && (eof == 0) && (strcmp(pbuf, "PipeOK!") == 0);
+        }
+    }
+    console_write(pipe_ok ? "  [PASS] Kernel IPC pipe read/write/EOF\n"
+                          : "  [FAIL] Kernel IPC pipe read/write/EOF\n");
 
     console_write("Self-test summary: ");
-    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok)
+    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok)
                       ? "ALL PASSED\n" : "FAILED\n");
 }
 
@@ -453,14 +542,17 @@ void shell_run(bool keyboard_available)
             if (console_read(&ch, 1U) <= 0) { continue; }
             if (ch == '\r') { ch = '\n'; }
             if (ch == '\n') { console_putc('\n'); input[len] = '\0'; break; }
-            if (ch == '\b') { if (len > 0) { len--; console_write("\b \b"); } continue; }
+            if (ch == '\b') {
+                if (len > 0) { len--; console_write("\b \b"); }
+                continue;
+            }
             if (ch >= 0x20 && ch <= 0x7E && len < INPUT_CAPACITY - 1U) {
                 input[len++] = ch;
                 console_putc(ch);
             }
         }
         if (strcmp(input, "help") == 0) {
-            console_write("kshell commands: help, mem, heap, apic, cpu, ps, selftest, reboot, halt\n");
+            console_write("kshell: help, mem, heap, apic, cpu, ps, selftest, reboot, halt\n");
         } else if (strcmp(input, "mem") == 0) { diag_memory(); }
         else if (strcmp(input, "heap") == 0) { diag_heap(); }
         else if (strcmp(input, "apic") == 0) { diag_apic(); }

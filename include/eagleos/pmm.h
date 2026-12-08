@@ -22,6 +22,8 @@ struct pmm_memmap_summary {
 
 bool pmm_init(struct limine_memmap_response *memory_map, uint64_t hhdm_offset);
 void *pmm_alloc_page(void);
+bool pmm_ref_phys(uint64_t physical_address);
+uint16_t pmm_get_refcount(uint64_t physical_address);
 bool pmm_free_page(void *page);
 uint64_t pmm_total_pages(void);
 uint64_t pmm_free_pages(void);

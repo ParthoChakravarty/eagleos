@@ -1,2 +1,5 @@
 Hello, user!
-EagleOS v0.5.0 is running standalone Ring 3 programs on your x86-64 CPU.
+EagleOS v0.6.0 supports real Unix pipelines, CoW fork(), signals, and UTF-8!
+Box test: ┌──────────┐
+          │ EagleOS  │ → ✓
+          └──────────┘

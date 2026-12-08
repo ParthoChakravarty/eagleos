@@ -1,12 +1,16 @@
-EagleOS v0.5.0
-==============
-You are now running in Ring 3 (/bin/sh), spawned by /bin/init over SYSCALL/SYSRET.
+EagleOS v0.6.0 — Unix Process & Terminal Model
+==============================================
+Key features active right now:
+  • PID 1 /bin/init supervising Ring 3 /bin/sh
+  • fork() with Copy-on-Write (CoW) paging + execve()
+  • pipe() IPC, brk()/malloc(), anonymous mmap()/munmap()
+  • FPU/SSE context switching (FXSAVE/FXRSTOR)
+  • POSIX signals (SIGINT via Ctrl+C, SIGTERM, SIGKILL, SIGPIPE)
+  • Full-screen dark-slate UTF-8 anti-aliased ANSI terminal
+  • Shell operators: ; && || | > >> < and quoted arguments
 
-Standalone Ring 3 ELF64 programs in /bin:
-  /bin/init       First Ring 3 process (respawns /bin/sh on exit)
-  /bin/sh         Interactive shell with cursor, arrows, history, Tab completion
-  /bin/hello      Prints PID, argv, and AT_EXECFN from ELF auxv
-  /bin/ls         Directory lister (-l, -a, -la)
-  /bin/cat        File reader
-  /bin/uname      System info (-a, -s, -n, -r, -m)
-  /bin/faulttest  Ring 3 isolation test (null | div0 | kread | badptr)
+Try:
+  forktest
+  ls /bin | wc -l
+  cat /etc/os-release | grep -n Eagle
+  echo "Hello EagleOS → UTF-8 ✓" > /tmp_msg.txt && cat /tmp_msg.txt && rm /tmp_msg.txt

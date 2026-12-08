@@ -10,6 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
+/* Syscall wrappers */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -24,14 +25,31 @@ int sys_rmdir(const char *path);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);
+int sys_getppid(void);
 int sys_sleep_ms(uint64_t ms);
 int sys_spawn(const char *path, const char *const *argv);
+int sys_fork(void);
+int sys_execve(const char *path, const char *const *argv);
 int sys_waitpid(int pid, int *status_out);
+int sys_waitpid_flags(int pid, int *status_out, uint32_t flags);
+int sys_pipe(int fds[2]);
+void *sys_brk(void *addr);
+void *sys_mmap(void *addr, size_t len, uint32_t prot, uint32_t flags);
+int sys_munmap(void *addr, size_t len);
+int sys_kill(int pid, int sig);
+int sys_sigaction(int sig, uint64_t handler);
+int sys_ioctl(int fd, uint32_t req, void *arg);
 uint64_t sys_uptime_ms(void);
 int sys_dup(int oldfd);
 int sys_dup2(int oldfd, int newfd);
 int64_t sys_sysctl(uint32_t cmd);
 
+/* User-space heap allocator (backed by sys_brk) */
+void *malloc(size_t size);
+void *calloc(size_t count, size_t size);
+void free(void *ptr);
+
+/* String & memory helpers */
 void *memcpy(void *dst, const void *src, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 void *memset(void *dst, int value, size_t n);
@@ -42,6 +60,7 @@ int strncmp(const char *left, const char *right, size_t n);
 size_t strlcpy(char *dst, const char *src, size_t size);
 const char *strchr(const char *s, int c);
 
+/* Console I/O helpers */
 void putc_fd(int fd, char c);
 void write_str_fd(int fd, const char *s);
 void print(const char *s);

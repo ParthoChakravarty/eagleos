@@ -1,28 +1,75 @@
 #include <eagleos_user.h>
 
-#define LINE_CAP     192U
+#define LINE_CAP     256U
 #define HISTORY_MAX  16U
-#define MAX_TOKENS   16U
+#define MAX_TOKENS   48U
+#define MAX_ARGS     16U
+#define MAX_PIPE_CMD 6U
+
+enum tok_kind {
+    TOK_WORD = 0,
+    TOK_SEMI,       /* ; */
+    TOK_AND,        /* && */
+    TOK_OR,         /* || */
+    TOK_PIPE,       /* | */
+    TOK_REDIR_OUT,  /* > */
+    TOK_REDIR_APP,  /* >> */
+    TOK_REDIR_IN    /* < */
+};
+
+struct token {
+    enum tok_kind kind;
+    char *text;
+};
+
+struct simple_cmd {
+    char *argv[MAX_ARGS];
+    size_t argc;
+    const char *redir_in;
+    const char *redir_out;
+    bool redir_append;
+};
 
 static char history[HISTORY_MAX][LINE_CAP];
 static size_t history_count = 0;
 
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
-    "mkdir", "touch", "write", "rm", "rmdir", "stat", "sleep",
-    "ps", "mem", "heap", "apic", "cpu", "uptime", "alloc",
-    "selftest", "reboot", "halt", "exit", NULL
+    "mkdir", "touch", "write", "rm", "rmdir", "stat",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "alloc",
+    "selftest", "kill", "reboot", "halt", "exit",
+    NULL
 };
+
+static void set_tty_fg(int pid, bool enable_isig)
+{
+    struct eagleos_termios t;
+    if (sys_ioctl(0, EAGLEOS_TCGETS, &t) == 0) {
+        if (enable_isig) { t.c_lflag |= EAGLEOS_ISIG; }
+        else { t.c_lflag &= ~EAGLEOS_ISIG; }
+        (void)sys_ioctl(0, EAGLEOS_TCSETS, &t);
+    }
+    (void)sys_ioctl(0, EAGLEOS_TIOCSPGRP, &pid);
+}
 
 static void print_prompt(void)
 {
     char cwd[EAGLEOS_PATH_MAX];
     if (sys_getcwd(cwd, sizeof(cwd)) < 0) { strlcpy(cwd, "/", sizeof(cwd)); }
-    print("eagle:"); print(cwd); print("$ ");
+    print("\x1b[1;36meagle\x1b[0m:\x1b[32m");
+    print(cwd);
+    print("\x1b[0m$ ");
 }
 
-static void move_cursor_left(size_t count) { while (count-- > 0U) { print("\x1b[D"); } }
-static void move_cursor_right(size_t count) { while (count-- > 0U) { print("\x1b[C"); } }
+static void move_cursor_left(size_t count)
+{
+    while (count-- > 0U) { print("\x1b[D"); }
+}
+
+static void move_cursor_right(size_t count)
+{
+    while (count-- > 0U) { print("\x1b[C"); }
+}
 
 static void redraw_tail(const char *buf, size_t len, size_t pos)
 {
@@ -48,7 +95,9 @@ static void history_push(const char *line)
     if (history_count < HISTORY_MAX) {
         strlcpy(history[history_count++], line, LINE_CAP);
     } else {
-        for (size_t i = 1U; i < HISTORY_MAX; i++) { strlcpy(history[i - 1U], history[i], LINE_CAP); }
+        for (size_t i = 1U; i < HISTORY_MAX; i++) {
+            strlcpy(history[i - 1U], history[i], LINE_CAP);
+        }
         strlcpy(history[HISTORY_MAX - 1U], line, LINE_CAP);
     }
 }
@@ -59,13 +108,17 @@ static bool has_prefix(const char *str, const char *prefix)
 }
 
 static void collect_match(
-    const char *candidate, const char *prefix, bool is_dir,
-    char *best, bool *best_is_dir, size_t *match_count
+    const char *candidate,
+    const char *prefix,
+    bool is_dir,
+    char *best,
+    bool *best_is_dir,
+    size_t *match_count
 )
 {
-    if (!has_prefix(candidate, prefix) || strcmp(candidate, ".") == 0 || strcmp(candidate, "..") == 0) {
-        return;
-    }
+    if (!has_prefix(candidate, prefix)) { return; }
+    if (strcmp(candidate, ".") == 0 || strcmp(candidate, "..") == 0) { return; }
+
     if (*match_count == 0U) {
         strlcpy(best, candidate, EAGLEOS_NAME_MAX + 2U);
         *best_is_dir = is_dir;
@@ -88,6 +141,14 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
     bool first_word = true;
     for (size_t i = 0; i < word_start; i++) {
         if (buf[i] != ' ' && buf[i] != '\t') { first_word = false; break; }
+    }
+    /* Treat token immediately after ;, |, &&, || as a command word too. */
+    if (!first_word && word_start >= 2U) {
+        size_t prev = word_start;
+        while (prev > 0U && (buf[prev - 1U] == ' ' || buf[prev - 1U] == '\t')) { prev--; }
+        if (prev > 0U && (buf[prev - 1U] == '|' || buf[prev - 1U] == ';' || buf[prev - 1U] == '&')) {
+            first_word = true;
+        }
     }
 
     size_t tok_len = *pos - word_start;
@@ -125,13 +186,17 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
         if (last_slash != NULL) {
             size_t dlen = (size_t)(last_slash - token);
             if (dlen == 0U) { strlcpy(dir_path, "/", sizeof(dir_path)); }
-            else if (dlen < sizeof(dir_path)) { memcpy(dir_path, token, dlen); dir_path[dlen] = '\0'; }
+            else if (dlen < sizeof(dir_path)) {
+                memcpy(dir_path, token, dlen);
+                dir_path[dlen] = '\0';
+            }
             prefix = last_slash + 1;
         }
         struct eagleos_dirent ent;
         for (size_t idx = 0;; idx++) {
             if (sys_readdir(dir_path, idx, &ent) < 0) { break; }
-            collect_match(ent.name, prefix, ent.type == EAGLEOS_TYPE_DIR, best, &best_is_dir, &matches);
+            collect_match(ent.name, prefix, ent.type == EAGLEOS_TYPE_DIR,
+                          best, &best_is_dir, &matches);
         }
     }
 
@@ -196,10 +261,14 @@ static bool read_line_interactive(char *buf, size_t cap)
     size_t len = 0, pos = 0, hist_idx = history_count;
     buf[0] = '\0';
 
+    /* Disable ISIG while editing at the shell prompt so Ctrl+C cancels line. */
+    set_tty_fg(0, false);
+
     for (;;) {
         char ch = '\0';
         if (sys_read(0, &ch, 1U) <= 0) { continue; }
         if (ch == '\r') { ch = '\n'; }
+
         if (ch == '\n') {
             if (pos < len) { move_cursor_right(len - pos); }
             putc_fd(1, '\n');
@@ -212,7 +281,10 @@ static bool read_line_interactive(char *buf, size_t cap)
             buf[0] = '\0';
             return true;
         }
-        if (ch == '\t') { handle_tab_completion(buf, &len, &pos); continue; }
+        if (ch == '\t') {
+            handle_tab_completion(buf, &len, &pos);
+            continue;
+        }
         if (ch == '\b' || ch == 0x7F) {
             if (pos > 0U) {
                 memmove(buf + pos - 1U, buf + pos, len - pos + 1U);
@@ -226,25 +298,29 @@ static bool read_line_interactive(char *buf, size_t cap)
             char seq1 = '\0', seq2 = '\0';
             if (sys_read(0, &seq1, 1U) <= 0 || seq1 != '[') { continue; }
             if (sys_read(0, &seq2, 1U) <= 0) { continue; }
-            if (seq2 == 'D' && pos > 0U) { pos--; move_cursor_left(1U); }
-            else if (seq2 == 'C' && pos < len) { pos++; move_cursor_right(1U); }
-            else if (seq2 == 'A' && hist_idx > 0U) { hist_idx--; replace_line(buf, &len, &pos, history[hist_idx]); }
-            else if (seq2 == 'B') {
-                if (hist_idx + 1U < history_count) { hist_idx++; replace_line(buf, &len, &pos, history[hist_idx]); }
-                else if (hist_idx < history_count) { hist_idx = history_count; replace_line(buf, &len, &pos, ""); }
-            } else if (seq2 == 'H' && pos > 0U) { move_cursor_left(pos); pos = 0U; }
-            else if (seq2 == 'F' && pos < len) { move_cursor_right(len - pos); pos = len; }
+            if (seq2 == 'D') { if (pos > 0U) { pos--; move_cursor_left(1U); } }
+            else if (seq2 == 'C') { if (pos < len) { pos++; move_cursor_right(1U); } }
+            else if (seq2 == 'A') {
+                if (hist_idx > 0U) { hist_idx--; replace_line(buf, &len, &pos, history[hist_idx]); }
+            } else if (seq2 == 'B') {
+                if (hist_idx + 1U < history_count) {
+                    hist_idx++; replace_line(buf, &len, &pos, history[hist_idx]);
+                } else if (hist_idx < history_count) {
+                    hist_idx = history_count; replace_line(buf, &len, &pos, "");
+                }
+            } else if (seq2 == 'H') { if (pos > 0U) { move_cursor_left(pos); pos = 0U; } }
+            else if (seq2 == 'F') { if (pos < len) { move_cursor_right(len - pos); pos = len; } }
             else if (seq2 == '3') {
                 char tilde = '\0';
                 (void)sys_read(0, &tilde, 1U);
                 if (tilde == '~' && pos < len) {
                     memmove(buf + pos, buf + pos + 1U, len - pos);
-                    len--;
-                    redraw_tail(buf, len, pos);
+                    len--; redraw_tail(buf, len, pos);
                 }
             }
             continue;
         }
+
         if (ch >= 0x20 && ch <= 0x7E && len + 1U < cap) {
             memmove(buf + pos + 1U, buf + pos, len - pos + 1U);
             buf[pos] = ch;
@@ -255,106 +331,445 @@ static bool read_line_interactive(char *buf, size_t cap)
     }
 }
 
-static size_t tokenize(char *line, char **argv, size_t max_args)
+/* Lexer supporting quotes ("...", '...'), ;, &&, ||, |, >, >>, <. */
+static size_t lex_line(const char *line, char *pool, size_t pool_cap,
+                       struct token *out, size_t max_toks)
 {
-    size_t argc = 0;
-    char *p = line;
-    while (*p != '\0' && argc + 1U < max_args) {
+    size_t ntok = 0;
+    size_t pool_pos = 0;
+    const char *p = line;
+
+    while (*p != '\0' && ntok < max_toks) {
         while (*p == ' ' || *p == '\t') { p++; }
         if (*p == '\0') { break; }
-        argv[argc++] = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t') { p++; }
-        if (*p != '\0') { *p++ = '\0'; }
+
+        if (*p == ';') {
+            out[ntok++] = (struct token){ TOK_SEMI, NULL };
+            p++;
+            continue;
+        }
+        if (*p == '&' && p[1] == '&') {
+            out[ntok++] = (struct token){ TOK_AND, NULL };
+            p += 2;
+            continue;
+        }
+        if (*p == '|') {
+            if (p[1] == '|') {
+                out[ntok++] = (struct token){ TOK_OR, NULL };
+                p += 2;
+            } else {
+                out[ntok++] = (struct token){ TOK_PIPE, NULL };
+                p++;
+            }
+            continue;
+        }
+        if (*p == '>') {
+            if (p[1] == '>') {
+                out[ntok++] = (struct token){ TOK_REDIR_APP, NULL };
+                p += 2;
+            } else {
+                out[ntok++] = (struct token){ TOK_REDIR_OUT, NULL };
+                p++;
+            }
+            continue;
+        }
+        if (*p == '<') {
+            out[ntok++] = (struct token){ TOK_REDIR_IN, NULL };
+            p++;
+            continue;
+        }
+
+        if (pool_pos + 1U >= pool_cap) { break; }
+        char *word = pool + pool_pos;
+        char quote = '\0';
+
+        while (*p != '\0') {
+            if (quote == '\0') {
+                if (*p == ' ' || *p == '\t' || *p == ';' || *p == '|' ||
+                    *p == '>' || *p == '<' || (*p == '&' && p[1] == '&')) {
+                    break;
+                }
+                if (*p == '"' || *p == '\'') {
+                    quote = *p++;
+                    continue;
+                }
+            } else {
+                if (*p == quote) {
+                    quote = '\0';
+                    p++;
+                    continue;
+                }
+            }
+            if (pool_pos + 2U < pool_cap) {
+                pool[pool_pos++] = *p;
+            }
+            p++;
+        }
+        pool[pool_pos++] = '\0';
+        out[ntok++] = (struct token){ TOK_WORD, word };
     }
-    argv[argc] = NULL;
-    return argc;
+
+    return ntok;
+}
+
+static bool is_builtin_name(const char *cmd)
+{
+    for (size_t i = 0; shell_builtins[i] != NULL; i++) {
+        if (strcmp(cmd, shell_builtins[i]) == 0) { return true; }
+    }
+    return false;
 }
 
 static void cmd_help(void)
 {
-    println("EagleOS v0.5.0 Ring 3 Shell (/bin/sh)");
+    println("\x1b[1;36mEagleOS v0.6.0 Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
-    println("  hello [ARGS]       Ring 3 demo showing PID, argv, and AT_EXECFN");
-    println("  ls [-la] [PATH]    List directory entries");
-    println("  cat FILE [...]     Print file contents");
-    println("  uname [-asrmn]     Show system name, hostname, release, arch");
-    println("  faulttest [MODE]   Test Ring 3 crash isolation (null|div0|kread|badptr)");
-    println("Shell built-ins & system utilities:");
-    println("  pwd, cd [PATH], mkdir, touch, write PATH TEXT, rm, rmdir, stat, echo");
-    println("  ps, sleep MS, uptime, mem, heap, apic, cpu, alloc, selftest, clear");
-    println("  version, about, exit, reboot, halt");
-    println("Editing: Left/Right arrows, Home/End, Delete, Up/Down history, Tab complete");
+    println("  hello, ls [-la], cat [FILE...], uname [-a], grep [-inv c] PAT");
+    println("  wc [-lwc] [FILE], sleep MS, forktest, faulttest [null|div0|kread|badptr]");
+    println("Shell built-ins:");
+    println("  pwd, cd, mkdir, touch, write, rm, rmdir, stat, echo, kill PID [SIG]");
+    println("  ps, uptime, mem, heap, apic, cpu, alloc, selftest, clear, version, exit, reboot, halt");
+    println("Operators: cmd1 && cmd2, cmd1 || cmd2, cmd1 ; cmd2, cmd1 | cmd2, >, >>, <, quotes");
+    println("Keys:      Left/Right/Home/End/Delete, Up/Down history, Tab complete, Ctrl+C (SIGINT)");
 }
 
-static void cmd_stat(const char *path)
+static int run_builtin(size_t argc, char **argv, bool *should_exit)
 {
-    if (path == NULL) { println("Usage: stat PATH"); return; }
-    struct eagleos_stat st;
-    int rc = sys_stat(path, &st);
-    if (rc < 0) { print_err("stat", path, rc); return; }
-    print("Path:  "); println(path);
-    print("Inode: "); print_u64(st.st_ino); println("");
-    print("Type:  "); println(st.st_type == EAGLEOS_TYPE_DIR ? "directory" : "regular file");
-    print("Mode:  "); print_octal_mode(st.st_mode); println("");
-    print("Links: "); print_u64(st.st_nlink); println("");
-    print("Size:  "); print_u64(st.st_size);
-    println(st.st_type == EAGLEOS_TYPE_DIR ? " entries" : " bytes");
-}
+    const char *cmd = argv[0];
 
-static void cmd_write(size_t argc, char **argv)
-{
-    if (argc < 2U) { println("Usage: write PATH TEXT..."); return; }
-    int fd = sys_open(argv[1], EAGLEOS_O_WRONLY | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
-    if (fd < 0) { print_err("write", argv[1], fd); return; }
-    for (size_t i = 2U; i < argc; i++) {
-        if (i > 2U) { (void)sys_write(fd, " ", 1U); }
-        (void)sys_write(fd, argv[i], strlen(argv[i]));
+    if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
+    if (strcmp(cmd, "about") == 0) {
+        println("EagleOS v0.6.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
+        return 0;
     }
-    (void)sys_write(fd, "\n", 1U);
-    (void)sys_close(fd);
-}
-
-static void cmd_uptime(void)
-{
-    uint64_t ms = sys_uptime_ms(), sec = ms / 1000ULL;
-    print("Uptime: "); print_u64(sec / 3600ULL); print("h ");
-    print_u64((sec / 60ULL) % 60ULL); print("m ");
-    print_u64(sec % 60ULL); print("s ("); print_u64(ms); println(" ms)");
-}
-
-static void run_external(const char *cmd, char **argv)
-{
-    char exec_path[EAGLEOS_PATH_MAX];
-    if (strchr(cmd, '/') != NULL) {
-        strlcpy(exec_path, cmd, sizeof(exec_path));
-    } else {
-        strlcpy(exec_path, "/bin/", sizeof(exec_path));
-        size_t base_len = strlen(exec_path);
-        strlcpy(exec_path + base_len, cmd, sizeof(exec_path) - base_len);
+    if (strcmp(cmd, "version") == 0 || strcmp(cmd, "ver") == 0) {
+        (void)sys_sysctl(SYSCTL_VERSION); return 0;
     }
-
-    int pid = sys_spawn(exec_path, (const char *const *)argv);
-    if (pid < 0) {
-        if (pid == -ENOENT) {
-            write_str_fd(2, "sh: command not found: "); write_str_fd(2, cmd); putc_fd(2, '\n');
-        } else {
-            print_err("sh", exec_path, pid);
+    if (strcmp(cmd, "clear") == 0) { print("\x1b[2J\x1b[H"); return 0; }
+    if (strcmp(cmd, "pwd") == 0) {
+        char cwd[EAGLEOS_PATH_MAX];
+        if (sys_getcwd(cwd, sizeof(cwd)) < 0) { return 1; }
+        println(cwd);
+        return 0;
+    }
+    if (strcmp(cmd, "cd") == 0) {
+        const char *target = (argc >= 2U) ? argv[1] : "/";
+        int rc = sys_chdir(target);
+        if (rc < 0) { print_err("cd", target, rc); return 1; }
+        return 0;
+    }
+    if (strcmp(cmd, "echo") == 0) {
+        for (size_t i = 1U; i < argc; i++) {
+            if (i > 1U) { putc_fd(1, ' '); }
+            print(argv[i]);
         }
-        return;
+        putc_fd(1, '\n');
+        return 0;
+    }
+    if (strcmp(cmd, "mkdir") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: mkdir PATH\n"); return 1; }
+        int rc = sys_mkdir(argv[1], 0755U);
+        if (rc < 0) { print_err("mkdir", argv[1], rc); return 1; }
+        return 0;
+    }
+    if (strcmp(cmd, "touch") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: touch PATH\n"); return 1; }
+        int fd = sys_open(argv[1], EAGLEOS_O_WRONLY | EAGLEOS_O_CREAT, 0644U);
+        if (fd < 0) { print_err("touch", argv[1], fd); return 1; }
+        (void)sys_close(fd);
+        return 0;
+    }
+    if (strcmp(cmd, "write") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: write PATH TEXT...\n"); return 1; }
+        int fd = sys_open(argv[1], EAGLEOS_O_WRONLY | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+        if (fd < 0) { print_err("write", argv[1], fd); return 1; }
+        for (size_t i = 2U; i < argc; i++) {
+            if (i > 2U) { (void)sys_write(fd, " ", 1U); }
+            (void)sys_write(fd, argv[i], strlen(argv[i]));
+        }
+        (void)sys_write(fd, "\n", 1U);
+        (void)sys_close(fd);
+        return 0;
+    }
+    if (strcmp(cmd, "rm") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: rm PATH\n"); return 1; }
+        int rc = sys_unlink(argv[1]);
+        if (rc < 0) { print_err("rm", argv[1], rc); return 1; }
+        return 0;
+    }
+    if (strcmp(cmd, "rmdir") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: rmdir PATH\n"); return 1; }
+        int rc = sys_rmdir(argv[1]);
+        if (rc < 0) { print_err("rmdir", argv[1], rc); return 1; }
+        return 0;
+    }
+    if (strcmp(cmd, "stat") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: stat PATH\n"); return 1; }
+        struct eagleos_stat st;
+        int rc = sys_stat(argv[1], &st);
+        if (rc < 0) { print_err("stat", argv[1], rc); return 1; }
+        print("Path:  "); println(argv[1]);
+        print("Inode: "); print_u64(st.st_ino); println("");
+        print("Type:  "); println(st.st_type == EAGLEOS_TYPE_DIR ? "directory" : "regular file");
+        print("Mode:  "); print_octal_mode(st.st_mode); println("");
+        print("Links: "); print_u64(st.st_nlink); println("");
+        print("Size:  "); print_u64(st.st_size);
+        println(st.st_type == EAGLEOS_TYPE_DIR ? " entries" : " bytes");
+        return 0;
+    }
+    if (strcmp(cmd, "kill") == 0) {
+        if (argc < 2U) { write_str_fd(2, "Usage: kill PID [SIG]\n"); return 1; }
+        bool ok1 = false, ok2 = true;
+        uint64_t pid = parse_u64_str(argv[1], &ok1);
+        uint64_t sig = (argc >= 3U) ? parse_u64_str(argv[2], &ok2) : (uint64_t)SIGTERM;
+        if (!ok1 || !ok2) { write_str_fd(2, "kill: invalid pid/signal\n"); return 1; }
+        int rc = sys_kill((int)pid, (int)sig);
+        if (rc < 0) { print_err("kill", argv[1], rc); return 1; }
+        return 0;
+    }
+    if (strcmp(cmd, "uptime") == 0) {
+        uint64_t ms = sys_uptime_ms();
+        uint64_t sec = ms / 1000ULL;
+        print("Uptime: "); print_u64(sec / 3600ULL); print("h ");
+        print_u64((sec / 60ULL) % 60ULL); print("m ");
+        print_u64(sec % 60ULL); print("s ("); print_u64(ms); println(" ms)");
+        return 0;
+    }
+    if (strcmp(cmd, "ps") == 0)       { (void)sys_sysctl(SYSCTL_PS); return 0; }
+    if (strcmp(cmd, "mem") == 0)      { (void)sys_sysctl(SYSCTL_MEMINFO); return 0; }
+    if (strcmp(cmd, "heap") == 0)     { (void)sys_sysctl(SYSCTL_HEAPINFO); return 0; }
+    if (strcmp(cmd, "apic") == 0)     { (void)sys_sysctl(SYSCTL_APICINFO); return 0; }
+    if (strcmp(cmd, "cpu") == 0)      { (void)sys_sysctl(SYSCTL_CPUINFO); return 0; }
+    if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
+    if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
+    if (strcmp(cmd, "reboot") == 0)   { (void)sys_sysctl(SYSCTL_REBOOT); return 0; }
+    if (strcmp(cmd, "halt") == 0)     { (void)sys_sysctl(SYSCTL_HALT); return 0; }
+    if (strcmp(cmd, "exit") == 0)     { if (should_exit != NULL) { *should_exit = true; } return 0; }
+    return 127;
+}
+
+static bool apply_redirections(const struct simple_cmd *cmd)
+{
+    if (cmd->redir_in != NULL) {
+        int fd = sys_open(cmd->redir_in, EAGLEOS_O_RDONLY, 0);
+        if (fd < 0) { print_err("sh", cmd->redir_in, fd); return false; }
+        (void)sys_dup2(fd, 0);
+        if (fd != 0) { (void)sys_close(fd); }
+    }
+    if (cmd->redir_out != NULL) {
+        uint32_t flags = EAGLEOS_O_WRONLY | EAGLEOS_O_CREAT |
+                         (cmd->redir_append ? EAGLEOS_O_APPEND : EAGLEOS_O_TRUNC);
+        int fd = sys_open(cmd->redir_out, flags, 0644U);
+        if (fd < 0) { print_err("sh", cmd->redir_out, fd); return false; }
+        (void)sys_dup2(fd, 1);
+        if (fd != 1) { (void)sys_close(fd); }
+    }
+    return true;
+}
+
+static int run_pipeline(const struct simple_cmd *cmds, size_t ncmds, bool *should_exit)
+{
+    if (ncmds == 0U) { return 0; }
+
+    /* Single built-in with no redirection runs directly in the shell process (e.g. cd, exit). */
+    if (ncmds == 1U && cmds[0].argc > 0U && is_builtin_name(cmds[0].argv[0]) &&
+        cmds[0].redir_in == NULL && cmds[0].redir_out == NULL) {
+        return run_builtin(cmds[0].argc, (char **)cmds[0].argv, should_exit);
     }
 
-    int status = 0;
-    (void)sys_waitpid(pid, &status);
-    if (status != 0) {
-        print("[exit status "); print_i64(status); println("]");
+    int pipes[MAX_PIPE_CMD - 1U][2];
+    for (size_t i = 0; i + 1U < ncmds; i++) {
+        if (sys_pipe(pipes[i]) < 0) {
+            for (size_t j = 0; j < i; j++) {
+                (void)sys_close(pipes[j][0]);
+                (void)sys_close(pipes[j][1]);
+            }
+            write_str_fd(2, "sh: pipe failed\n");
+            return 1;
+        }
     }
+
+    int pids[MAX_PIPE_CMD];
+    for (size_t i = 0; i < ncmds; i++) { pids[i] = -1; }
+
+    for (size_t i = 0; i < ncmds; i++) {
+        int pid = sys_fork();
+        if (pid < 0) {
+            write_str_fd(2, "sh: fork failed\n");
+            break;
+        }
+        if (pid == 0) {
+            (void)sys_sigaction(SIGINT, SIG_DFL);
+            /* Child: wire stdin/stdout to pipes and close all raw pipe ends. */
+            if (i > 0U) {
+                (void)sys_dup2(pipes[i - 1U][0], 0);
+            }
+            if (i + 1U < ncmds) {
+                (void)sys_dup2(pipes[i][1], 1);
+            }
+            for (size_t j = 0; j + 1U < ncmds; j++) {
+                (void)sys_close(pipes[j][0]);
+                (void)sys_close(pipes[j][1]);
+            }
+
+            if (!apply_redirections(&cmds[i])) {
+                sys_exit(1);
+            }
+
+            if (cmds[i].argc == 0U) {
+                sys_exit(0);
+            }
+
+            if (is_builtin_name(cmds[i].argv[0])) {
+                int brc = run_builtin(cmds[i].argc, (char **)cmds[i].argv, NULL);
+                sys_exit(brc);
+            }
+
+            char exec_path[EAGLEOS_PATH_MAX];
+            if (strchr(cmds[i].argv[0], '/') != NULL) {
+                strlcpy(exec_path, cmds[i].argv[0], sizeof(exec_path));
+            } else {
+                strlcpy(exec_path, "/bin/", sizeof(exec_path));
+                size_t blen = strlen(exec_path);
+                strlcpy(exec_path + blen, cmds[i].argv[0], sizeof(exec_path) - blen);
+            }
+
+            int erc = sys_execve(exec_path, (const char *const *)cmds[i].argv);
+            if (erc == -ENOENT) {
+                write_str_fd(2, "sh: command not found: ");
+                write_str_fd(2, cmds[i].argv[0]);
+                putc_fd(2, '\n');
+                sys_exit(127);
+            }
+            print_err("sh", exec_path, erc);
+            sys_exit(126);
+        }
+
+        pids[i] = pid;
+        if (i == ncmds - 1U) {
+            /* Give the foreground stage Ctrl+C SIGINT focus on the TTY. */
+            set_tty_fg(pid, true);
+        }
+    }
+
+    /* Parent closes all pipe FDs so downstream readers see EOF cleanly. */
+    for (size_t i = 0; i + 1U < ncmds; i++) {
+        (void)sys_close(pipes[i][0]);
+        (void)sys_close(pipes[i][1]);
+    }
+
+    int last_status = 0;
+    for (size_t i = 0; i < ncmds; i++) {
+        if (pids[i] > 0) {
+            int st = 0;
+            (void)sys_waitpid(pids[i], &st);
+            if (i == ncmds - 1U) {
+                last_status = st;
+            }
+        }
+    }
+
+    set_tty_fg(0, false);
+    return last_status;
+}
+
+static int execute_line(const char *line, bool *should_exit)
+{
+    char pool[LINE_CAP * 2U];
+    struct token toks[MAX_TOKENS];
+    size_t ntok = lex_line(line, pool, sizeof(pool), toks, MAX_TOKENS);
+    if (ntok == 0U) { return 0; }
+
+    size_t idx = 0;
+    int last_status = 0;
+    enum tok_kind pending_op = TOK_SEMI;
+
+    while (idx < ntok && !(*should_exit)) {
+        /* Parse one pipeline (cmd1 | cmd2 | ...) up to ;, &&, or ||. */
+        struct simple_cmd cmds[MAX_PIPE_CMD];
+        size_t ncmds = 0;
+        bool parse_err = false;
+
+        while (idx < ntok &&
+               toks[idx].kind != TOK_SEMI &&
+               toks[idx].kind != TOK_AND &&
+               toks[idx].kind != TOK_OR) {
+            if (ncmds >= MAX_PIPE_CMD) {
+                write_str_fd(2, "sh: pipeline too long\n");
+                parse_err = true;
+                break;
+            }
+            struct simple_cmd *c = &cmds[ncmds];
+            memset(c, 0, sizeof(*c));
+
+            while (idx < ntok &&
+                   toks[idx].kind != TOK_PIPE &&
+                   toks[idx].kind != TOK_SEMI &&
+                   toks[idx].kind != TOK_AND &&
+                   toks[idx].kind != TOK_OR) {
+                if (toks[idx].kind == TOK_WORD) {
+                    if (c->argc + 1U < MAX_ARGS) {
+                        c->argv[c->argc++] = toks[idx].text;
+                    }
+                    idx++;
+                } else if (toks[idx].kind == TOK_REDIR_OUT ||
+                           toks[idx].kind == TOK_REDIR_APP ||
+                           toks[idx].kind == TOK_REDIR_IN) {
+                    enum tok_kind rk = toks[idx].kind;
+                    idx++;
+                    if (idx >= ntok || toks[idx].kind != TOK_WORD) {
+                        write_str_fd(2, "sh: syntax error near redirection\n");
+                        parse_err = true;
+                        break;
+                    }
+                    if (rk == TOK_REDIR_IN) {
+                        c->redir_in = toks[idx].text;
+                    } else {
+                        c->redir_out = toks[idx].text;
+                        c->redir_append = (rk == TOK_REDIR_APP);
+                    }
+                    idx++;
+                } else {
+                    break;
+                }
+            }
+            c->argv[c->argc] = NULL;
+            if (parse_err) { break; }
+            if (c->argc > 0U || c->redir_in != NULL || c->redir_out != NULL) {
+                ncmds++;
+            }
+            if (idx < ntok && toks[idx].kind == TOK_PIPE) {
+                idx++;
+            }
+        }
+
+        if (parse_err) { return 2; }
+
+        bool should_run = true;
+        if (pending_op == TOK_AND && last_status != 0) { should_run = false; }
+        if (pending_op == TOK_OR  && last_status == 0) { should_run = false; }
+
+        if (should_run && ncmds > 0U) {
+            last_status = run_pipeline(cmds, ncmds, should_exit);
+        }
+
+        if (idx < ntok) {
+            pending_op = toks[idx].kind;
+            idx++;
+        }
+    }
+
+    return last_status;
 }
 
 int main(int argc, char **argv, char **envp)
 {
     (void)argc; (void)argv; (void)envp;
+    (void)sys_sigaction(SIGINT, SIG_IGN);
+
     char line[LINE_CAP];
-    char *tokens[MAX_TOKENS];
+    bool should_exit = false;
 
     for (;;) {
         print_prompt();
@@ -362,64 +777,11 @@ int main(int argc, char **argv, char **envp)
         if (line[0] == '\0') { continue; }
         history_push(line);
 
-        size_t ntok = tokenize(line, tokens, MAX_TOKENS);
-        if (ntok == 0U) { continue; }
-        const char *cmd = tokens[0];
-
-        if (strcmp(cmd, "help") == 0) { cmd_help(); }
-        else if (strcmp(cmd, "about") == 0) {
-            println("EagleOS v0.5.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
-            println("Running standalone ELF64 programs in isolated Ring 3 address spaces.");
-        } else if (strcmp(cmd, "version") == 0 || strcmp(cmd, "ver") == 0) { (void)sys_sysctl(SYSCTL_VERSION); }
-        else if (strcmp(cmd, "clear") == 0) { print("\x1b[2J\x1b[H"); }
-        else if (strcmp(cmd, "pwd") == 0) {
-            char cwd[EAGLEOS_PATH_MAX];
-            if (sys_getcwd(cwd, sizeof(cwd)) >= 0) { println(cwd); }
-        } else if (strcmp(cmd, "cd") == 0) {
-            const char *target = (ntok >= 2U) ? tokens[1] : "/";
-            int rc = sys_chdir(target);
-            if (rc < 0) { print_err("cd", target, rc); }
-        } else if (strcmp(cmd, "echo") == 0) {
-            for (size_t i = 1U; i < ntok; i++) { if (i > 1U) { putc_fd(1, ' '); } print(tokens[i]); }
-            putc_fd(1, '\n');
-        } else if (strcmp(cmd, "mkdir") == 0) {
-            if (ntok < 2U) { println("Usage: mkdir PATH"); }
-            else { int rc = sys_mkdir(tokens[1], 0755U); if (rc < 0) { print_err("mkdir", tokens[1], rc); } }
-        } else if (strcmp(cmd, "touch") == 0) {
-            if (ntok < 2U) { println("Usage: touch PATH"); }
-            else {
-                int fd = sys_open(tokens[1], EAGLEOS_O_WRONLY | EAGLEOS_O_CREAT, 0644U);
-                if (fd < 0) { print_err("touch", tokens[1], fd); } else { (void)sys_close(fd); }
-            }
-        } else if (strcmp(cmd, "write") == 0) { cmd_write(ntok, tokens); }
-        else if (strcmp(cmd, "rm") == 0) {
-            if (ntok < 2U) { println("Usage: rm PATH"); }
-            else { int rc = sys_unlink(tokens[1]); if (rc < 0) { print_err("rm", tokens[1], rc); } }
-        } else if (strcmp(cmd, "rmdir") == 0) {
-            if (ntok < 2U) { println("Usage: rmdir PATH"); }
-            else { int rc = sys_rmdir(tokens[1]); if (rc < 0) { print_err("rmdir", tokens[1], rc); } }
-        } else if (strcmp(cmd, "stat") == 0) { cmd_stat(ntok >= 2U ? tokens[1] : NULL); }
-        else if (strcmp(cmd, "sleep") == 0) {
-            bool ok = false;
-            uint64_t ms = parse_u64_str(ntok >= 2U ? tokens[1] : NULL, &ok);
-            if (!ok || ms > 60000ULL) { println("Usage: sleep MILLISECONDS (0..60000)"); }
-            else {
-                uint64_t t0 = sys_uptime_ms();
-                (void)sys_sleep_ms(ms);
-                print("Slept for "); print_u64(sys_uptime_ms() - t0); println(" ms.");
-            }
-        } else if (strcmp(cmd, "uptime") == 0) { cmd_uptime(); }
-        else if (strcmp(cmd, "ps") == 0) { (void)sys_sysctl(SYSCTL_PS); }
-        else if (strcmp(cmd, "mem") == 0) { (void)sys_sysctl(SYSCTL_MEMINFO); }
-        else if (strcmp(cmd, "heap") == 0) { (void)sys_sysctl(SYSCTL_HEAPINFO); }
-        else if (strcmp(cmd, "apic") == 0) { (void)sys_sysctl(SYSCTL_APICINFO); }
-        else if (strcmp(cmd, "cpu") == 0) { (void)sys_sysctl(SYSCTL_CPUINFO); }
-        else if (strcmp(cmd, "alloc") == 0) { (void)sys_sysctl(SYSCTL_ALLOC); }
-        else if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); }
-        else if (strcmp(cmd, "reboot") == 0) { (void)sys_sysctl(SYSCTL_REBOOT); }
-        else if (strcmp(cmd, "halt") == 0) { (void)sys_sysctl(SYSCTL_HALT); }
-        else if (strcmp(cmd, "exit") == 0) { return 0; }
-        else { run_external(cmd, tokens); }
+        int status = execute_line(line, &should_exit);
+        if (should_exit) { break; }
+        if (status > 128 && status != 130) {
+            print("\x1b[31m[exit status "); print_i64(status); println("]\x1b[0m");
+        }
     }
     return 0;
 }

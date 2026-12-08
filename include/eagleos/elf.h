@@ -8,7 +8,7 @@
 
 #define ELF_MAX_ARGS         16U
 #define ELF_USER_STACK_TOP   0x00007FFFFFF00000ULL
-#define ELF_USER_STACK_PAGES 8U
+#define ELF_USER_STACK_PAGES 8U /* 32 KiB */
 
 #define AT_NULL   0ULL
 #define AT_PHENT  4ULL
@@ -20,6 +20,7 @@
 struct elf_load_result {
     uint64_t entry_rip;
     uint64_t user_rsp;
+    uint64_t brk_start;
 };
 
 int elf_load_image(

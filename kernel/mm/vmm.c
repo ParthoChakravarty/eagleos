@@ -224,6 +224,171 @@ bool vmm_create_address_space(struct vmm_address_space *out_space)
     return true;
 }
 
+bool vmm_clone_address_space_cow(
+    struct vmm_address_space *dst_space,
+    struct vmm_address_space *src_space
+)
+{
+    if (!vmm_ready || dst_space == NULL || src_space == NULL ||
+        src_space->pml4_phys == 0 || src_space == &kernel_space) {
+        return false;
+    }
+
+    if (!vmm_create_address_space(dst_space)) {
+        return false;
+    }
+
+    bool src_active = ((read_cr3() & VMM_ADDR_MASK) == src_space->pml4_phys);
+    uint64_t irq = spinlock_irq_save(&src_space->lock);
+
+    uint64_t *src_pml4 = phys_to_table(src_space->pml4_phys);
+    uint64_t *dst_pml4 = phys_to_table(dst_space->pml4_phys);
+
+    for (size_t pml4_i = 0; pml4_i < 256U; pml4_i++) {
+        uint64_t pml4e = src_pml4[pml4_i];
+        if ((pml4e & VMM_FLAG_PRESENT) == 0) { continue; }
+
+        uint64_t *src_pdpt = phys_to_table(pml4e);
+        for (size_t pdpt_i = 0; pdpt_i < 512U; pdpt_i++) {
+            uint64_t pdpte = src_pdpt[pdpt_i];
+            if ((pdpte & VMM_FLAG_PRESENT) == 0 || (pdpte & VMM_FLAG_HUGE_PAGE) != 0) {
+                continue;
+            }
+
+            uint64_t *src_pd = phys_to_table(pdpte);
+            for (size_t pd_i = 0; pd_i < 512U; pd_i++) {
+                uint64_t pde = src_pd[pd_i];
+                if ((pde & VMM_FLAG_PRESENT) == 0 || (pde & VMM_FLAG_HUGE_PAGE) != 0) {
+                    continue;
+                }
+
+                uint64_t *src_pt = phys_to_table(pde);
+                for (size_t pt_i = 0; pt_i < 512U; pt_i++) {
+                    uint64_t pte = src_pt[pt_i];
+                    if ((pte & VMM_FLAG_PRESENT) == 0) { continue; }
+
+                    uint64_t phys = pte & VMM_ADDR_MASK;
+                    uint64_t va = ((uint64_t)pml4_i << 39) |
+                                  ((uint64_t)pdpt_i << 30) |
+                                  ((uint64_t)pd_i << 21) |
+                                  ((uint64_t)pt_i << 12);
+
+                    /* Mark writable pages read-only + CoW in both parent and child. */
+                    if ((pte & VMM_FLAG_WRITABLE) != 0) {
+                        pte = (pte & ~VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
+                        src_pt[pt_i] = pte;
+                        if (src_active) {
+                            invlpg(va);
+                        }
+                    }
+
+                    if (!pmm_ref_phys(phys)) {
+                        spinlock_irq_restore(&src_space->lock, irq);
+                        (void)vmm_destroy_address_space(dst_space, true);
+                        return false;
+                    }
+
+                    uint64_t *dst_pdpt = get_or_create_table(dst_pml4, pml4_i, true);
+                    uint64_t *dst_pd = (dst_pdpt != NULL) ? get_or_create_table(dst_pdpt, pdpt_i, true) : NULL;
+                    uint64_t *dst_pt = (dst_pd != NULL) ? get_or_create_table(dst_pd, pd_i, true) : NULL;
+                    if (dst_pt == NULL) {
+                        void *pv = pmm_phys_to_virt(phys);
+                        if (pv != NULL) { (void)pmm_free_page(pv); }
+                        spinlock_irq_restore(&src_space->lock, irq);
+                        (void)vmm_destroy_address_space(dst_space, true);
+                        return false;
+                    }
+
+                    dst_pt[pt_i] = pte;
+                }
+            }
+        }
+    }
+
+    spinlock_irq_restore(&src_space->lock, irq);
+    return true;
+}
+
+bool vmm_handle_cow_fault(struct vmm_address_space *space, uint64_t fault_va)
+{
+    if (!vmm_ready || space == NULL || space->pml4_phys == 0 ||
+        fault_va >= 0x0000800000000000ULL) {
+        return false;
+    }
+
+    uint64_t va = fault_va & ~(VMM_PAGE_SIZE - 1ULL);
+    size_t pml4_i = (size_t)((va >> 39) & 0x1FFU);
+    size_t pdpt_i = (size_t)((va >> 30) & 0x1FFU);
+    size_t pd_i   = (size_t)((va >> 21) & 0x1FFU);
+    size_t pt_i   = (size_t)((va >> 12) & 0x1FFU);
+
+    uint64_t irq = spinlock_irq_save(&space->lock);
+    const uint64_t *pml4 = phys_to_table(space->pml4_phys);
+    if ((pml4[pml4_i] & VMM_FLAG_PRESENT) == 0) {
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+    const uint64_t *pdpt = phys_to_table(pml4[pml4_i]);
+    if ((pdpt[pdpt_i] & VMM_FLAG_PRESENT) == 0 || (pdpt[pdpt_i] & VMM_FLAG_HUGE_PAGE) != 0) {
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+    const uint64_t *pd = phys_to_table(pdpt[pdpt_i]);
+    if ((pd[pd_i] & VMM_FLAG_PRESENT) == 0 || (pd[pd_i] & VMM_FLAG_HUGE_PAGE) != 0) {
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+    uint64_t *pt = phys_to_table(pd[pd_i]);
+    uint64_t pte = pt[pt_i];
+
+    if ((pte & (VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_COW)) !=
+        (VMM_FLAG_PRESENT | VMM_FLAG_USER | VMM_FLAG_COW)) {
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+
+    uint64_t old_phys = pte & VMM_ADDR_MASK;
+    uint16_t refs = pmm_get_refcount(old_phys);
+
+    if (refs <= 1U) {
+        /* Sole remaining owner: promote back to writable in-place without copying. */
+        pt[pt_i] = (pte & ~VMM_FLAG_COW) | VMM_FLAG_WRITABLE;
+        if ((read_cr3() & VMM_ADDR_MASK) == space->pml4_phys) {
+            invlpg(va);
+        }
+        spinlock_irq_restore(&space->lock, irq);
+        return true;
+    }
+
+    void *fresh_virt = pmm_alloc_page();
+    if (fresh_virt == NULL) {
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+
+    void *old_virt = pmm_phys_to_virt(old_phys);
+    if (old_virt == NULL) {
+        (void)pmm_free_page(fresh_virt);
+        spinlock_irq_restore(&space->lock, irq);
+        return false;
+    }
+
+    memcpy(fresh_virt, old_virt, VMM_PAGE_SIZE);
+    uint64_t fresh_phys = pmm_virt_to_phys(fresh_virt);
+    uint64_t new_flags = (pte & ~VMM_ADDR_MASK & ~VMM_FLAG_COW) | VMM_FLAG_WRITABLE;
+    pt[pt_i] = (fresh_phys & VMM_ADDR_MASK) | new_flags;
+
+    if ((read_cr3() & VMM_ADDR_MASK) == space->pml4_phys) {
+        invlpg(va);
+    }
+
+    spinlock_irq_restore(&space->lock, irq);
+
+    /* Release our reference to the old shared page. */
+    (void)pmm_free_page(old_virt);
+    return true;
+}
+
 bool vmm_destroy_address_space(struct vmm_address_space *space, bool free_user_pages)
 {
     if (!vmm_ready || space == NULL || space == &kernel_space ||
@@ -632,11 +797,22 @@ bool vmm_check_user_range(
         }
         const uint64_t *pt = phys_to_table(pde);
         uint64_t pte = pt[pt_i];
-        uint64_t required = VMM_FLAG_PRESENT | VMM_FLAG_USER |
-                            (require_writable ? VMM_FLAG_WRITABLE : 0ULL);
-        if ((pte & required) != required) {
+        if ((pte & (VMM_FLAG_PRESENT | VMM_FLAG_USER)) != (VMM_FLAG_PRESENT | VMM_FLAG_USER)) {
             spinlock_irq_restore(&space->lock, irq_flags);
             return false;
+        }
+        if (require_writable && (pte & VMM_FLAG_WRITABLE) == 0) {
+            if ((pte & VMM_FLAG_COW) == 0) {
+                spinlock_irq_restore(&space->lock, irq_flags);
+                return false;
+            }
+            /* Resolve CoW page before kernel writes into user buffer. */
+            spinlock_irq_restore(&space->lock, irq_flags);
+            if (!vmm_handle_cow_fault(space, addr)) {
+                return false;
+            }
+            irq_flags = spinlock_irq_save(&space->lock);
+            pml4 = phys_to_table(space->pml4_phys);
         }
     }
 
