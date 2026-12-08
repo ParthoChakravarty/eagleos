@@ -159,11 +159,16 @@ open-source software compiles cleanly for EagleOS.
   - Implemented **`kernel/drivers/usb_hid.c`**: binds USB HID Boot Keyboards and Mice (`SET_CONFIGURATION`, `SET_PROTOCOL(Boot)`, `SET_IDLE(0)`), decodes USB Usage Page `0x07` keys + modifiers via `keyboard_inject_scancode()` into both console TTY and `/dev/input/kbd0`, and feeds relative mouse/wheel packets via `mouse_push_event()` into `/dev/input/mouse0`.
   - Merged requested fixes: removed flat perimeter shadows from `eagledm.c` for crisp rounded window chrome, and fixed 64-bit `BAR0` printing + HID telemetry in `usb`.
 
-- **v0.13.0 (Current — Phase 13.3 Complete: USB Mass Storage BOT/SCSI & MBR/GPT Partition Slices)**:
+- **v0.13.0 (Phase 13.3: USB Mass Storage BOT/SCSI & MBR/GPT Partition Slices)**:
   - Extended `kernel/drivers/xhci.c` with Bulk-IN/Bulk-OUT endpoints (`xhci_open_bulk`, `xhci_bulk_xfer` with 16 KiB contiguous DMA bounce buffers, DCI-filtered Event Ring waiting, and `Reset Endpoint` + `CLEAR_FEATURE(ENDPOINT_HALT)` + `Set TR Dequeue` stall recovery).
   - Implemented **`kernel/drivers/usb_msc.c`** (Bulk-Only Transport `CBW`/`Data`/`CSW` + SCSI `INQUIRY`, `TEST UNIT READY` with `REQUEST SENSE` retries, `READ CAPACITY(10)`, `READ(10)`, `WRITE(10)`), registering USB drives as `/dev/usb0`..`/dev/usb3`.
   - Implemented **`kernel/drivers/part.c`** (MBR & GPT partition table scanner registering child block slices `/dev/usb0p1`, `/dev/sda1`, etc.) and hardened `kernel/fs/ext2.c` to reject ext3/ext4 journals and incompatible features so host Linux ext4 partitions are never touched on bare metal.
   - Added automatic USB ext2 mounting (`/mnt` on bare metal, `/usb` when `/mnt` is already mounted in QEMU), block-device listing in `mount`, MSC stats in `usb`, and rootless MBR+ext2 test image generation (`scripts/mkusbimg.py`) for `make run-xhci`.
+
+- **v0.14.0 (Current — Single-Stick Persistent UEFI+ext2 USB Boot & Read/Write FAT32 Driver)**:
+  - Implemented a full read/write **FAT32 + VFAT LFN filesystem driver** (`include/eagleos/fat32.h`, `kernel/fs/fat32.c`) with BPB validation, multi-FAT updates, cluster allocation/freeing, sequential cluster caching, 8.3 NT case preservation + VFAT Long File Names, and full POSIX VFS ops (`read`, `write`, `truncate`, `lookup`, `create`, `mkdir`, `unlink`, `rmdir`, `rename`, `readdir`).
+  - Implemented rootless single-stick **GPT UEFI + FAT32 ESP + persistent ext2 USB image builder** (`scripts/mkbootusb.py`, **`make usb-img`**, **`make run-usb`**) requiring zero `sudo` or `mtools`.
+  - Added bare-metal-safe USB auto-mounting in `kernel/main.c` (never mounts FAT32 from internal `/dev/sda` so host OS ESP is untouched; mounts USB `ext2` at `/mnt`, external FAT32 USB sticks at `/usb`, and `EAGLE_ESP` at `/esp` or `/usb`), plus a **`/usb`** quick-jump button in `Files.app`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

@@ -18,6 +18,8 @@ DISK_IMG       := $(BUILD)/disk.img
 ESP            := $(BUILD)/esp
 ISO_ROOT       := $(BUILD)/iso-root
 ISO            := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c).iso
+USB_BOOT_IMG   := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c)-usb.img
+USB_FAT32_IMG  := $(BUILD)/usb_fat32.img
 
 OVMF_CODE ?= $(shell for p in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do test -f "$$p" && { echo "$$p"; break; }; done)
 
@@ -56,6 +58,7 @@ SOURCES := \
     kernel/core/string.c \
     kernel/fs/devfs.c \
     kernel/fs/ext2.c \
+    kernel/fs/fat32.c \
     kernel/fs/ramfs.c \
     kernel/fs/shmfs.c \
     kernel/fs/tarfs.c \
@@ -174,9 +177,9 @@ QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=ra
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
 QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off
 QEMU_E1000E_ARGS := -netdev user,id=net0 -device e1000e,netdev=net0
-QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0
+QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0 -drive if=none,id=usbfat0,file=$(abspath $(USB_FAT32_IMG)),format=raw -device usb-storage,bus=xhci.0,drive=usbfat0
 
-.PHONY: all kernel userland initramfs disk image iso repo run run-ahci run-e1000e run-xhci run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -190,10 +193,12 @@ help:
 	@echo "  disk      Create a persistent 32 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
+	@echo "  usb-img   Build single-stick 80 MiB UEFI GPT + FAT32 ESP + persistent ext2 USB image"
 	@echo "  run       Boot UEFI image in QEMU (VirtIO-blk persistent ext2 disk)"
 	@echo "  run-ahci  Boot UEFI image in QEMU with SATA AHCI ICH9 (8086:2922) ext2 disk"
 	@echo "  run-e1000e Boot UEFI image in QEMU with SATA AHCI + Intel e1000e (8086:10D3) NIC"
-	@echo "  run-xhci   Boot UEFI image in QEMU with xHCI + USB Keyboard, Mouse, & Mass Storage"
+	@echo "  run-xhci   Boot UEFI image in QEMU with xHCI + USB HID + ext2 & FAT32 USB sticks"
+	@echo "  run-usb    Boot UEFI directly from single-stick GPT USB image + external FAT32 stick"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -264,7 +269,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.13.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.14.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -301,6 +306,9 @@ iso: $(KERNEL) $(INITRAMFS) $(BUILD)/limine
 	$(BUILD)/limine bios-install $(ISO)
 	@echo "Bootable hybrid ISO created: $(ISO)"
 
+usb-img: image
+	$(PYTHON3) scripts/mkbootusb.py --boot-usb "$(MKFS_EXT2)" "$(ESP)" diskfs "$(USB_BOOT_IMG)"
+
 run: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
@@ -328,10 +336,25 @@ run-e1000e: image $(DISK_IMG)
 run-xhci: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	@if [ ! -f "$(BUILD)/usb_test.img" ]; then $(PYTHON3) scripts/mkusbimg.py "$(MKFS_EXT2)" "$(BUILD)/usb_test.img"; fi
+	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_AHCI_ARGS) $(QEMU_E1000E_ARGS) $(QEMU_XHCI_ARGS) \
+	    -serial stdio -monitor vc
+
+run-usb: usb-img
+	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
+	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
+	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
+	    $(QEMU_E1000E_ARGS) \
+	    -device qemu-xhci,id=xhci,p2=8,p3=8 \
+	    -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
+	    -drive if=none,id=bootusb,file=$(abspath $(USB_BOOT_IMG)),format=raw \
+	    -device usb-storage,bus=xhci.0,drive=bootusb,bootindex=1 \
+	    -drive if=none,id=extfat,file=$(abspath $(USB_FAT32_IMG)),format=raw \
+	    -device usb-storage,bus=xhci.0,drive=extfat \
 	    -serial stdio -monitor vc
 
 run-iso: iso $(DISK_IMG)

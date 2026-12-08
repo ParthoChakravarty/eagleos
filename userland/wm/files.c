@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.12.3 Files.app (/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.14.0 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
  *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
  *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
@@ -67,7 +67,7 @@ static bool is_protected_path(const char *full)
 {
     static const char *const prot[] = {
         "/bin", "/lib", "/dev", "/etc", "/usr", "/mnt", "/run",
-        "/Applications", "/.Trash", "/mnt/.Trash", "/mnt/Applications"
+        "/Applications", "/.Trash", "/mnt/.Trash", "/mnt/Applications", "/usb", "/usb2", "/esp"
     };
     for (size_t i = 0U; i < sizeof(prot) / sizeof(prot[0]); i++) {
         if (strcmp(full, prot[i]) == 0) { return true; }
@@ -467,7 +467,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.12.3 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.14.0 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");
@@ -514,15 +514,17 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     }
 
     int bx = 10, by = 8;
-    if (ui_button(s, sans, &w->input, bx, by, 44, 26, "Up", UI_COL_ACCENT_LIGHT)) { navigate_up(app); }
-    bx += 50;
-    if (ui_button(s, sans, &w->input, bx, by, 40, 26, "/", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/"); }
-    bx += 46;
-    if (ui_button(s, sans, &w->input, bx, by, 54, 26, "/mnt", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/mnt"); }
-    bx += 60;
-    if (ui_button(s, sans, &w->input, bx, by, 56, 26, "Apps", 0xA855F7U)) { navigate_to(app, resolve_apps_dir()); }
-    bx += 62;
-    if (ui_button(s, sans, &w->input, bx, by, 60, 26, "Trash", UI_COL_DANGER)) {
+    if (ui_button(s, sans, &w->input, bx, by, 38, 26, "Up", UI_COL_ACCENT_LIGHT)) { navigate_up(app); }
+    bx += 43;
+    if (ui_button(s, sans, &w->input, bx, by, 30, 26, "/", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/"); }
+    bx += 35;
+    if (ui_button(s, sans, &w->input, bx, by, 48, 26, "/mnt", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/mnt"); }
+    bx += 53;
+    if (ui_button(s, sans, &w->input, bx, by, 48, 26, "/usb", UI_COL_SUCCESS)) { navigate_to(app, "/usb"); }
+    bx += 53;
+    if (ui_button(s, sans, &w->input, bx, by, 50, 26, "Apps", 0xA855F7U)) { navigate_to(app, resolve_apps_dir()); }
+    bx += 55;
+    if (ui_button(s, sans, &w->input, bx, by, 54, 26, "Trash", UI_COL_DANGER)) {
         navigate_to(app, choose_trash_to_open(app->cwd));
     }
 

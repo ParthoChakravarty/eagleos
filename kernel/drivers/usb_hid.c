@@ -11,12 +11,15 @@
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/string.h>
+#include <eagleos/timer.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define USB_HID_MAX_DEVS 4U
+#define USB_HID_MAX_DEVS     4U
+#define USB_KBD_REPEAT_DELAY 400ULL /* ms before first auto-repeat */
+#define USB_KBD_REPEAT_RATE  40ULL  /* ms between repeats (~25 Hz) */
 
 struct usb_hid_dev {
     bool    active;
@@ -27,6 +30,9 @@ struct usb_hid_dev {
     uint8_t dci;
     uint8_t prev_kbd[8];
     uint8_t prev_mouse_btn;
+    uint8_t repeat_usage;
+    uint16_t repeat_scancode;
+    uint64_t repeat_next_ms;
 };
 
 static struct usb_hid_dev hid_devs[USB_HID_MAX_DEVS];
@@ -173,7 +179,30 @@ static void on_usb_hid_report(uint8_t slot_id, uint8_t dci,
         usb_hid_decode_boot_mouse(data, len, &hd->prev_mouse_btn);
     } else if (len >= 8U) {
         hid_summary.kbd_reports++;
+        uint8_t old_keys[6];
+        memcpy(old_keys, &hd->prev_kbd[2], 6U);
         usb_hid_decode_boot_kbd(data, hd->prev_kbd);
+
+        if (data[2] == 0x01U && data[3] == 0x01U) { return; }
+
+        if (hd->repeat_usage != 0U && !usage_in_list(hd->repeat_usage, &data[2])) {
+            hd->repeat_usage = 0U;
+            hd->repeat_scancode = 0U;
+        }
+
+        uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+        for (int i = 2; i < 8; i++) {
+            uint8_t u = data[i];
+            if (u >= 0x04U && u < 128U && u != 0x39U && u != 0x29U &&
+                !usage_in_list(u, old_keys)) {
+                uint16_t sc = hid_usage_to_set1[u];
+                if (sc != 0U) {
+                    hd->repeat_usage = u;
+                    hd->repeat_scancode = sc;
+                    hd->repeat_next_ms = now_ms + USB_KBD_REPEAT_DELAY;
+                }
+            }
+        }
     }
 }
 
@@ -267,11 +296,27 @@ size_t usb_hid_init(bool verbose)
     return hid_dev_count;
 }
 
+static void usb_hid_tick_repeat(uint64_t now_ms)
+{
+    for (size_t i = 0U; i < hid_dev_count; i++) {
+        struct usb_hid_dev *hd = &hid_devs[i];
+        if (!hd->active || hd->is_mouse || hd->repeat_usage == 0U || hd->repeat_scancode == 0U) {
+            continue;
+        }
+        if (now_ms >= hd->repeat_next_ms) {
+            keyboard_inject_scancode(hd->repeat_scancode, true);
+            hd->repeat_next_ms = now_ms + USB_KBD_REPEAT_RATE;
+        }
+    }
+}
+
 static void usb_hid_poll_thread(void *arg)
 {
     (void)arg;
     for (;;) {
         (void)xhci_poll_events();
+        uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+        usb_hid_tick_repeat(now_ms);
         sched_sleep_ms(10ULL);
     }
 }

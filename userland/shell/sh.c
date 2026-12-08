@@ -137,31 +137,86 @@ static void collect_match(
     (*match_count)++;
 }
 
+static bool needs_shell_escape(char c)
+{
+    return (c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' ||
+            c == ';' || c == '&' || c == '|' || c == '<' || c == '>');
+}
+
 static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
 {
-    size_t word_start = *pos;
-    while (word_start > 0U && buf[word_start - 1U] != ' ' && buf[word_start - 1U] != '\t') {
-        word_start--;
-    }
-
+    /* Forward-scan up to *pos to track quotes, escapes, command position, and current word */
+    size_t word_start = 0U;
+    bool in_word = false;
     bool first_word = true;
-    for (size_t i = 0; i < word_start; i++) {
-        if (buf[i] != ' ' && buf[i] != '\t') { first_word = false; break; }
-    }
-    /* Treat token immediately after ;, |, &&, || as a command word too. */
-    if (!first_word && word_start >= 2U) {
-        size_t prev = word_start;
-        while (prev > 0U && (buf[prev - 1U] == ' ' || buf[prev - 1U] == '\t')) { prev--; }
-        if (prev > 0U && (buf[prev - 1U] == '|' || buf[prev - 1U] == ';' || buf[prev - 1U] == '&')) {
-            first_word = true;
+    char quote = '\0';
+
+    for (size_t i = 0U; i < *pos; i++) {
+        char c = buf[i];
+        if (quote == '\0') {
+            if (c == '\\' && i + 1U < *pos) {
+                if (!in_word) { word_start = i; in_word = true; }
+                i++;
+                continue;
+            }
+            if (c == ' ' || c == '\t') {
+                if (in_word) { first_word = false; in_word = false; }
+                continue;
+            }
+            if (c == ';' || c == '|' || c == '&' || c == '<' || c == '>') {
+                in_word = false;
+                first_word = (c == ';' || c == '|' || c == '&');
+                continue;
+            }
+            if (!in_word) { word_start = i; in_word = true; }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            }
+        } else if (quote == '"') {
+            if (c == '\\' && i + 1U < *pos) {
+                i++;
+                continue;
+            }
+            if (c == '"') { quote = '\0'; }
+        } else {
+            if (c == '\'') { quote = '\0'; }
         }
     }
+    if (!in_word) { word_start = *pos; }
 
-    size_t tok_len = *pos - word_start;
+    /* Decode current word [word_start..*pos) into unquoted/unescaped token[] */
     char token[EAGLEOS_PATH_MAX];
-    if (tok_len >= sizeof(token)) { return; }
-    memcpy(token, buf + word_start, tok_len);
-    token[tok_len] = '\0';
+    size_t tpos = 0U;
+    char tq = '\0';
+    for (size_t i = word_start; i < *pos && tpos + 1U < sizeof(token); i++) {
+        char c = buf[i];
+        if (tq == '\0') {
+            if (c == '\\' && i + 1U < *pos) {
+                token[tpos++] = buf[++i];
+            } else if (c == '"' || c == '\'') {
+                tq = c;
+            } else {
+                token[tpos++] = c;
+            }
+        } else if (tq == '"') {
+            if (c == '\\' && i + 1U < *pos &&
+                (buf[i + 1U] == '"' || buf[i + 1U] == '\\' ||
+                 buf[i + 1U] == '$' || buf[i + 1U] == '`')) {
+                token[tpos++] = buf[++i];
+            } else if (c == '"') {
+                tq = '\0';
+            } else {
+                token[tpos++] = c;
+            }
+        } else {
+            if (c == '\'') {
+                tq = '\0';
+            } else {
+                token[tpos++] = c;
+            }
+        }
+    }
+    token[tpos] = '\0';
 
     char best[EAGLEOS_NAME_MAX + 2U];
     best[0] = '\0';
@@ -177,7 +232,7 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
         if (*p == '/') { last_slash = p; }
     }
 
-    if (first_word && last_slash == NULL) {
+    if (first_word && last_slash == NULL && quote == '\0') {
         for (size_t i = 0; shell_builtins[i] != NULL; i++) {
             collect_match(shell_builtins[i], prefix, false, best, &best_is_dir, &matches);
         }
@@ -221,24 +276,42 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
 
     size_t prefix_len = strlen(prefix);
     size_t best_len = strlen(best);
-    if (best_len > prefix_len) {
-        size_t add_len = best_len - prefix_len;
-        char extra_suffix = (matches == 1U) ? (best_is_dir ? '/' : ' ') : '\0';
-        size_t total_add = add_len + (extra_suffix != '\0' ? 1U : 0U);
-        if (*len + total_add < LINE_CAP - 1U) {
-            memmove(buf + *pos + total_add, buf + *pos, *len - *pos + 1U);
-            memcpy(buf + *pos, best + prefix_len, add_len);
-            if (extra_suffix != '\0') { buf[*pos + add_len] = extra_suffix; }
-            *len += total_add;
+    if (best_len > prefix_len || matches == 1U) {
+        char ins[EAGLEOS_PATH_MAX];
+        size_t ins_len = 0U;
+        for (size_t k = prefix_len; k < best_len && ins_len + 2U < sizeof(ins); k++) {
+            char ch = best[k];
+            if (quote == '\0') {
+                if (needs_shell_escape(ch)) { ins[ins_len++] = '\\'; }
+                ins[ins_len++] = ch;
+            } else if (quote == '"') {
+                if (ch == '"' || ch == '\\') { ins[ins_len++] = '\\'; }
+                ins[ins_len++] = ch;
+            } else {
+                ins[ins_len++] = ch;
+            }
+        }
+        if (matches == 1U && ins_len + 2U < sizeof(ins)) {
+            if (best_is_dir) {
+                ins[ins_len++] = '/';
+            } else {
+                if (quote != '\0') { ins[ins_len++] = quote; }
+                ins[ins_len++] = ' ';
+            }
+        }
+        if (ins_len > 0U && *len + ins_len < LINE_CAP - 1U) {
+            memmove(buf + *pos + ins_len, buf + *pos, *len - *pos + 1U);
+            memcpy(buf + *pos, ins, ins_len);
+            *len += ins_len;
             (void)sys_write(1, buf + *pos, *len - *pos);
-            *pos += total_add;
+            *pos += ins_len;
             print("\x1b[K");
             if (*len > *pos) { move_cursor_left(*len - *pos); }
         }
     } else if (matches > 1U) {
         putc_fd(1, '\n');
         bool printed = false;
-        if (first_word && last_slash == NULL) {
+        if (first_word && last_slash == NULL && quote == '\0') {
             for (size_t i = 0; shell_builtins[i] != NULL; i++) {
                 if (has_prefix(shell_builtins[i], prefix)) {
                     if (printed) { print("  "); }
@@ -419,11 +492,24 @@ static size_t lex_line(const char *line, char *pool, size_t pool_cap,
                     *p == '>' || *p == '<' || (*p == '&' && p[1] == '&')) {
                     break;
                 }
+                if (*p == '\\' && p[1] != '\0') {
+                    p++;
+                    if (pool_pos + 2U < pool_cap) { pool[pool_pos++] = *p; }
+                    p++;
+                    continue;
+                }
                 if (*p == '"' || *p == '\'') {
                     quote = *p++;
                     continue;
                 }
             } else {
+                if (quote == '"' && *p == '\\' &&
+                    (p[1] == '"' || p[1] == '\\' || p[1] == '$' || p[1] == '`')) {
+                    p++;
+                    if (pool_pos + 2U < pool_cap) { pool[pool_pos++] = *p; }
+                    p++;
+                    continue;
+                }
                 if (*p == quote) {
                     quote = '\0';
                     p++;

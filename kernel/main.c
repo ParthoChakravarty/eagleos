@@ -11,6 +11,7 @@
 #include <eagleos/shmfs.h>
 #include <eagleos/exception.h>
 #include <eagleos/ext2.h>
+#include <eagleos/fat32.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
@@ -43,7 +44,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.13.0"
+#define EAGLEOS_VERSION "0.14.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -145,6 +146,42 @@ static bool try_mount_ext2_range(size_t start_idx, const char *mountpoint)
                 return true;
             }
             vfs_node_unref(ext2_root);
+        }
+    }
+    return false;
+}
+
+
+static bool try_mount_fat32_usb_range(size_t start_idx, const char *mountpoint,
+                                      bool skip_eagle_esp, size_t *mounted_idx_out,
+                                      size_t skip_idx)
+{
+    for (size_t i = start_idx; i < blkdev_count(); i++) {
+        if (i == skip_idx) { continue; }
+        struct blkdev *bdev = blkdev_get(i);
+        if (bdev == NULL) { continue; }
+        char label[16];
+        label[0] = '\0';
+        if (!fat32_probe_label(bdev, label, sizeof(label))) { continue; }
+        if (skip_eagle_esp && strcmp(label, "EAGLE_ESP") == 0) { continue; }
+
+        struct vfs_node *fat_root = fat32_mount(bdev);
+        if (fat_root != NULL) {
+            char devpath[32];
+            strlcpy(devpath, "/dev/", sizeof(devpath));
+            strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
+            if (vfs_mount(mountpoint, fat_root, "fat32", devpath) == 0) {
+                boot_log("[OK] FAT32 USB filesystem mounted at ");
+                boot_log(mountpoint);
+                boot_log(" (");
+                boot_log(devpath);
+                if (label[0] != '\0') { boot_log(", "); boot_log(label); }
+                boot_log(").\n");
+                if (mounted_idx_out != NULL) { *mounted_idx_out = i; }
+                vfs_node_unref(fat_root);
+                return true;
+            }
+            vfs_node_unref(fat_root);
         }
     }
     return false;
@@ -369,11 +406,34 @@ void kmain(void)
                 boot_log("[OK] USB Mass Storage (BOT/SCSI) online (/dev/usb0).\n");
                 (void)part_scan_all(boot_verbose);
                 if (vfs_ready) {
+                    bool mounted_usb_mp = false;
+                    size_t used_fat_idx = (size_t)-1;
+
+                    /* 1. Mount USB ext2 at /mnt (bare-metal single-stick) or /usb */
                     if (!mounted_mnt_ext2) {
                         mounted_mnt_ext2 = try_mount_ext2_range(pre_usb_blk, "/mnt");
                     } else {
                         (void)vfs_mkdir("/", "/usb", 0755U);
-                        (void)try_mount_ext2_range(pre_usb_blk, "/usb");
+                        mounted_usb_mp = try_mount_ext2_range(pre_usb_blk, "/usb");
+                    }
+
+                    /* 2. Mount external FAT32 USB drive (prefer non-ESP label first) */
+                    const char *fat_mp = mounted_usb_mp ? "/usb2" : "/usb";
+                    (void)vfs_mkdir("/", fat_mp, 0755U);
+                    bool got_data_fat = try_mount_fat32_usb_range(
+                        pre_usb_blk, fat_mp, true, &used_fat_idx, (size_t)-1
+                    );
+                    if (!got_data_fat) {
+                        /* Fall back to mounting EAGLE_ESP at /usb (or /usb2) */
+                        got_data_fat = try_mount_fat32_usb_range(
+                            pre_usb_blk, fat_mp, false, &used_fat_idx, (size_t)-1
+                        );
+                    } else {
+                        /* Also expose EAGLE_ESP at /esp if present alongside an external FAT32 drive */
+                        (void)vfs_mkdir("/", "/esp", 0755U);
+                        (void)try_mount_fat32_usb_range(
+                            pre_usb_blk, "/esp", false, NULL, used_fat_idx
+                        );
                     }
                 }
             }
