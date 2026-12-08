@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.11.0-11.1!
-POSIX x86-64 kernel (78 syscalls), /dev/fb0 + PS/2 mouse & raw kbd, bare-metal Intel I219-LM, ACPI shutdown, and pkg!
-Try: fbdemo, abitest, ls /dev /dev/input, ifconfig, pkg search, shutdown!
+Welcome to EagleOS v0.11.0-11.2!
+POSIX x86-64 kernel (78 syscalls), /dev/fb0 + /dev/shm, PS/2 mouse/kbd, Intel I219-LM, pkg, and eagledm desktop!
+Try: abitest, eagledm --demo, eagledm, fbdemo, ls /dev /dev/shm, shutdown!

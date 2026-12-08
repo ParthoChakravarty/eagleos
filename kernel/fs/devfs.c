@@ -257,6 +257,45 @@ static struct vfs_node dev_input_dir_node = {
     .ops = &dev_input_dir_ops
 };
 
+static int dev_shm_lookup(struct vfs_node *dir, const char *name, struct vfs_node **out)
+{
+    if (dir == NULL || name == NULL || out == NULL) { return -EINVAL; }
+    if (strcmp(name, ".") == 0) { vfs_node_ref(dir); *out = dir; return 0; }
+    if (strcmp(name, "..") == 0) { vfs_node_ref(&devfs_root_node); *out = &devfs_root_node; return 0; }
+    return -ENOENT;
+}
+
+static int dev_shm_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *out)
+{
+    if (dir == NULL || out == NULL) { return -EINVAL; }
+    if (index == 0U) {
+        out->ino = dir->ino; out->type = VFS_TYPE_DIR; out->mode = dir->mode; out->size = 0;
+        strlcpy(out->name, ".", sizeof(out->name));
+        return 0;
+    }
+    if (index == 1U) {
+        out->ino = devfs_root_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0755U; out->size = 6;
+        strlcpy(out->name, "..", sizeof(out->name));
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static const struct vfs_ops dev_shm_dir_ops = {
+    .lookup = dev_shm_lookup,
+    .readdir = dev_shm_readdir
+};
+
+static struct vfs_node dev_shm_dir_node = {
+    .ino = 0xFFFFFFE2ULL,
+    .type = VFS_TYPE_DIR,
+    .mode = 0777U,
+    .size = 0,
+    .nlink = 2U,
+    .refcount = 1U,
+    .ops = &dev_shm_dir_ops
+};
+
 /* ---- /dev root directory ---- */
 static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node **out)
 {
@@ -291,6 +330,11 @@ static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node 
     if (strcmp(name, "input") == 0) {
         vfs_node_ref(&dev_input_dir_node);
         *out = &dev_input_dir_node;
+        return 0;
+    }
+    if (strcmp(name, "shm") == 0) {
+        vfs_node_ref(&dev_shm_dir_node);
+        *out = &dev_shm_dir_node;
         return 0;
     }
     return -ENOENT;
@@ -328,6 +372,10 @@ static int devfs_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *
         case 6:
             out->ino = dev_input_dir_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0755U; out->size = 2;
             strlcpy(out->name, "input", sizeof(out->name));
+            return 0;
+        case 7:
+            out->ino = dev_shm_dir_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0777U; out->size = 0;
+            strlcpy(out->name, "shm", sizeof(out->name));
             return 0;
         default:
             return -ENOENT;

@@ -8,6 +8,7 @@
 #include <eagleos/blkdev.h>
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
+#include <eagleos/shmfs.h>
 #include <eagleos/exception.h>
 #include <eagleos/ext2.h>
 #include <eagleos/framebuffer.h>
@@ -38,7 +39,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.11.0-11.1"
+#define EAGLEOS_VERSION "0.11.0-11.2"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -210,6 +211,12 @@ void kmain(void)
             if (dev_root != NULL && vfs_mount("/dev", dev_root, "devfs", "none") == 0) {
                 vfs_node_unref(dev_root);
                 boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/fb0, /dev/input/*, /dev/null, /dev/zero).\n");
+            }
+
+            struct vfs_node *shm_root = shmfs_create_root();
+            if (shm_root != NULL && vfs_mount("/dev/shm", shm_root, "shmfs", "none") == 0) {
+                vfs_node_unref(shm_root);
+                boot_log("[OK] shmfs mounted at /dev/shm (cross-process zero-copy MAP_SHARED).\n");
             }
         }
     }

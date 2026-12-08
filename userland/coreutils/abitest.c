@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.11.0-11.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.11.0-11.2 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -727,6 +727,53 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 11.1 /dev/fb0 & /dev/input");
     if (!gfx_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.11.0-11.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 18. Phase 11.2 /dev/shm cross-process zero-copy MAP_SHARED */
+    bool devshm_ok = false;
+    {
+        const char *sp = "/dev/shm/abitest_shm";
+        (void)sys_unlink(sp);
+        int sfd = sys_open(sp, EAGLEOS_O_CREAT | EAGLEOS_O_RDWR | EAGLEOS_O_TRUNC, 0666U);
+        if (sfd >= 0) {
+            bool ok = (sys_ftruncate(sfd, 4096U) == 0);
+            volatile uint32_t *pmap = ok ? (volatile uint32_t *)sys_mmap_file(
+                NULL, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                EAGLEOS_MAP_SHARED, sfd, 0) : NULL;
+            ok = ok && (pmap != NULL);
+            if (ok) {
+                pmap[0] = 0x11112222U;
+                int cpid = sys_fork();
+                if (cpid == 0) {
+                    /* Child opens the same /dev/shm path INDEPENDENTLY and maps it fresh */
+                    int shm_cfd = sys_open(sp, EAGLEOS_O_RDWR, 0U);
+                    if (shm_cfd < 0) { sys_exit(2); }
+                    volatile uint32_t *cmap = (volatile uint32_t *)sys_mmap_file(
+                        NULL, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                        EAGLEOS_MAP_SHARED, shm_cfd, 0);
+                    if (cmap == NULL || cmap[0] != 0x11112222U) { sys_exit(3); }
+                    cmap[0] = 0xEA61E112U;
+                    cmap[1] = 0xCAFEBABEU;
+                    (void)sys_munmap((void *)cmap, 4096U);
+                    (void)sys_close(shm_cfd);
+                    sys_exit(0);
+                } else if (cpid > 0) {
+                    int st = -1;
+                    ok = (sys_waitpid(cpid, &st) == cpid) && (st == 0) &&
+                         (pmap[0] == 0xEA61E112U) && (pmap[1] == 0xCAFEBABEU);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_munmap((void *)pmap, 4096U) == 0);
+            }
+            (void)sys_close(sfd);
+            (void)sys_unlink(sp);
+            devshm_ok = ok;
+        }
+    }
+    println(devshm_ok ? "  [PASS] Phase 11.2 /dev/shm cross-process zero-copy MAP_SHARED"
+                   : "  [FAIL] Phase 11.2 /dev/shm cross-process MAP_SHARED");
+    if (!devshm_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.11.0-11.2 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

@@ -28,7 +28,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.11.0-11.1"
+#define VERSION_STRING "0.11.0-11.2"
 
 static void write_u64(uint64_t value)
 {
@@ -592,7 +592,7 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
-    /* 10. v0.11.0-11.1 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    /* 10. v0.11.0-11.2 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
     bool abi_ok = false;
     {
         int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
@@ -617,8 +617,8 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.11.0-11.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
-                         : "  [FAIL] v0.11.0-11.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+    console_write(abi_ok ? "  [PASS] v0.11.0-11.2 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.11.0-11.2 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
     console_write("Self-test summary: ");
     console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)

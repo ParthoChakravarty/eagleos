@@ -1,6 +1,7 @@
 #include <eagleos/sched.h>
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
+#include <eagleos/shmfs.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
@@ -1004,6 +1005,8 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
 
     bool is_anon = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
     bool is_fb = false;
+    bool is_shm_shared = false;
+    struct vfs_node *shm_node = NULL;
     uint64_t fb_phys_base = 0ULL;
 
     if (!is_anon) {
@@ -1013,7 +1016,13 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
         struct vfs_file *f = vfs_fd_get_file(cur->fd_table, fd);
         if (f == NULL) { return -EBADF; }
         bool fb_node = (f->node != NULL) && devfs_is_fb_node(f->node);
+        bool shm_f = (f->node != NULL) && shmfs_is_file_node(f->node) &&
+                     ((flags & EAGLEOS_MAP_SHARED) != 0U);
         enum vfs_node_type ntype = (f->node != NULL) ? f->node->type : VFS_TYPE_FILE;
+        if (shm_f) {
+            vfs_node_ref(f->node);
+            shm_node = f->node;
+        }
         vfs_file_put(f);
 
         if (fb_node) {
@@ -1027,6 +1036,14 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
                 return -EINVAL;
             }
             is_fb = true;
+        } else if (shm_f) {
+            uint64_t shm_aligned = (shm_node->size + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+            if (shm_aligned == 0ULL || (uint64_t)offset > shm_aligned ||
+                aligned_len > shm_aligned - (uint64_t)offset) {
+                vfs_node_unref(shm_node);
+                return -EINVAL;
+            }
+            is_shm_shared = true;
         } else if (ntype != VFS_TYPE_FILE) {
             return -ENODEV;
         }
@@ -1036,6 +1053,7 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
     if ((flags & EAGLEOS_MAP_FIXED) != 0U) {
         if (addr == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
             addr >= 0x00007F0000000000ULL || aligned_len > 0x00007F0000000000ULL - addr) {
+            if (shm_node != NULL) { vfs_node_unref(shm_node); }
             return -EINVAL;
         }
         base = addr;
@@ -1052,6 +1070,7 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
     }
 
     if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > USER_MMAP_LIMIT) {
+        if (shm_node != NULL) { vfs_node_unref(shm_node); }
         return -ENOMEM;
     }
 
@@ -1071,6 +1090,36 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
                 return -ENOMEM;
             }
         }
+        if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
+            cur->addr_space->mmap_next = base + aligned_len;
+        }
+        return (int64_t)base;
+    }
+
+    if (is_shm_shared) {
+        uint64_t shm_flags = vmm_flags | VMM_FLAG_SHARED;
+        size_t base_pg = (size_t)((uint64_t)offset / VMM_PAGE_SIZE);
+        for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
+            uint64_t phys = 0ULL;
+            size_t pg_idx = base_pg + (size_t)(off / VMM_PAGE_SIZE);
+            if (!shmfs_get_page_phys(shm_node, pg_idx, &phys) ||
+                !vmm_map_page_in(cur->addr_space, base + off, phys, shm_flags)) {
+                if (phys != 0ULL) {
+                    void *pv = pmm_phys_to_virt(phys);
+                    if (pv != NULL) { (void)pmm_free_page(pv); }
+                }
+                for (uint64_t u = 0; u < off; u += VMM_PAGE_SIZE) {
+                    uint64_t old_p = 0ULL;
+                    if (vmm_unmap_page_in(cur->addr_space, base + u, &old_p) && old_p != 0ULL) {
+                        void *pv = pmm_phys_to_virt(old_p);
+                        if (pv != NULL) { (void)pmm_free_page(pv); }
+                    }
+                }
+                vfs_node_unref(shm_node);
+                return -ENOMEM;
+            }
+        }
+        vfs_node_unref(shm_node);
         if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
             cur->addr_space->mmap_next = base + aligned_len;
         }

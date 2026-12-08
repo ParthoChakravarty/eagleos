@@ -291,6 +291,15 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/initramfs/bin/pkg"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/pkg"
 
+    echo "Compiling Phase 11.2 compositor (/bin/eagledm) & GUI clients (/bin/sysmon, /bin/guihello)..."
+    for wm_app in eagledm sysmon guihello; do
+        "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+            -I"${REPO_ROOT}/include" \
+            "${REPO_ROOT}/userland/wm/${wm_app}.c" \
+            -o "${REPO_ROOT}/initramfs/bin/${wm_app}"
+        "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/${wm_app}"
+    done
+
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"
     echo "  Compiler:     ${PREFIX}/bin/${TARGET}-gcc"
