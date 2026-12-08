@@ -15,7 +15,7 @@
 #include <eagleos/timer.h>
 #include <eagleos/shell.h>
 
-#define EAGLEOS_VERSION "0.1.1"
+#define EAGLEOS_VERSION "0.1.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);

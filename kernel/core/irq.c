@@ -5,7 +5,6 @@
 #include <eagleos/pic.h>
 #include <eagleos/serial.h>
 #include <eagleos/timer.h>
-#include <eagleos/keyboard.h>
 
 #define DECLARE_IRQ(n) extern void irq##n(void)
 DECLARE_IRQ(0);  DECLARE_IRQ(1);  DECLARE_IRQ(2);  DECLARE_IRQ(3);
@@ -43,8 +42,6 @@ void irq_dispatch(uint64_t vector)
 
     if (irq == 0) {
         timer_tick();
-    } else if (irq == 1) {
-        keyboard_irq_handler();
     } else {
         /* Unhandled lines are disabled so they cannot storm the CPU. */
         pic_mask(irq);

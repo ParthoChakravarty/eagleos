@@ -1,4 +1,4 @@
-# EagleOS architecture (v0.1.1)
+# EagleOS architecture (v0.1.0)
 
 ## Boot path
 

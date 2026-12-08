@@ -1,9 +1,9 @@
-# EagleOS v0.1.1
+# EagleOS v0.1.0
 
 EagleOS is an experimental, freestanding x86-64 operating-system project. This
 release builds on the supplied v0.0.4 kernel and adds an interactive shell,
-a basic physical page allocator, a PIT timer, uptime reporting, IRQ-driven PS/2
-keyboard input, and serial console input. It is a hobby OS development release, not a general-purpose
+a basic physical page allocator, a PIT timer, uptime reporting, and serial
+console input. It is a hobby OS development release, not a general-purpose
 replacement for Linux, FreeBSD, Windows, or macOS.
 
 ## Current features
@@ -12,8 +12,8 @@ replacement for Linux, FreeBSD, Windows, or macOS.
 - 64-bit GDT, TSS, IDT, CPU exception handlers and hardware IRQ stubs.
 - 8259 PIC remapping and 100 Hz PIT timer interrupt.
 - Limine framebuffer console with a built-in bitmap font and scrolling.
-- PS/2 keyboard IRQ1 input with a 255-byte scan-code ring buffer (US QWERTY translation).
-- COM1 serial input/output remains available as a fallback when no PS/2 controller is present.
+- PS/2 keyboard polling (US QWERTY scan-code translation).
+- COM1 serial output and non-blocking serial input.
 - Physical page-frame allocator initialized from Limine's memory map and HHDM.
 - Built-in shell commands: `help`, `about`, `version`, `clear`, `echo`, `cpu`,
   `mem`, `uptime`, `alloc`, `reboot`, and `halt`.
@@ -23,9 +23,8 @@ replacement for Linux, FreeBSD, Windows, or macOS.
 This is not a complete desktop/server OS. There is no filesystem or block-device
 driver, no general-purpose heap allocator, no process/thread scheduler, no user
 mode, no system-call ABI, no networking stack, no USB/HID driver, no audio stack,
-and no graphical desktop/window manager. USB keyboards are not supported directly; use a PS/2 keyboard in the VM or the
-COM1 serial terminal. `reboot` uses the legacy 8042 keyboard controller reset
-pulse and may not work on every physical machine. `halt` stops
+and no graphical desktop/window manager. `reboot` uses the legacy 8042 keyboard
+controller reset pulse and may not work on every physical machine. `halt` stops
 the CPU; it does not command an ACPI power-off.
 
 ## Build on Fedora
@@ -54,9 +53,8 @@ make run
 ```
 
 `make run` opens a QEMU graphics window and attaches the COM1 serial console to
-the terminal. Click the QEMU window once, then type to use the emulated PS/2
-keyboard. You can alternatively type in the terminal running QEMU to use the
-COM1 serial shell.
+the terminal. Type into the QEMU window to use the PS/2 keyboard emulation, or
+type into the terminal to use the serial shell.
 
 Build a hybrid BIOS/UEFI ISO (requires `xorriso`):
 
@@ -64,7 +62,7 @@ Build a hybrid BIOS/UEFI ISO (requires `xorriso`):
 make iso
 ```
 
-The ISO is named `build/eagleos-0.1.1.iso`. To boot it using OVMF or SeaBIOS:
+The ISO is named `build/eagleos-0.1.0.iso`. To boot it using OVMF or SeaBIOS:
 
 ```sh
 make run-iso
