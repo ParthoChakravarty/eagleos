@@ -27,7 +27,8 @@ LDFLAGS="--sysroot=${SYSROOT} -pie -Wl,-z,noexecstack" \
     --host="${TARGET}" \
     --prefix=/usr
 
-sed -i "/#define dirent64 /d; /#define readdir64 /d" config.h
+# Prevent config.h from clobbering mlibc's struct dirent64 / readdir64
+sed -i '/#define dirent64 /d; /#define readdir64 /d' config.h
 
 make -j"${JOBS}" CC_FOR_BUILD=gcc
 

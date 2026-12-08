@@ -63,16 +63,16 @@ H
 cat > "${COMPAT}/pty.h" <<'H'
 #ifndef _EAGLE_COMPAT_PTY_H
 #define _EAGLE_COMPAT_PTY_H
-#include <termios.h>
+#include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
+#include <termios.h>
 #ifndef TIOCNOTTY
 #define TIOCNOTTY 0x5422
 #endif
 static inline int cfsetspeed(struct termios *t, speed_t s) {
     return (cfsetispeed(t, s) == 0 && cfsetospeed(t, s) == 0) ? 0 : -1;
 }
-#include <errno.h>
-#include <sys/types.h>
 static inline ssize_t xattr_get(const char *p, const char *n, void *v, size_t s) { (void)p;(void)n;(void)v;(void)s; errno = ENOTSUP; return -1; }
 static inline ssize_t xattr_lget(const char *p, const char *n, void *v, size_t s) { (void)p;(void)n;(void)v;(void)s; errno = ENOTSUP; return -1; }
 static inline ssize_t xattr_fget(int fd, const char *n, void *v, size_t s) { (void)fd;(void)n;(void)v;(void)s; errno = ENOTSUP; return -1; }
@@ -104,15 +104,12 @@ import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
 
-# 1. xgetmountlist() stub
 s = s.replace(
     "  endmntent(fp);\n\n  return mtlist;\n}\n#else\n#error\n#endif",
     "  endmntent(fp);\n\n  return mtlist;\n}\n#elif defined(__eagleos__)\n"
     "struct mtab_list *xgetmountlist(char *path) { (void)path; return 0; }\n#else\n#error\n#endif",
     1,
 )
-
-# 2. xnotify_*() stubs
 s = s.replace(
     "      return not->fds[2*i+1];\n    }\n  }\n}\n#else\n#error\n#endif",
     "      return not->fds[2*i+1];\n    }\n  }\n}\n#elif defined(__eagleos__)\n"
@@ -121,20 +118,14 @@ s = s.replace(
     "int xnotify_wait(struct xnotify *not, char **path) { (void)not; (void)path; return -1; }\n#else\n#error\n#endif",
     1,
 )
-
-# 3. No xattr on EagleOS (same as BSD branch)
 s = s.replace(
     "#elif defined(__IsBSD__)\n#warning no xattr support in BSD",
     "#elif defined(__IsBSD__) || defined(__eagleos__)",
     1,
 )
-
-# 4. dev_minor / dev_major / dev_makedev already have portable fallbacks right after #error
 s = s.replace("#else\n#error\n  return dev&0xff;", "#else\n  return dev&0xff;", 1)
 s = s.replace("#else\n#error\n  return dev>>8;", "#else\n  return dev>>8;", 1)
 s = s.replace("#else\n#error\n  return (major<<8)|minor;", "#else\n  return (major<<8)|minor;", 1)
-
-# 5. fs_type_name() fallback
 s = s.replace(
     "  if (!s) sprintf(s = libbuf, \"0x%x\", (unsigned)statfs->f_type);\n  return s;\n#else\n#error\n#endif",
     "  if (!s) sprintf(s = libbuf, \"0x%x\", (unsigned)statfs->f_type);\n  return s;\n#else\n  (void)statfs;\n  return \"unknown\";\n#endif",
@@ -166,6 +157,7 @@ set -o pipefail
 CROSS_COMPILE="${PREFIX}/bin/${TARGET}-" \
 CC=gcc \
 HOSTCC=gcc \
+STRIP=strip \
 CFLAGS="--sysroot=${SYSROOT} -I${COMPAT} -O2 -D_GNU_SOURCE -fPIE" \
 LDFLAGS="--sysroot=${SYSROOT} -pie -Wl,-z,noexecstack" \
 make -j"${JOBS}"

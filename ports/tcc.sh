@@ -28,7 +28,7 @@ make clean >/dev/null 2>&1 || true
     --config-bcheck=no \
     --config-backtrace=no
 
-# Generate tccdefs_.h with host gcc, then append x86-64 LP64 mlibc macros directly as C strings
+# Generate tccdefs_.h with host gcc, then inject x86-64 LP64 mlibc predefined macros
 gcc -DC2STR conftest.c -o c2str.exe
 ./c2str.exe include/tccdefs.h tccdefs_.h
 
