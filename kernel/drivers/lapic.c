@@ -18,6 +18,8 @@
 #define LAPIC_REG_DFR        0x0E0U
 #define LAPIC_REG_SVR        0x0F0U
 #define LAPIC_REG_ESR        0x280U
+#define LAPIC_REG_ICR_LOW    0x300U
+#define LAPIC_REG_ICR_HIGH   0x310U
 #define LAPIC_REG_LVT_TIMER  0x320U
 #define LAPIC_REG_LVT_LINT0  0x350U
 #define LAPIC_REG_LVT_LINT1  0x360U
@@ -278,4 +280,94 @@ uint64_t lapic_get_phys_base(void)
 uint32_t lapic_get_ticks_per_10ms(void)
 {
     return lapic_ticks_per_10ms;
+}
+
+bool lapic_init_ap(uint8_t timer_vector, uint32_t hz, uint32_t cpu_index)
+{
+    if (!lapic_ready) { return false; }
+
+    uint64_t apic_base_msr = read_msr(IA32_APIC_BASE_MSR);
+    uint64_t want = IA32_APIC_BASE_EN | (lapic_x2apic ? IA32_APIC_BASE_X2 : 0ULL);
+    if ((apic_base_msr & want) != want) {
+        apic_base_msr |= want;
+        write_msr(IA32_APIC_BASE_MSR, apic_base_msr);
+    }
+
+    uint32_t version = lapic_read(LAPIC_REG_VERSION);
+    uint32_t max_lvt = (version >> 16) & 0xFFU;
+
+    lapic_write(LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED);
+    lapic_write(LAPIC_REG_LVT_LINT0, LAPIC_LVT_MASKED);
+    lapic_write(LAPIC_REG_LVT_LINT1, LAPIC_LVT_MASKED);
+    if (max_lvt >= 3U) {
+        lapic_write(LAPIC_REG_LVT_ERROR, LAPIC_LVT_MASKED);
+    }
+    lapic_write(LAPIC_REG_TIMER_INIT, 0U);
+
+    if (!lapic_x2apic) {
+        lapic_write(LAPIC_REG_DFR, 0xFFFFFFFFU);
+        uint32_t log_id = (1U << (cpu_index & 7U)) << 24;
+        lapic_write(LAPIC_REG_LDR, log_id);
+    }
+
+    lapic_write(LAPIC_REG_ESR, 0U);
+    lapic_write(LAPIC_REG_ESR, 0U);
+    lapic_write(LAPIC_REG_TPR, 0U);
+    lapic_write(LAPIC_REG_SVR, LAPIC_SVR_ENABLE | LAPIC_SPURIOUS_VECTOR);
+
+    if (lapic_ticks_per_10ms > 0U && hz > 0U) {
+        uint64_t period = ((uint64_t)lapic_ticks_per_10ms * 100ULL) / (uint64_t)hz;
+        if (period == 0ULL) { period = 1ULL; }
+        else if (period > 0xFFFFFFFFULL) { period = 0xFFFFFFFFULL; }
+        lapic_write(LAPIC_REG_TIMER_DIV, 0x03U);
+        lapic_write(LAPIC_REG_LVT_TIMER, (uint32_t)timer_vector | LAPIC_TIMER_PERIODIC);
+        lapic_write(LAPIC_REG_TIMER_INIT, (uint32_t)period);
+    }
+    return true;
+}
+
+uint32_t lapic_current_id(void)
+{
+    if (!lapic_ready) { return 0U; }
+    uint32_t raw_id = lapic_read(LAPIC_REG_ID);
+    return lapic_x2apic ? raw_id : (raw_id >> 24);
+}
+
+static void lapic_wait_icr_idle(void)
+{
+    for (uint32_t spin = 0U; spin < 100000U; spin++) {
+        if ((lapic_read(LAPIC_REG_ICR_LOW) & (1U << 12)) == 0U) {
+            return;
+        }
+        __asm__ volatile ("pause" ::: "memory");
+    }
+}
+
+void lapic_send_ipi(uint32_t target_lapic_id, uint8_t vector)
+{
+    if (!lapic_ready) { return; }
+    if (lapic_x2apic) {
+        uint64_t icr = ((uint64_t)target_lapic_id << 32) | (uint64_t)vector | (1ULL << 14);
+        write_msr(X2APIC_MSR_BASE + (LAPIC_REG_ICR_LOW >> 4), icr);
+        return;
+    }
+    lapic_wait_icr_idle();
+    lapic_write(LAPIC_REG_ICR_HIGH, (target_lapic_id & 0xFFU) << 24);
+    lapic_write(LAPIC_REG_ICR_LOW, (uint32_t)vector | (1U << 14));
+    lapic_wait_icr_idle();
+}
+
+void lapic_send_ipi_all_excl_self(uint8_t vector)
+{
+    if (!lapic_ready) { return; }
+    if (lapic_x2apic) {
+        /* Shorthand 0b11 (All Excluding Self) in bits 19:18, Assert bit 14 */
+        uint64_t icr = (uint64_t)vector | (1ULL << 14) | (3ULL << 18);
+        write_msr(X2APIC_MSR_BASE + (LAPIC_REG_ICR_LOW >> 4), icr);
+        return;
+    }
+    lapic_wait_icr_idle();
+    lapic_write(LAPIC_REG_ICR_HIGH, 0U);
+    lapic_write(LAPIC_REG_ICR_LOW, (uint32_t)vector | (1U << 14) | (3U << 18));
+    lapic_wait_icr_idle();
 }

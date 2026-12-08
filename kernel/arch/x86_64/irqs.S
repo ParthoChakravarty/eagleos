@@ -29,6 +29,27 @@ IRQ_STUB 14, 46
 IRQ_STUB 15, 47
 IRQ_STUB 16, 48
 
+.global ipi_tlb
+.type ipi_tlb, @function
+ipi_tlb:
+    pushq $0
+    pushq $240
+    jmp irq_common
+
+.global ipi_resched
+.type ipi_resched, @function
+ipi_resched:
+    pushq $0
+    pushq $241
+    jmp irq_common
+
+.global ipi_halt
+.type ipi_halt, @function
+ipi_halt:
+    pushq $0
+    pushq $242
+    jmp irq_common
+
 .global irq_spurious
 .type irq_spurious, @function
 irq_spurious:

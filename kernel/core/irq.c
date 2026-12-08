@@ -9,6 +9,7 @@
 #include <eagleos/pic.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
+#include <eagleos/smp.h>
 #include <eagleos/timer.h>
 
 #define DECLARE_IRQ(n) extern void irq##n(void)
@@ -18,6 +19,9 @@ DECLARE_IRQ(8);  DECLARE_IRQ(9);  DECLARE_IRQ(10); DECLARE_IRQ(11);
 DECLARE_IRQ(12); DECLARE_IRQ(13); DECLARE_IRQ(14); DECLARE_IRQ(15);
 DECLARE_IRQ(16);
 
+extern void ipi_tlb(void);
+extern void ipi_resched(void);
+extern void ipi_halt(void);
 extern void irq_spurious(void);
 
 static void (*const irq_stubs[17])(void) = {
@@ -36,7 +40,10 @@ void irq_init(void)
         idt_set_gate((uint8_t)(IRQ_VECTOR_BASE + i), irq_stubs[i], 0);
     }
 
-    idt_set_gate((uint8_t)LAPIC_SPURIOUS_VECTOR, irq_spurious, 0);
+    idt_set_gate((uint8_t)IRQ_IPI_TLB_VECTOR,     ipi_tlb,     0);
+    idt_set_gate((uint8_t)IRQ_IPI_RESCHED_VECTOR, ipi_resched, 0);
+    idt_set_gate((uint8_t)IRQ_IPI_HALT_VECTOR,    ipi_halt,    0);
+    idt_set_gate((uint8_t)LAPIC_SPURIOUS_VECTOR,  irq_spurious, 0);
     idt_load();
 }
 
@@ -52,6 +59,21 @@ bool irq_is_apic_mode(void)
 
 void irq_dispatch(uint64_t vector)
 {
+    if (vector == IRQ_IPI_TLB_VECTOR) {
+        smp_handle_tlb_ipi();
+        lapic_send_eoi();
+        return;
+    }
+    if (vector == IRQ_IPI_RESCHED_VECTOR) {
+        smp_handle_resched_ipi();
+        lapic_send_eoi();
+        return;
+    }
+    if (vector == IRQ_IPI_HALT_VECTOR) {
+        lapic_send_eoi();
+        smp_handle_halt_ipi();
+    }
+
     if (vector < 32 || vector > 48) {
         __asm__ volatile ("cli" ::: "memory");
         serial_write("[FATAL] Invalid hardware interrupt vector.\n");
@@ -62,9 +84,13 @@ void irq_dispatch(uint64_t vector)
 
     uint8_t irq = (uint8_t)(vector - 32);
     bool is_timer = (vector == IRQ_TIMER_VECTOR);
+    bool is_bsp   = smp_is_bsp();
 
     if (is_timer) {
-        timer_tick();
+        smp_on_timer_tick();
+        if (is_bsp) {
+            timer_tick();
+        }
     } else if (vector == IRQ_KBD_VECTOR) {
         keyboard_handle_irq();
     } else if (vector == IRQ_COM1_VECTOR) {
@@ -74,7 +100,6 @@ void irq_dispatch(uint64_t vector)
     } else if (vector == IRQ_I2C_HID_VECTOR) {
         i2c_hid_handle_irq();
     } else if (!apic_mode) {
-        /* Unhandled legacy PIC lines are disabled so they cannot storm the CPU. */
         pic_mask(irq);
     }
 
@@ -85,7 +110,7 @@ void irq_dispatch(uint64_t vector)
         pic_send_eoi(irq);
     }
 
-    if (is_timer) {
+    if (is_timer && is_bsp) {
         sched_on_tick();
     }
 }

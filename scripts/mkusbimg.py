@@ -25,7 +25,7 @@ def main() -> int:
         os.makedirs(seed, exist_ok=True)
         with open(os.path.join(seed, "hello_usb.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "Hello from EagleOS v0.18.0 USB Mass Storage (xHCI BOT/SCSI + MBR + ext2)!\n"
+                "Hello from EagleOS v0.19.0-19.1 USB Mass Storage (xHCI BOT/SCSI + MBR + ext2)!\n"
                 "Mounted from /dev/usb0p1. Writes here persist across reboots.\n"
             )
 

@@ -35,6 +35,7 @@
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/shell.h>
+#include <eagleos/smp.h>
 #include <eagleos/string.h>
 #include <eagleos/syscall.h>
 #include <eagleos/tarfs.h>
@@ -46,7 +47,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.18.0"
+#define EAGLEOS_VERSION "0.19.0-19.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -81,6 +82,11 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
     .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID, .revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID, .revision = 0, .flags = 0
+};
+
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
@@ -94,6 +100,7 @@ static bool boot_disable_e1000e = false;
 static bool boot_disable_i2chid = false;
 static bool boot_disable_xhci = false;
 static bool boot_disable_audio = false;
+static bool boot_disable_smp = false;
 
 static bool cmdline_has_token(const char *cmd, const char *tok)
 {
@@ -162,7 +169,8 @@ void kmain(void)
     serial_write("\nEagleOS v" EAGLEOS_VERSION " starting.\n");
 
     gdt_init();
-    serial_write("[OK] GDT and TSS loaded.\n");
+    smp_init_bsp();
+    serial_write("[OK] Per-CPU GDT, TSS, and GS_BASE loaded.\n");
 
     exceptions_init();
     serial_write("[OK] CPU exception handlers installed.\n");
@@ -203,6 +211,7 @@ void kmain(void)
         boot_disable_i2chid = cmdline_has_token(cl, "noi2chid");
         boot_disable_xhci = cmdline_has_token(cl, "noxhci");
         boot_disable_audio = cmdline_has_token(cl, "noaudio");
+        boot_disable_smp = cmdline_has_token(cl, "nosmp");
     }
     if (boot_verbose) {
         boot_log("[OK] Verbose boot enabled (-v).\n");
@@ -325,6 +334,15 @@ void kmain(void)
             if (timer_init(true)) {
                 apic_ready = true;
                 boot_log("[OK] Local APIC, IOAPIC, and 100 Hz LAPIC timer online.\n");
+                if (boot_disable_smp) {
+                    boot_log("[INFO] SMP AP bring-up skipped (nosmp).\n");
+                } else if (mp_request.response != NULL && mp_request.response->cpu_count > 1ULL) {
+                    boot_log("[..] Bringing up SMP Application Processors...\n");
+                    size_t ncpus = smp_init(mp_request.response, boot_verbose);
+                    if (ncpus > 1U) {
+                        boot_log("[OK] SMP multi-core online (AP LAPIC timers + IPI TLB shootdowns active).\n");
+                    }
+                }
             } else {
                 irq_set_apic_mode(false);
                 boot_log("[WARN] LAPIC timer calibration failed; falling back to 8259 PIC.\n");

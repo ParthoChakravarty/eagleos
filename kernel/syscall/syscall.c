@@ -15,6 +15,7 @@
 #include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/shell.h>
+#include <eagleos/smp.h>
 #include <eagleos/string.h>
 #include <eagleos/timer.h>
 #include <eagleos/vfs.h>
@@ -35,12 +36,6 @@
 #define SYSCALL_FMASK_VALUE     ((1ULL << 8) | (1ULL << 9) | (1ULL << 10) | (1ULL << 18))
 #define SYSCALL_IO_CHUNK        4096U
 
-struct cpu_local {
-    uint64_t kernel_rsp;
-    uint64_t user_rsp;
-} __attribute__((aligned(16)));
-
-static struct cpu_local bsp_cpu_local;
 extern void syscall_entry(void);
 
 static inline uint64_t read_msr(uint32_t msr)
@@ -57,14 +52,8 @@ static inline void write_msr(uint32_t msr, uint64_t value)
     __asm__ volatile ("wrmsr" : : "c"(msr), "a"(low), "d"(high) : "memory");
 }
 
-void syscall_init(void)
+void syscall_init_cpu(void)
 {
-    bsp_cpu_local.kernel_rsp = 0;
-    bsp_cpu_local.user_rsp = 0;
-
-    write_msr(IA32_GS_BASE_MSR, (uint64_t)(uintptr_t)&bsp_cpu_local);
-    write_msr(IA32_KERNEL_GS_BASE_MSR, 0ULL);
-
     write_msr(IA32_EFER_MSR, read_msr(IA32_EFER_MSR) | IA32_EFER_SCE);
 
     uint64_t star = ((uint64_t)GDT_KERNEL_DATA_SELECTOR << 48) |
@@ -74,9 +63,16 @@ void syscall_init(void)
     write_msr(IA32_FMASK_MSR, SYSCALL_FMASK_VALUE);
 }
 
+void syscall_init(void)
+{
+    smp_current_cpu()->kernel_rsp = 0ULL;
+    smp_current_cpu()->user_rsp = 0ULL;
+    syscall_init_cpu();
+}
+
 void syscall_set_kernel_stack(uint64_t kernel_rsp)
 {
-    bsp_cpu_local.kernel_rsp = kernel_rsp;
+    smp_current_cpu()->kernel_rsp = kernel_rsp;
 }
 
 static int copy_from_user(void *dst, uint64_t user_src, size_t len)
@@ -564,8 +560,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.18.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.18.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.19.0-19.1", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.19.0-19.1 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();

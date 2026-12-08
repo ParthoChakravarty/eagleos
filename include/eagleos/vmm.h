@@ -28,6 +28,7 @@ struct vmm_address_space {
 };
 
 bool vmm_init(uint64_t hhdm_offset);
+void vmm_init_ap_pat(void);
 bool vmm_is_initialized(void);
 
 struct vmm_address_space *vmm_kernel_space(void);

@@ -193,11 +193,17 @@ open-source software compiles cleanly for EagleOS.
   - Widened idle `LPIB` cushion to 4096 bytes (~21 ms) with lead-in accounting so `hda_drain()` never clips the end of short tones; defaulted `make run-audio` to `QEMU_AUDIO_DRIVER ?= pipewire`.
   - Fixed Pass 2 of `usb_hotplug_mount_boot_storage()` to filter strictly on `fat32_probe_label()` so `/dev/usb0p2` (`ext2`) is never double-mounted at `/usb`.
 
-- **v0.18.0 (Current — Unix98 PTYs, `/proc` Virtual Filesystem, TUI `Terminal.app`, & `/proc` `SysMon.app`)**:
+- **v0.18.0 (Unix98 PTYs, `/proc` Virtual Filesystem, TUI `Terminal.app`, & `/proc` `SysMon.app`)**:
   - Implemented the **Unix98 Pseudoterminal (`PTY`) subsystem** (`include/eagleos/pty.h`, `kernel/drivers/pty.c`) exposing `/dev/ptmx` and `/dev/pts/0..7` via a new VFS `ops->open()` hook, full line discipline (`ICANON`, `ECHO`, `ISIG`, `ICRNL`, `OPOST|ONLCR`, `VMIN`/`VTIME`), `TIOCGPTN`/`TIOCSPTLCK`/`TIOCSCTTY`/`TIOCGWINSZ`/`TIOCSWINSZ` (`SIGWINCH`), `SYS_ISATTY`/`SYS_LSEEK` PTY routing, and updated `mlibc` `tcgetattr`/`tcsetattr` sysdeps.
   - Implemented the **`/proc` virtual filesystem** (`include/eagleos/procfs.h`, `kernel/fs/procfs.c`) mounted at `/proc` with live `/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/mounts`, `/proc/filesystems`, `/proc/devices`, `/proc/stat`, `/proc/self`, and `/proc/<pid>/{status,cmdline,stat}`.
   - Upgraded **`Terminal.app`** (`userland/wm/terminal.c`) from pipes to `/dev/ptmx` + `/dev/pts/N` with live `TIOCSWINSZ`, VT100/ANSI cursor addressing (`H`/`f`/`A`/`B`/`C`/`D`/`G`), erase (`J`/`K`), reverse video (`7m`/`27m`) + background colors, cursor visibility (`?25l`/`?25h`), DSR (`6n`), and raw-mode key handling for `kilo`, `dash`, `lua`, and `sh` job control.
   - Upgraded **`SysMon.app`** (`userland/wm/sysmon.c`) to read live `/proc/meminfo`, `/proc/cpuinfo`, `/proc/stat`, and `/proc/uptime`; expanded `/bin/abitest` to **20 suites** (Suite #19 PTY + Suite #20 `/proc`); added `.gitignore` and refreshed `README.md`.
+
+- **v0.19.0-19.1 (Current — Phase 19.1: SMP Multi-Core AP Bring-Up, Per-CPU Architecture, AP LAPIC Timers, & IPI TLB Shootdowns)**:
+  - Implemented per-CPU `struct cpu_local` (`IA32_GS_BASE`/`SWAPGS` compatible at `%gs:0`, `%gs:8`, `%gs:16`), per-CPU GDT/TSS/16 KiB IST1 double-fault stacks (`gdt_init_cpu()`), and per-CPU `syscall_init_cpu()` + `vmm_init_ap_pat()`.
+  - Implemented Limine MP Application Processor bring-up (`include/eagleos/smp.h`, `kernel/arch/x86_64/smp.c`, `limine_mp_request`), `lapic_init_ap()` with 100 Hz periodic AP LAPIC timers, and xAPIC/x2APIC IPI delivery (`IRQ_IPI_TLB_VECTOR=240`, `IRQ_IPI_RESCHED_VECTOR=241`, `IRQ_IPI_HALT_VECTOR=242`).
+  - Wired lock-free synchronous IPI TLB shootdowns (`smp_tlb_shootdown()`) into `vmm_clone_address_space_cow`, `vmm_handle_cow_fault`, `vmm_unmap_page_in`, and `vmm_protect_range`, plus AP freeze (`smp_halt_other_cpus()`) on `kpanic()`.
+  - Upgraded `/proc/cpuinfo`, `/proc/stat`, `cpu`, `apic`, `SysMon.app`, `abitest` (Suite #21 TLB shootdown stress), `limine.conf` (`Safe -v nosmp`), and added **`make run-smp`** (`-smp 4`).
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

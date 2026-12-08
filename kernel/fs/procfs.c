@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.18.0 — /proc Virtual Filesystem
+ * EagleOS v0.19.0-19.1 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
@@ -12,6 +12,7 @@
 #include <eagleos/pmm.h>
 #include <eagleos/pty.h>
 #include <eagleos/sched.h>
+#include <eagleos/smp.h>
 #include <eagleos/string.h>
 #include <eagleos/timer.h>
 #include <eagleos/vfs.h>
@@ -20,7 +21,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PROC_BUF_CAP 2048U
+#define PROC_BUF_CAP 4096U
 
 enum proc_kind {
     PROC_ROOT = 1,
@@ -152,7 +153,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.18.0 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.19.0-19.1 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {
@@ -216,16 +217,26 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
             const char *trimmed = brand;
             while (*trimmed == ' ') { trimmed++; }
 
-            pb_puts(b, "processor\t: 0\n");
-            pb_puts(b, "vendor_id\t: "); pb_puts(b, vendor); pb_putc(b, '\n');
-            pb_puts(b, "cpu family\t: "); pb_put_u64(b, family); pb_putc(b, '\n');
-            pb_puts(b, "model\t\t: "); pb_put_u64(b, model); pb_putc(b, '\n');
-            pb_puts(b, "model name\t: "); pb_puts(b, trimmed); pb_putc(b, '\n');
-            pb_puts(b, "stepping\t: "); pb_put_u64(b, stepping); pb_putc(b, '\n');
-            pb_puts(b, "flags\t\t: fpu sse sse2 pae pat apic nx lm syscall");
-            if ((c & (1U << 20)) != 0U) { pb_puts(b, " sse4_2"); }
-            if ((c & (1U << 28)) != 0U) { pb_puts(b, " avx"); }
-            pb_puts(b, "\n\n");
+            size_t ncpus = smp_detected_count();
+            if (ncpus == 0U) { ncpus = 1U; }
+            for (size_t ci = 0U; ci < ncpus; ci++) {
+                struct smp_cpu_info sci;
+                bool have = smp_get_cpu_info(ci, &sci);
+                if (have && !sci.online) { continue; }
+                uint32_t apic_id = have ? sci.lapic_id : 0U;
+
+                pb_puts(b, "processor\t: "); pb_put_u64(b, (uint64_t)ci); pb_putc(b, '\n');
+                pb_puts(b, "vendor_id\t: "); pb_puts(b, vendor); pb_putc(b, '\n');
+                pb_puts(b, "cpu family\t: "); pb_put_u64(b, family); pb_putc(b, '\n');
+                pb_puts(b, "model\t\t: "); pb_put_u64(b, model); pb_putc(b, '\n');
+                pb_puts(b, "model name\t: "); pb_puts(b, trimmed); pb_putc(b, '\n');
+                pb_puts(b, "stepping\t: "); pb_put_u64(b, stepping); pb_putc(b, '\n');
+                pb_puts(b, "apicid\t\t: "); pb_put_u64(b, apic_id); pb_putc(b, '\n');
+                pb_puts(b, "flags\t\t: fpu sse sse2 pae pat apic nx lm syscall");
+                if ((c & (1U << 20)) != 0U) { pb_puts(b, " sse4_2"); }
+                if ((c & (1U << 28)) != 0U) { pb_puts(b, " avx"); }
+                pb_puts(b, "\n\n");
+            }
             break;
         }
 
@@ -278,8 +289,26 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
                     running++;
                 }
             }
-            pb_puts(b, "cpu  "); pb_put_u64(b, total_ticks); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
-            pb_puts(b, "cpu0 "); pb_put_u64(b, total_ticks); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
+            size_t ncpus = smp_detected_count();
+            uint64_t sum_ticks = 0ULL;
+            for (size_t ci = 0U; ci < ncpus; ci++) {
+                struct smp_cpu_info sci;
+                if (smp_get_cpu_info(ci, &sci) && sci.online) {
+                    sum_ticks += sci.timer_ticks;
+                }
+            }
+            if (sum_ticks == 0ULL) { sum_ticks = total_ticks; }
+
+            pb_puts(b, "cpu  "); pb_put_u64(b, sum_ticks); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
+            for (size_t ci = 0U; ci < ncpus; ci++) {
+                struct smp_cpu_info sci;
+                if (!smp_get_cpu_info(ci, &sci) || !sci.online) { continue; }
+                uint64_t ct = (sci.timer_ticks > 0ULL || ci > 0U) ? sci.timer_ticks : total_ticks;
+                pb_puts(b, "cpu"); pb_put_u64(b, (uint64_t)ci); pb_putc(b, ' ');
+                pb_put_u64(b, ct); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
+            }
+            pb_puts(b, "cpus_online "); pb_put_u64(b, (uint64_t)smp_online_count()); pb_putc(b, '\n');
+            pb_puts(b, "tlb_shootdowns "); pb_put_u64(b, smp_total_tlb_shootdowns()); pb_putc(b, '\n');
             pb_puts(b, "processes "); pb_put_u64(b, (uint64_t)n); pb_putc(b, '\n');
             pb_puts(b, "procs_running "); pb_put_u64(b, running); pb_putc(b, '\n');
             pb_puts(b, "ptys_active "); pb_put_u64(b, (uint64_t)pty_active_count()); pb_putc(b, '\n');

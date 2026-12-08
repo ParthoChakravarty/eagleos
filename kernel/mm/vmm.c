@@ -1,4 +1,5 @@
 #include <eagleos/vmm.h>
+#include <eagleos/smp.h>
 #include <eagleos/pmm.h>
 #include <eagleos/string.h>
 
@@ -157,6 +158,11 @@ static void vmm_enable_pat_wc(void)
     write_msr(IA32_PAT_MSR, pat);
 }
 
+void vmm_init_ap_pat(void)
+{
+    vmm_enable_pat_wc();
+}
+
 bool vmm_init(uint64_t hhdm_offset)
 {
     vmm_ready = false;
@@ -266,6 +272,7 @@ bool vmm_clone_address_space_cow(
     }
 
     bool src_active = ((read_cr3() & VMM_ADDR_MASK) == src_space->pml4_phys);
+    bool cow_marked = false;
     uint64_t irq = spinlock_irq_save(&src_space->lock);
 
     uint64_t *src_pml4 = phys_to_table(src_space->pml4_phys);
@@ -306,6 +313,7 @@ bool vmm_clone_address_space_cow(
                     if (!is_device && (pte & VMM_FLAG_WRITABLE) != 0 && (pte & VMM_FLAG_SHARED) == 0) {
                         pte = (pte & ~VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
                         src_pt[pt_i] = pte;
+                        cow_marked = true;
                         if (src_active) {
                             invlpg(va);
                         }
@@ -340,6 +348,9 @@ bool vmm_clone_address_space_cow(
     dst_space->brk_end = src_space->brk_end;
     dst_space->mmap_next = src_space->mmap_next;
     spinlock_irq_restore(&src_space->lock, irq);
+    if (cow_marked) {
+        smp_tlb_shootdown(0ULL, 0U);
+    }
     return true;
 }
 
@@ -391,6 +402,7 @@ bool vmm_handle_cow_fault(struct vmm_address_space *space, uint64_t fault_va)
             invlpg(va);
         }
         spinlock_irq_restore(&space->lock, irq);
+        smp_tlb_shootdown(va, 1U);
         return true;
     }
 
@@ -417,6 +429,7 @@ bool vmm_handle_cow_fault(struct vmm_address_space *space, uint64_t fault_va)
     }
 
     spinlock_irq_restore(&space->lock, irq);
+    smp_tlb_shootdown(va, 1U);
 
     /* Release our reference to the old shared page. */
     (void)pmm_free_page(old_virt);
@@ -640,6 +653,7 @@ bool vmm_unmap_page_in(
     }
 
     spinlock_irq_restore(&space->lock, irq_flags);
+    smp_tlb_shootdown(virt, 1U);
     return true;
 }
 
@@ -847,6 +861,7 @@ bool vmm_protect_range(
         spinlock_irq_restore(&space->lock, irq);
     }
 
+    smp_tlb_shootdown(virt, (size_t)(aligned_len / VMM_PAGE_SIZE));
     return true;
 }
 

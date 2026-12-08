@@ -1,8 +1,8 @@
-# EagleOS v0.18.0
+# EagleOS v0.19.0-19.1
 
 EagleOS is an independent, freestanding **x86-64 Unix-like operating system** written from scratch in C and assembly, targeting POSIX.1-2024 source compatibility (`mlibc` + dynamic `ld.so`) with a frosted-glass graphical desktop (`eagledm`) and bare-metal laptop hardware support.
 
-## Key Capabilities (`v0.18.0`)
+## Key Capabilities (`v0.19.0-19.1`)
 
 - **Unix98 PTYs & TUI Desktop Terminal:** `/dev/ptmx` + `/dev/pts/0..7` pseudoterminals with full line discipline (`ICANON`, `ECHO`, `ISIG`, `ICRNL`, `OPOST/ONLCR`, `VMIN`/`VTIME`), `TIOCSWINSZ` → `SIGWINCH`, and VT100/ANSI cursor addressing in `Terminal.app` (supports `kilo`, `dash`, `lua`, and `sh` job control).
 - **`/proc` Virtual Filesystem:** Dynamic `/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/mounts`, `/proc/filesystems`, `/proc/devices`, `/proc/stat`, `/proc/self`, and `/proc/<pid>/{status,cmdline,stat}` powering `SysMon.app` and CLI inspection.
@@ -53,6 +53,6 @@ Available QEMU targets: `make run` (VirtIO), `make run-ahci` (SATA AHCI), `make 
 make usb-img
 lsblk -d -o NAME,SIZE,MODEL,TRAN
 sudo umount /dev/sdX* 2>/dev/null || true
-sudo dd if=build/eagleos-0.18.0-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=build/eagleos-0.19.0-19.1-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 sync
 ```

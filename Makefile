@@ -85,7 +85,8 @@ SOURCES := \
     kernel/syscall/syscall.c \
     kernel/time/timer.c \
     kernel/arch/x86_64/gdt.c \
-    kernel/arch/x86_64/idt.c
+    kernel/arch/x86_64/idt.c \
+    kernel/arch/x86_64/smp.c
 
 ASM_SOURCES := \
     kernel/arch/x86_64/context_switch.S \
@@ -178,6 +179,7 @@ USER_LDFLAGS := \
     -Wl,-T,userland/user.ld
 
 QEMU_AUDIO_DRIVER ?= pipewire
+QEMU_SMP ?= 4
 QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,zoom-to-fit=on
 QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
@@ -185,7 +187,7 @@ QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disab
 QEMU_E1000E_ARGS := -netdev user,id=net0 -device e1000e,netdev=net0
 QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0 -drive if=none,id=usbfat0,file=$(abspath $(USB_FAT32_IMG)),format=raw -device usb-storage,bus=xhci.0,drive=usbfat0
 
-.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-hub run-audio run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-hub run-audio run-smp run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -207,6 +209,7 @@ help:
 	@echo "  run-usb    Boot UEFI directly from single-stick GPT USB image + external FAT32 stick"
 	@echo "  run-hub    Boot UEFI from single-stick USB + USB Hub (kbd, mouse, FAT32 behind hub)"
 	@echo "  run-audio  Boot UEFI from single-stick USB + Intel HDA Audio (PipeWire/PulseAudio)"
+	@echo "  run-smp    Boot UEFI with $(QEMU_SMP) SMP cores (-smp $(QEMU_SMP)) + Intel HDA + xHCI"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -277,7 +280,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.18.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.19.0-19.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -385,6 +388,21 @@ run-audio: usb-img
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
+	    $(QEMU_E1000E_ARGS) \
+	    -audiodev $(QEMU_AUDIO_DRIVER),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
+	    -device qemu-xhci,id=xhci,p2=8,p3=8 \
+	    -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
+	    -drive if=none,id=bootusb,file=$(abspath $(USB_BOOT_IMG)),format=raw \
+	    -device usb-storage,bus=xhci.0,drive=bootusb,bootindex=1 \
+	    -blockdev driver=raw,node-name=extfat,file.driver=file,file.filename=$(abspath $(USB_FAT32_IMG)) \
+	    -device usb-storage,id=usbstick1,bus=xhci.0,drive=extfat \
+	    -serial stdio -monitor vc
+
+run-smp: usb-img
+	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
+	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
+	$(QEMU) -machine q35 -smp $(QEMU_SMP) -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    $(QEMU_E1000E_ARGS) \
 	    -audiodev $(QEMU_AUDIO_DRIVER),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \

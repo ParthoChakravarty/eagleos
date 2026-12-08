@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.18.0 mlibc ABI self-tests...");
+    println("Running EagleOS v0.19.0-19.1 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -868,6 +868,39 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] Phase 18.0 /proc virtual filesystem");
     if (!proc_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.18.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 21. Phase 19.1 SMP /proc/stat & TLB shootdown stress (mmap -> mprotect -> munmap) */
+    bool smp_ok = false;
+    {
+        bool ok = true;
+        for (int iter = 0; iter < 8 && ok; iter++) {
+            void *pg = sys_mmap(NULL, 16384U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                EAGLEOS_MAP_PRIVATE | EAGLEOS_MAP_ANONYMOUS);
+            if (pg == NULL) { ok = false; break; }
+            volatile uint32_t *p32 = (volatile uint32_t *)pg;
+            p32[0] = 0x19190000U + (uint32_t)iter;
+            p32[2048] = 0xA5A50000U + (uint32_t)iter;
+            ok = ok && (sys_mprotect(pg, 16384U, EAGLEOS_PROT_READ) == 0);
+            ok = ok && (p32[0] == 0x19190000U + (uint32_t)iter);
+            ok = ok && (sys_munmap(pg, 16384U) == 0);
+        }
+
+        char sbuf[512];
+        memset(sbuf, 0, sizeof(sbuf));
+        int sfd = sys_open("/proc/stat", EAGLEOS_O_RDONLY, 0U);
+        int64_t sr = (sfd >= 0) ? sys_read(sfd, sbuf, sizeof(sbuf) - 1U) : -1;
+        if (sfd >= 0) { (void)sys_close(sfd); }
+        bool has_cpus = false;
+        if (sr > 16) {
+            for (int64_t k = 0; k + 11 <= sr; k++) {
+                if (memcmp(sbuf + k, "cpus_online", 11U) == 0) { has_cpus = true; break; }
+            }
+        }
+        smp_ok = ok && has_cpus;
+    }
+    println(smp_ok ? "  [PASS] Phase 19.1 SMP /proc/stat & IPI TLB shootdown stress (mmap/mprotect/munmap)"
+                   : "  [FAIL] Phase 19.1 SMP /proc/stat & IPI TLB shootdown stress");
+    if (!smp_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.19.0-19.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

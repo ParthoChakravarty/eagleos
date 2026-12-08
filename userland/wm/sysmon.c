@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.18.0 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
+ * EagleOS v0.19.0-19.1 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
  * Reads live kernel telemetry from /proc/meminfo, /proc/cpuinfo, /proc/stat,
  * /proc/uptime, and SYS_NET_INFO.
  */
@@ -20,6 +20,8 @@ struct proc_telemetry {
     unsigned long long procs;
     unsigned long long running;
     unsigned long long ptys;
+    unsigned long long cpus_online;
+    unsigned long long tlb_shootdowns;
     char cpu_model[64];
     char uptime_str[32];
 };
@@ -88,6 +90,8 @@ static void read_proc_telemetry(struct proc_telemetry *pt)
             if (sscanf(line, "processes %llu", &v) == 1)          { pt->procs = v; }
             else if (sscanf(line, "procs_running %llu", &v) == 1) { pt->running = v; }
             else if (sscanf(line, "ptys_active %llu", &v) == 1)   { pt->ptys = v; }
+            else if (sscanf(line, "cpus_online %llu", &v) == 1)   { pt->cpus_online = v; }
+            else if (sscanf(line, "tlb_shootdowns %llu", &v) == 1) { pt->tlb_shootdowns = v; }
         }
         fclose(fp);
     }
@@ -123,11 +127,11 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
     snprintf(line, sizeof(line), "OS: %.24s %.16s (%.10s)", u.sysname, u.release, u.machine);
     ui_draw_text_clipped(s, mono, 22, 40, cw - 20, line, UI_COL_TEXT);
 
-    snprintf(line, sizeof(line), "CPU: %.48s", pt.cpu_model);
+    snprintf(line, sizeof(line), "CPU(%llux): %.38s", pt.cpus_online ? pt.cpus_online : 1ULL, pt.cpu_model);
     ui_draw_text_clipped(s, mono, 22, 58, cw - 20, line, UI_COL_ACCENT_LIGHT);
 
-    snprintf(line, sizeof(line), "Up: %s  Tasks: %llu (%llu run)  PTYs: %llu",
-             pt.uptime_str, pt.procs, pt.running, pt.ptys);
+    snprintf(line, sizeof(line), "Up:%s Tasks:%llu PTY:%llu TLB-IPI:%llu",
+             pt.uptime_str, pt.procs, pt.ptys, pt.tlb_shootdowns);
     ui_draw_text_clipped(s, mono, 22, 78, cw - 20, line, 0xA7F3D0U);
 
     ui_card(s, sans, 12, 118, cw, 82, "Memory (/proc/meminfo)");

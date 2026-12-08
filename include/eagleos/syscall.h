@@ -471,6 +471,7 @@ struct syscall_frame {
 };
 
 void syscall_init(void);
+void syscall_init_cpu(void);
 void syscall_set_kernel_stack(uint64_t kernel_rsp);
 int64_t syscall_dispatch(struct syscall_frame *frame);
 #endif

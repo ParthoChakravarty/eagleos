@@ -21,6 +21,7 @@
 #include <eagleos/pmm.h>
 #include <eagleos/rtc.h>
 #include <eagleos/sched.h>
+#include <eagleos/smp.h>
 #include <eagleos/serial.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/string.h>
@@ -33,7 +34,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.18.0"
+#define VERSION_STRING "0.19.0-19.1"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -154,6 +155,24 @@ static void diag_cpu(void)
         out_putc(hex[(a >> shift) & 0xF]);
     }
     out_putc('\n');
+
+    size_t det = smp_detected_count();
+    size_t on  = smp_online_count();
+    out_write("SMP cores:  "); write_u64(on); out_putc('/'); write_u64(det);
+    out_write(" online  (IPI TLB shootdowns: ");
+    write_u64(smp_total_tlb_shootdowns()); out_write(")\n");
+
+    for (size_t i = 0U; i < det; i++) {
+        struct smp_cpu_info sci;
+        if (!smp_get_cpu_info(i, &sci)) { continue; }
+        out_write("  CPU "); write_u64(sci.cpu_index);
+        out_write(sci.is_bsp ? " [BSP] " : " [AP ] ");
+        out_write(sci.online ? "ONLINE  " : "OFFLINE ");
+        out_write("LAPIC="); write_u64(sci.lapic_id);
+        out_write("  ticks="); write_u64(sci.timer_ticks);
+        out_write("  tlb_ipi="); write_u64(sci.tlb_shootdowns);
+        out_putc('\n');
+    }
 }
 
 static void diag_memory(void)
@@ -260,7 +279,10 @@ static void diag_apic(void)
 
     const struct acpi_apic_info *info = acpi_get_apic_info();
     if (info != NULL) {
-        out_write("ACPI MADT CPUs: "); write_u64(info->cpu_count); out_putc('\n');
+        out_write("ACPI MADT CPUs: "); write_u64(info->cpu_count);
+        out_write("  (SMP online: "); write_u64(smp_online_count());
+        out_write(", TLB IPIs: "); write_u64(smp_total_tlb_shootdowns());
+        out_write(")\n");
     }
 
     if (ioapic_is_initialized()) {

@@ -1,6 +1,7 @@
 #include <eagleos/panic.h>
 #include <eagleos/console.h>
 #include <eagleos/serial.h>
+#include <eagleos/smp.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -45,6 +46,7 @@ void kpanic(const char *file, int line, const char *message)
         }
     }
 
+    smp_halt_other_cpus();
     console_force_unlock();
 
     console_write("\n========================================\n");
