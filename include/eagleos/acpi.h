@@ -41,4 +41,7 @@ void acpi_resolve_isa_irq(
     bool *level_triggered_out
 );
 
+bool acpi_has_poweroff(void);
+bool acpi_poweroff(void);
+
 #endif

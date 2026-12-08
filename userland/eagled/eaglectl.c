@@ -13,7 +13,7 @@
 
 static void usage(void)
 {
-    fprintf(stderr, "Usage: eaglectl [--socket PATH] <status|start|stop|restart|reload|reboot|poweroff> [service]\n");
+    fprintf(stderr, "Usage: eaglectl [--socket PATH] <status|start|stop|restart|reload|reboot|shutdown|poweroff|halt> [service]\n");
 }
 
 int main(int argc, char **argv)

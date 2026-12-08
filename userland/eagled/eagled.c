@@ -483,12 +483,28 @@ static void handle_client(int cfd)
             len = snprintf(resp, sizeof(resp), "ERR could not read %s\n", cfg_path);
         }
     } else if (strcmp(cmd, "reboot") == 0) {
-        len = snprintf(resp, sizeof(resp), "OK rebooting...\n");
+        len = snprintf(resp, sizeof(resp), "OK stopping services & rebooting...\n");
         (void)send(cfd, resp, (size_t)len, 0);
         close(cfd);
+        for (size_t i = 0; i < service_count; i++) {
+            if (services[i].state == SVC_RUNNING && services[i].pid > 1) {
+                (void)stop_service(&services[i]);
+            }
+        }
         trigger_kernel_sysctl(1U /* SYSCTL_REBOOT */);
         return;
-    } else if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "halt") == 0) {
+    } else if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "shutdown") == 0) {
+        len = snprintf(resp, sizeof(resp), "OK stopping services & powering off...\n");
+        (void)send(cfd, resp, (size_t)len, 0);
+        close(cfd);
+        for (size_t i = 0; i < service_count; i++) {
+            if (services[i].state == SVC_RUNNING && services[i].pid > 1) {
+                (void)stop_service(&services[i]);
+            }
+        }
+        trigger_kernel_sysctl(14U /* SYSCTL_POWEROFF */);
+        return;
+    } else if (strcmp(cmd, "halt") == 0) {
         len = snprintf(resp, sizeof(resp), "OK halting...\n");
         (void)send(cfd, resp, (size_t)len, 0);
         close(cfd);
@@ -496,7 +512,7 @@ static void handle_client(int cfd)
         return;
     } else {
         len = snprintf(resp, sizeof(resp),
-                       "ERR commands: status | start <svc> | stop <svc> | restart <svc> | reload | reboot | poweroff\n");
+                       "ERR commands: status | start <svc> | stop <svc> | restart <svc> | reload | reboot | shutdown | poweroff | halt\n");
     }
 
     if (len > 0) {

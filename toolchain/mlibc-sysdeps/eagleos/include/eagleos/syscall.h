@@ -97,6 +97,7 @@
 #define SYSCTL_PCIINFO  11U
 #define SYSCTL_MOUNTS   12U
 #define SYSCTL_NETINFO  13U
+#define SYSCTL_POWEROFF 14U
 
 /* Standard POSIX signals */
 #define SIGHUP   1

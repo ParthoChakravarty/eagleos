@@ -223,22 +223,64 @@ static bool rm_rf(const char *path)
         return unlink(path) == 0;
     }
 
+    /*
+     * Snapshot all directory entries and close DIR* BEFORE unlinking anything.
+     * Index-based filesystems (such as ext2 readdir) shift remaining entries
+     * when an entry is unlinked mid-iteration; also delete PKGINFO last so a
+     * partial failure never orphans an installed .app bundle.
+     */
     DIR *d = opendir(path);
     if (!d) { return false; }
 
-    struct dirent *ent;
-    char child[512];
+    size_t cap = 16U;
+    size_t count = 0U;
+    char **names = (char **)malloc(cap * sizeof(char *));
+    if (!names) { closedir(d); return false; }
+
     bool ok = true;
+    struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        int n = snprintf(child, sizeof(child), "%.255s/%.250s", path, ent->d_name);
+        if (count == cap) {
+            size_t new_cap = cap * 2U;
+            char **grown = (char **)realloc(names, new_cap * sizeof(char *));
+            if (!grown) { ok = false; break; }
+            names = grown;
+            cap = new_cap;
+        }
+        size_t nlen = strlen(ent->d_name) + 1U;
+        names[count] = (char *)malloc(nlen);
+        if (!names[count]) { ok = false; break; }
+        memcpy(names[count], ent->d_name, nlen);
+        count++;
+    }
+    closedir(d);
+
+    bool has_pkginfo = false;
+    char child[512];
+    for (size_t i = 0U; i < count; i++) {
+        if (strcmp(names[i], "PKGINFO") == 0) {
+            has_pkginfo = true;
+            free(names[i]);
+            continue;
+        }
+        int n = snprintf(child, sizeof(child), "%.255s/%.250s", path, names[i]);
+        free(names[i]);
         if (n <= 0 || (size_t)n >= sizeof(child)) { ok = false; continue; }
         if (!rm_rf(child)) { ok = false; }
     }
-    closedir(d);
-    if (rmdir(path) != 0) { ok = false; }
+    free(names);
+
+    if (ok && has_pkginfo) {
+        int n = snprintf(child, sizeof(child), "%.255s/PKGINFO", path);
+        if (n <= 0 || (size_t)n >= sizeof(child) || unlink(child) != 0) {
+            ok = false;
+        }
+    }
+
+    if (ok && rmdir(path) != 0) { ok = false; }
     return ok;
 }
 
@@ -903,7 +945,7 @@ static bool http_download(const char *url, const char *dest_path)
     int rlen = snprintf(req, sizeof(req),
         "GET %s HTTP/1.1\r\n"
         "Host: %s:%s\r\n"
-        "User-Agent: EagleOS-pkg/0.10.4\r\n"
+        "User-Agent: EagleOS-pkg/0.10.0\r\n"
         "Accept: */*\r\n"
         "Connection: close\r\n\r\n",
         path, host, port_str);
@@ -1451,7 +1493,7 @@ static int cmd_search(const char *query)
 
 static int cmd_list(void)
 {
-    printf("%-16s %-10s %-5s %-22s %s\n", "NAME", "VERSION", "TYPE", "LOCATION", "DESCRIPTION");
+    printf("%-16s %-10s %-5s %-28s %s\n", "NAME", "VERSION", "TYPE", "LOCATION", "DESCRIPTION");
     size_t count = 0U;
 
     /* 1. CLI packages */
@@ -1466,7 +1508,7 @@ static int cmd_list(void)
             snprintf(pi, sizeof(pi), "%.511s/%.255s/PKGINFO", cli_dir, ent->d_name);
             struct pkg_meta m;
             if (path_exists(pi) && parse_pkg_toml_file(pi, &m)) {
-                printf("%-16s %-10s %-5s %-22s %s\n",
+                printf("%-16s %-10s %-5s %-28s %s\n",
                        m.name, m.version, m.type, "/mnt/bin", m.description);
                 count++;
             }
@@ -1489,7 +1531,7 @@ static int cmd_list(void)
             if (path_exists(pi) && parse_pkg_toml_file(pi, &m)) {
                 char loc[160];
                 snprintf(loc, sizeof(loc), "Applications/%.140s", ent->d_name);
-                printf("%-16s %-10s %-5s %-22s %s\n",
+                printf("%-16s %-10s %-5s %-28s %s\n",
                        m.name, m.version, m.type, loc, m.description);
                 count++;
             }
@@ -1966,7 +2008,7 @@ static int cmd_build(int argc, char **argv)
  * ------------------------------------------------------------------------- */
 static void usage(void)
 {
-    printf("EagleOS Package Manager (pkg v0.10.4) — format: .pkg (%s)\n", PKG_FORMAT_ID);
+    printf("EagleOS Package Manager (pkg v0.10.0) — format: .pkg (%s)\n", PKG_FORMAT_ID);
     printf("Usage:\n");
     printf("  pkg update                         Download repository INDEX.toml\n");
     printf("  pkg search [query]                 Search available packages\n");

@@ -37,7 +37,7 @@ static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
     "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "mount", "alloc",
-    "selftest", "kill", "reboot", "halt", "exit",
+    "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };
 
@@ -456,7 +456,7 @@ static void cmd_help(void)
     println("  wc [-lwc] [FILE], ln TARGET LINK, date, sleep MS, forktest, abitest, faulttest");
     println("Shell built-ins:");
     println("  pwd, cd, mkdir, touch, write, rm, rmdir, stat, echo, kill PID [SIG]");
-    println("  ps, uptime, mem, heap, apic, cpu, pci, mount, alloc, selftest, clear, exit, reboot, halt");
+    println("  ps, uptime, mem, heap, apic, cpu, pci, mount, alloc, selftest, clear, exit, reboot, shutdown, poweroff, halt");
     println("Operators: cmd1 && cmd2, cmd1 || cmd2, cmd1 ; cmd2, cmd1 | cmd2, >, >>, <, quotes");
     println("Keys:      Left/Right/Home/End/Delete, Up/Down history, Tab complete, Ctrl+C (SIGINT)");
 }
@@ -575,6 +575,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
     if (strcmp(cmd, "reboot") == 0)   { (void)sys_sysctl(SYSCTL_REBOOT); return 0; }
     if (strcmp(cmd, "halt") == 0)     { (void)sys_sysctl(SYSCTL_HALT); return 0; }
+    if (strcmp(cmd, "shutdown") == 0 || strcmp(cmd, "poweroff") == 0) { (void)sys_sysctl(SYSCTL_POWEROFF); return 0; }
     if (strcmp(cmd, "exit") == 0)     { if (should_exit != NULL) { *should_exit = true; } return 0; }
     return 127;
 }

@@ -81,17 +81,16 @@ open-source software compiles cleanly for EagleOS.
   - Dynamic `/bin/fetch` HTTP/1.1 client (`Content-Length`, `Transfer-Encoding: chunked`, `Connection: close`, 301/302 redirects, `-o` file save).
   - Added `/mnt/bin/tcp_test` (>4x MSS stream verification) and 16-suite `/bin/abitest`, plus zero-warning cleanup of `generic.cpp` and `nslookup.c`.
 
-- **v0.10.0-10.4 (Current — Phase 10.4: Native `pkg` Package Manager & `.pkg` Format)**:
+- **v0.10.0-10.4 (Phase 10.4: Native `pkg` Package Manager & `.pkg` Format)**:
   - Implemented `/bin/pkg` (`userland/pkg/pkg.c`) supporting `.pkg` (uncompressed USTAR with mandatory entry #1 `PKGINFO`, strict `format`/`os`/`arch` validation, and fail-closed rejection of macOS `xar!`, FreeBSD Zstd/XZ, and path traversal).
   - Unified backend for CLI tools (`/mnt/bin` + `/mnt/var/lib/pkg/installed/`) and self-contained `.app` bundles (`/mnt/Applications/<Name>.app/PKGINFO` as live source of truth with zero stale-DB drift on manual deletion).
   - Full consumer workflow (`pkg update`, `pkg search`, `pkg info`, `pkg list`, `pkg verify`, `pkg install` with recursive dependencies, `pkg remove`, `pkg run`) plus developer workflow (`pkg init` guided wizard, `pkg init --template` blank valid TOML, and native `pkg build` with ELF64/x86-64 verification).
   - Added `/etc/pkg.conf`, sample `HelloApp.app` (`userland/examples/helloapp.c`), and `scripts/build-repo.sh` (`make repo`) packaging real ports into `build/repo/`.
 
-## Upcoming Milestones
+- **v0.10.0 (Current — Phase 10.5 Complete: Intel `e1000e`, ACPI `shutdown`, & v0.10.0 Final Release)**:
+  - Dedicated Intel `e1000e` Ethernet driver (`kernel/drivers/e1000e.c`) supporting QEMU `82574L` (`8086:10D3` via `make run-e1000e`) and PCH `I219-LM`/`I219-V` (`8086:15D7`/`15D8`/`15B7`/`15B8` with pre-reset `RAL0`/`RAH0` MAC preservation and `EXTCNF_CTRL.SWFLAG`-safe MAC reset).
+  - ACPI FADT (`FACP`) + DSDT `\_S5` parser (`kernel/drivers/acpi.c`) with QEMU `q35` `0x604` fallback powering `SYSCTL_POWEROFF` (`14`), `/bin/sh` `shutdown`/`poweroff`, and graceful `eagled` service teardown (`eaglectl poweroff` / `shutdown`).
+  - Baked in POSIX cooked TTY mode (`EAGLEOS_ISIG | EAGLEOS_ICANON | EAGLEOS_ECHO` with canonical Backspace & `Ctrl+D` EOF in `console.c`/`sh.c`), fixed `pkg` `rm_rf()` directory-snapshot deletion (`PKGINFO` deleted last), widened `pkg list` columns, and fixed `scripts/build-repo.sh`.
 
-- **v0.10.0 (Phases 10.2 – 10.5: `AF_INET`, UDP/DHCP/DNS, TCP/HTTP, `pkg`, & `e1000e`)**:
-  - **10.2:** Shared socket dispatcher (`AF_UNIX` + `AF_INET`), kernel UDP + `poll()`, `/bin/dhcpc` (`eagled` service), DNS resolver (`/etc/resolv.conf`, `/bin/nslookup`).
-  - **10.3:** Kernel TCP (`SOCK_STREAM` handshake, window, retransmit timer, `poll()`) and `/bin/fetch` HTTP/1.1 client.
-  - **10.4:** Native `pkg` package manager (`.pkg` format with strict `PKGINFO` validation for CLI tools & `.app` bundles, `pkg init`, `pkg init --template`, `pkg build`, `pkg install`).
-  - **10.5:** Dedicated Intel `e1000e` driver (`8086:10D3` QEMU -> `8086:15D7` `I219-LM` bare metal) and v0.10.0 release polish.
+## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

@@ -28,7 +28,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.10.0-10.4"
+#define VERSION_STRING "0.10.0"
 
 static void write_u64(uint64_t value)
 {
@@ -592,7 +592,7 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
-    /* 10. v0.10.0-10.4 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    /* 10. v0.10.0 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
     bool abi_ok = false;
     {
         int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
@@ -617,8 +617,8 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.10.0-10.4 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
-                         : "  [FAIL] v0.10.0-10.4 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+    console_write(abi_ok ? "  [PASS] v0.10.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.10.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
     console_write("Self-test summary: ");
     console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
@@ -642,6 +642,16 @@ __attribute__((noreturn))
 static void diag_halt(void)
 {
     console_write("EagleOS halted. It is safe to power off the machine.\n");
+    __asm__ volatile ("cli" ::: "memory");
+    for (;;) { __asm__ volatile ("hlt"); }
+}
+
+__attribute__((noreturn))
+static void diag_poweroff(void)
+{
+    console_write("Powering off EagleOS (ACPI S5)...\n");
+    (void)acpi_poweroff();
+    console_write("ACPI poweroff unavailable; system halted. It is safe to turn off power.\n");
     __asm__ volatile ("cli" ::: "memory");
     for (;;) { __asm__ volatile ("hlt"); }
 }
@@ -702,6 +712,7 @@ int64_t kernel_sysctl(uint32_t cmd)
     switch (cmd) {
         case SYSCTL_REBOOT:   diag_reboot();
         case SYSCTL_HALT:     diag_halt();
+        case SYSCTL_POWEROFF: diag_poweroff();
         case SYSCTL_PS:       diag_ps(); return 0;
         case SYSCTL_MEMINFO:  diag_memory(); return 0;
         case SYSCTL_HEAPINFO: diag_heap(); return 0;
@@ -752,6 +763,7 @@ void shell_run(bool keyboard_available)
         else if (strcmp(input, "selftest") == 0) { diag_selftest(); }
         else if (strcmp(input, "reboot") == 0) { diag_reboot(); }
         else if (strcmp(input, "halt") == 0) { diag_halt(); }
+        else if (strcmp(input, "shutdown") == 0 || strcmp(input, "poweroff") == 0) { diag_poweroff(); }
         else if (input[0] != '\0') {
             console_write("Unknown kshell command: "); console_write(input); console_putc('\n');
         }

@@ -16,10 +16,11 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 
 INDEX_FILE="${OUT_DIR}/INDEX.toml"
 cat > "${INDEX_FILE}" <<'EOF'
-# EagleOS v0.10.0-10.4 Package Repository Index
+# EagleOS v0.10.0 Package Repository Index
 format = "eagleos-repo-v1"
 arch = "x86_64"
 EOF
+
 add_to_index() {
     local name="$1" ver="$2" ptype="$3" desc="$4" fname="$5" bundle="$6" deps="$7"
     local fsize
@@ -66,7 +67,7 @@ EOF
     add_to_index "${name}" "${ver}" "cli" "${desc}" "${fname}" "" "${deps}"
 }
 
-# 1. Sample HelloApp.app bundle
+# 1. Sample HelloApp.app bundle + dependency demo
 HELLOAPP_BIN="${REPO_ROOT}/build/helloapp"
 if [ -x "${REPO_ROOT}/toolchain/prefix/bin/x86_64-eagleos-gcc" ]; then
     SYSROOT="${REPO_ROOT}/toolchain/prefix/sysroot"
@@ -78,7 +79,7 @@ if [ -x "${REPO_ROOT}/toolchain/prefix/bin/x86_64-eagleos-gcc" ]; then
     cat > "${STAGE_DIR}/helloapp-icon.txt" <<'EOF'
 [EagleOS HelloApp.app placeholder icon asset]
 EOF
-cat > "${STAGE_DIR}/helloapp.toml" <<EOF
+    cat > "${STAGE_DIR}/helloapp.toml" <<EOF
 format = "eagleos-pkg-v1"
 [package]
 name = "helloapp"
@@ -117,7 +118,7 @@ else
     echo "[warn] x86_64-eagleos-gcc not found; skipping helloapp build"
 fi
 
-# 2. Dynamic CLI ports
+# 2. Dynamic CLI ports (if present in diskfs/bin/)
 pack_cli_bin "lua"  "5.4.7"  "Lua 5.4.7 scripting interpreter" "${REPO_ROOT}/diskfs/bin/lua"  ""
 pack_cli_bin "kilo" "0.0.1"  "Kilo terminal text editor"       "${REPO_ROOT}/diskfs/bin/kilo" ""
 pack_cli_bin "dash" "0.5.12" "Debian Almquist POSIX shell"     "${REPO_ROOT}/diskfs/bin/dash" ""
@@ -130,3 +131,6 @@ rm -rf "${STAGE_DIR}"
 echo ""
 echo "=== EagleOS HTTP Package Repository Ready: ${OUT_DIR} ==="
 ls -lh "${OUT_DIR}"
+echo ""
+echo "Serve locally for QEMU (reachable at http://10.0.2.2:8000 inside EagleOS):"
+echo "  python3 -m http.server 8000 --bind 127.0.0.1 --directory build/repo"

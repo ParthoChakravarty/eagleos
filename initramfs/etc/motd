@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.10.0-10.4!
-POSIX x86-64 kernel (78 syscalls), VirtIO-net + TCP/IP + DHCP/DNS + HTTP fetch, and native pkg (.pkg) package manager!
-Try: pkg update, pkg search, pkg install helloapp, pkg init --template, pkg build, abitest!
+Welcome to EagleOS v0.10.0!
+POSIX x86-64 kernel (78 syscalls), VirtIO-net & Intel e1000e, TCP/IP + DHCP/DNS + HTTP, ACPI shutdown, and native pkg (.pkg)!
+Try: ifconfig, ping 10.0.2.2, fetch http://example.com/, pkg update, pkg search, shutdown!

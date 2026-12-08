@@ -8,10 +8,23 @@
 #define ACPI_RSDP_V2_LEN   36U
 #define ACPI_SDT_HDR_LEN   36U
 #define ACPI_MADT_HDR_LEN  44U
+#define ACPI_FADT_MIN_LEN  72U
 #define ACPI_MAX_TABLE_LEN (1024U * 1024U)
+#define ACPI_SLP_EN        (1U << 13)
 
 static struct acpi_apic_info apic_info;
 static bool acpi_ready;
+
+static uint16_t pm1a_cnt_blk;
+static uint16_t pm1b_cnt_blk;
+static uint16_t s5_slp_typa;
+static uint16_t s5_slp_typb;
+static bool s5_ready;
+
+static inline void outw(uint16_t port, uint16_t value)
+{
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port) : "memory");
+}
 
 static uint16_t read_u16(const uint8_t *p)
 {
@@ -106,13 +119,11 @@ static bool parse_madt(const uint8_t *madt, uint32_t length)
         const uint8_t *entry = madt + offset;
 
         if (entry_type == 0U && entry_len >= 8U) {
-            /* Processor Local APIC */
             uint32_t flags = read_u32(entry + 4);
             if ((flags & 0x03U) != 0) {
                 apic_info.cpu_count++;
             }
         } else if (entry_type == 1U && entry_len >= 12U) {
-            /* I/O APIC */
             if (apic_info.ioapic_count < ACPI_MAX_IOAPICS) {
                 struct acpi_ioapic_info *slot =
                     &apic_info.ioapics[apic_info.ioapic_count++];
@@ -121,7 +132,6 @@ static bool parse_madt(const uint8_t *madt, uint32_t length)
                 slot->gsi_base = read_u32(entry + 8);
             }
         } else if (entry_type == 2U && entry_len >= 10U) {
-            /* Interrupt Source Override */
             if (apic_info.override_count < ACPI_MAX_OVERRIDES) {
                 struct acpi_iso_info *iso =
                     &apic_info.overrides[apic_info.override_count++];
@@ -131,7 +141,6 @@ static bool parse_madt(const uint8_t *madt, uint32_t length)
                 iso->flags = read_u16(entry + 8);
             }
         } else if (entry_type == 5U && entry_len >= 12U) {
-            /* Local APIC Address Override (64-bit) */
             apic_info.lapic_address = read_u64(entry + 4);
         }
 
@@ -139,6 +148,107 @@ static bool parse_madt(const uint8_t *madt, uint32_t length)
     }
 
     return apic_info.lapic_address != 0 && apic_info.ioapic_count > 0;
+}
+
+static bool decode_aml_int_byte(const uint8_t *buf, uint32_t len, uint32_t *pos, uint8_t *val_out)
+{
+    if (*pos >= len) { return false; }
+    uint8_t op = buf[*pos];
+    if (op == 0x0AU) { /* BytePrefix */
+        if (*pos + 1U >= len) { return false; }
+        *val_out = buf[*pos + 1U];
+        *pos += 2U;
+        return true;
+    }
+    if (op == 0x00U) { /* ZeroOp */
+        *val_out = 0U;
+        *pos += 1U;
+        return true;
+    }
+    if (op == 0x01U) { /* OneOp */
+        *val_out = 1U;
+        *pos += 1U;
+        return true;
+    }
+    if (op == 0x0BU && *pos + 2U < len) { /* WordPrefix */
+        *val_out = buf[*pos + 1U];
+        *pos += 3U;
+        return true;
+    }
+    if (op < 0x08U) {
+        *val_out = op;
+        *pos += 1U;
+        return true;
+    }
+    return false;
+}
+
+static void parse_dsdt_s5(const uint8_t *dsdt, uint32_t length)
+{
+    if (dsdt == NULL || length <= ACPI_SDT_HDR_LEN + 8U) {
+        return;
+    }
+
+    for (uint32_t i = ACPI_SDT_HDR_LEN; i + 8U < length; i++) {
+        if (dsdt[i] != '_' || dsdt[i + 1U] != 'S' ||
+            dsdt[i + 2U] != '5' || dsdt[i + 3U] != '_') {
+            continue;
+        }
+        bool name_prefix = (i >= 1U && dsdt[i - 1U] == 0x08U) ||
+                           (i >= 2U && dsdt[i - 2U] == 0x08U && dsdt[i - 1U] == 0x5CU);
+        if (!name_prefix) { continue; }
+
+        uint32_t p = i + 4U;
+        if (p >= length || dsdt[p] != 0x12U) { continue; } /* PackageOp */
+        p++;
+        if (p >= length) { continue; }
+
+        /* Skip AML PkgLength (1..4 bytes) */
+        uint8_t lead = dsdt[p];
+        uint32_t pkg_len_bytes = ((lead & 0xC0U) == 0U) ? 1U : (1U + (uint32_t)(lead >> 6));
+        p += pkg_len_bytes;
+        if (p + 2U >= length) { continue; }
+
+        uint8_t num_elems = dsdt[p++];
+        if (num_elems < 1U) { continue; }
+
+        uint8_t typa = 0U, typb = 0U;
+        if (!decode_aml_int_byte(dsdt, length, &p, &typa)) { continue; }
+        if (num_elems >= 2U) {
+            (void)decode_aml_int_byte(dsdt, length, &p, &typb);
+        }
+
+        s5_slp_typa = (uint16_t)((uint16_t)(typa & 0x07U) << 10);
+        s5_slp_typb = (uint16_t)((uint16_t)(typb & 0x07U) << 10);
+        s5_ready = true;
+        return;
+    }
+}
+
+static void parse_fadt(const uint8_t *fadt, uint32_t length)
+{
+    if (length < ACPI_FADT_MIN_LEN) {
+        return;
+    }
+
+    uint32_t p1a = read_u32(fadt + 64);
+    uint32_t p1b = read_u32(fadt + 68);
+    if (p1a != 0U && p1a <= 0xFFFFU) { pm1a_cnt_blk = (uint16_t)p1a; }
+    if (p1b != 0U && p1b <= 0xFFFFU) { pm1b_cnt_blk = (uint16_t)p1b; }
+
+    uint64_t dsdt_phys = (uint64_t)read_u32(fadt + 40);
+    if (length >= 148U) {
+        uint64_t x_dsdt = read_u64(fadt + 140);
+        if (x_dsdt != 0ULL) { dsdt_phys = x_dsdt; }
+    }
+
+    if (dsdt_phys != 0ULL && pm1a_cnt_blk != 0U) {
+        uint32_t dsdt_len = 0U;
+        const uint8_t *dsdt = map_sdt(dsdt_phys, &dsdt_len);
+        if (dsdt != NULL) {
+            parse_dsdt_s5(dsdt, dsdt_len);
+        }
+    }
 }
 
 static bool search_root_table(uint64_t root_phys, bool is_xsdt)
@@ -156,6 +266,7 @@ static bool search_root_table(uint64_t root_phys, bool is_xsdt)
 
     size_t entry_size = is_xsdt ? 8U : 4U;
     size_t entry_count = (root_len - ACPI_SDT_HDR_LEN) / entry_size;
+    bool madt_ok = false;
 
     for (size_t i = 0; i < entry_count; i++) {
         const uint8_t *entry_ptr = root + ACPI_SDT_HDR_LEN + i * entry_size;
@@ -168,28 +279,29 @@ static bool search_root_table(uint64_t root_phys, bool is_xsdt)
             continue;
         }
 
-        if (bytes_equal(table, "APIC", 4)) {
-            if (parse_madt(table, table_len)) {
-                return true;
-            }
+        if (bytes_equal(table, "APIC", 4) && !madt_ok) {
+            madt_ok = parse_madt(table, table_len);
+        } else if (bytes_equal(table, "FACP", 4) && !s5_ready) {
+            parse_fadt(table, table_len);
         }
     }
 
-    return false;
+    return madt_ok;
 }
 
 bool acpi_init(const void *rsdp_address, uint64_t hhdm_offset)
 {
     acpi_ready = false;
+    pm1a_cnt_blk = 0U;
+    pm1b_cnt_blk = 0U;
+    s5_slp_typa = 0U;
+    s5_slp_typb = 0U;
+    s5_ready = false;
 
     if (rsdp_address == NULL || !vmm_is_initialized()) {
         return false;
     }
 
-    /*
-     * In Limine base revision >= 3, rsdp_response->address is a physical
-     * address. Tolerate higher-half pointers as well for compatibility.
-     */
     uint64_t raw = (uint64_t)(uintptr_t)rsdp_address;
     uint64_t rsdp_phys = (hhdm_offset != 0 && raw >= hhdm_offset)
                              ? (raw - hhdm_offset)
@@ -272,13 +384,37 @@ void acpi_resolve_isa_irq(
         }
     }
 
-    if (gsi_out != NULL) {
-        *gsi_out = gsi;
+    if (gsi_out != NULL) { *gsi_out = gsi; }
+    if (active_low_out != NULL) { *active_low_out = active_low; }
+    if (level_triggered_out != NULL) { *level_triggered_out = level_triggered; }
+}
+
+bool acpi_has_poweroff(void)
+{
+    return s5_ready && pm1a_cnt_blk != 0U;
+}
+
+bool acpi_poweroff(void)
+{
+    __asm__ volatile ("cli" ::: "memory");
+
+    if (s5_ready && pm1a_cnt_blk != 0U) {
+        outw(pm1a_cnt_blk, (uint16_t)(s5_slp_typa | ACPI_SLP_EN));
+        if (pm1b_cnt_blk != 0U) {
+            outw(pm1b_cnt_blk, (uint16_t)(s5_slp_typb | ACPI_SLP_EN));
+        }
+        for (uint32_t i = 0; i < 200000U; i++) {
+            __asm__ volatile ("pause" ::: "memory");
+        }
     }
-    if (active_low_out != NULL) {
-        *active_low_out = active_low;
+
+    /* QEMU q35 / PIIX4 / Bochs / VirtualBox ACPI S5 fallbacks */
+    outw(0x0604U, 0x2000U);
+    outw(0xB004U, 0x2000U);
+    outw(0x4004U, 0x3400U);
+
+    for (uint32_t i = 0; i < 200000U; i++) {
+        __asm__ volatile ("pause" ::: "memory");
     }
-    if (level_triggered_out != NULL) {
-        *level_triggered_out = level_triggered;
-    }
+    return false;
 }
