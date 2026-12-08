@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.9.0-9.3 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
+# EagleOS v0.9.0-9.4 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
 # Target triple: x86_64-eagleos
 #
 # Usage:
@@ -206,12 +206,14 @@ build_mlibc_and_verify() {
         ${extra_opts}
     DESTDIR="${SYSROOT}" ninja -C "${BUILD_DIR}/mlibc" install
 
-    # Stage runtime linker & libc.so into initramfs/lib/ so every dynamic ELF finds /lib/ld.so & /lib/libc.so
+    # Stage runtime linker, libc.so, and all mlibc stub shared libraries into initramfs/lib/
     mkdir -p "${REPO_ROOT}/initramfs/lib" "${REPO_ROOT}/initramfs/bin" "${REPO_ROOT}/diskfs/bin"
-    cp -f "${SYSROOT}/usr/lib/ld.so" "${REPO_ROOT}/initramfs/lib/ld.so"
-    cp -f "${SYSROOT}/usr/lib/libc.so" "${REPO_ROOT}/initramfs/lib/libc.so"
-    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/ld.so"
-    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libc.so"
+    for lib in ld.so libc.so libpthread.so libm.so libdl.so librt.so libutil.so libresolv.so libssp.so; do
+        if [ -f "${SYSROOT}/usr/lib/${lib}" ]; then
+            cp -f "${SYSROOT}/usr/lib/${lib}" "${REPO_ROOT}/initramfs/lib/${lib}"
+            "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/${lib}"
+        fi
+    done
 
     echo "Compiling static userland/examples/mlibc_hello.c -> initramfs/bin/mlibc_hello..."
     "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
@@ -243,6 +245,17 @@ build_mlibc_and_verify() {
         "${REPO_ROOT}/userland/examples/ipc_test.c" \
         -o "${REPO_ROOT}/diskfs/bin/ipc_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/ipc_test"
+
+    echo "Compiling dynamic /bin/eagled & /bin/eaglectl -> initramfs/bin/..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+        "${REPO_ROOT}/userland/eagled/eagled.c" \
+        -o "${REPO_ROOT}/initramfs/bin/eagled"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/eagled"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+        "${REPO_ROOT}/userland/eagled/eaglectl.c" \
+        -o "${REPO_ROOT}/initramfs/bin/eaglectl"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/eaglectl"
 
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"

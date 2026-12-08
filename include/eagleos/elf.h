@@ -9,7 +9,7 @@
 #define ELF_MAX_ARGS         64U
 #define ELF_MAX_ENVS         64U
 #define ELF_USER_STACK_TOP   0x00007FFFFFF00000ULL
-#define ELF_USER_STACK_PAGES 16U /* 64 KiB */
+#define ELF_USER_STACK_PAGES 64U /* 256 KiB */
 
 /* Default load biases for ET_DYN (PIE executables and PT_INTERP ld.so). */
 #define ELF_PIE_LOAD_BASE    0x0000000000400000ULL

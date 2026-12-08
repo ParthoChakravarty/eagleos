@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Regenerate the verified 33-applet EagleOS v0.9.0-9.3 Toybox .config and build static toybox.
+# Regenerate the verified 33-applet EagleOS v0.9.0-9.4 Toybox .config and build static toybox.
 # Usage:
 #   ./scripts/reconfigure-toybox.sh [path-to-toybox-0.8.15]
 

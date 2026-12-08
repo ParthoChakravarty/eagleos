@@ -1,30 +1,39 @@
-# EagleOS v0.9.0-9.3
+# EagleOS v0.9.0-9.4
 
 EagleOS is an experimental, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.9.0-9.3 (Phase 9.3 — `pthreads`, Futexes, `MAP_SHARED`, `AF_UNIX`, & `poll()`)
+## Highlights in v0.9.0-9.4 (Phase 9.4 — SATA AHCI & `eagled` Declarative TOML Init)
 
-- **POSIX Threads (`pthreads`) & Kernel Futexes (`56..60`):** Separated process TGID (`pid`) from per-thread `tid`, added refcounted shared `vmm_address_space` (with shared `brk_base`/`brk_end`/`mmap_next`) and `vfs_fd_table`, implemented `SYS_CLONE`, `SYS_THREAD_EXIT`, `SYS_GETTID`, and physical-address-keyed blocking `SYS_FUTEX_WAIT`/`SYS_FUTEX_WAKE` (with tick-based timeouts). Wired `mlibc` `thread_entry.S` + `thread.cpp` (`pthread_create`, `pthread_join`, `pthread_mutex`, `pthread_cond`, per-thread `__thread` TLS).
-- **True `MAP_SHARED` Memory (`VMM_FLAG_SHARED`):** Shared anonymous pages retain write permissions and shared physical refcounts across `fork()` without CoW splitting, and cross-process futexes work seamlessly over `MAP_SHARED` pages.
-- **Unix Domain Stream Sockets (`61..67`):** Implemented `AF_UNIX` `SOCK_STREAM` (`SYS_SOCKET`, `SYS_BIND`, `SYS_LISTEN`, `SYS_ACCEPT`, `SYS_CONNECT`, `SYS_SOCKETPAIR`, `SYS_SHUTDOWN`) in `kernel/ipc/unix_sock.c` with bidirectional ring buffers and VFS path binding.
-- **`SYS_POLL` (`68`):** Unified readiness polling across pipes, `AF_UNIX` sockets (listening & connected), `/dev/tty`, and regular files.
+- **SATA AHCI Block Driver (`kernel/drivers/ahci.c`):** Discovers PCI `01:06` (`prog_if=0x01`) AHCI controllers (covering QEMU `q35` ICH9 `8086:2922` and bare-metal Intel `8086:9D03`), executes AHCI 1.3.1 BIOS/OS handoff (`BOHC`), sets up 32-bit DMA command list / received FIS / PRDT bounce buffers, runs `IDENTIFY DEVICE` for 48-bit LBA capacity, implements `READ/WRITE DMA EXT`, and registers drives as `/dev/sda`, `/dev/sdb`, ... alongside `VirtIO-blk`.
+- **Automatic Storage Discovery & `make run-ahci`:** `kernel/main.c` probes both `VirtIO-blk` and `AHCI` and mounts the first block device containing a valid `ext2` superblock at `/mnt`. Run `make run-ahci` to boot QEMU `q35` using the AHCI controller instead of VirtIO.
+- **Declarative TOML Init `eagled` + `eaglectl`:** Dynamic PID 1 supervisor (`/bin/eagled`) reading `/etc/eagled.toml` (`[[service]]` units with `exec`, `args`, `after`, `restart`, `tty`, `env`, `autostart`), exposing live control over `/run/eagled.sock` (`eaglectl status|start|stop|restart|reload|reboot|poweroff`), with automatic fallback to `/bin/init`.
+- **Complete Dynamic Runtime Staging:** `./toolchain/build-toolchain.sh --from=5` stages `ld.so`, `libc.so`, and all `mlibc` stub shared libraries (`libpthread.so`, `libm.so`, `libdl.so`, `librt.so`, `libutil.so`, `libresolv.so`, `libssp.so`) into `initramfs/lib/` and builds `/bin/eagled` + `/bin/eaglectl`.
 
-## Quick Setup & Test on Fedora 45 (Zero GCC Rebuild!)
+## Setup & Test on Fedora 45
 
 ```sh
-./scripts/setup-toolchain.sh ~/Downloads/EagleOS-v0.9.0-9.2-source/eagleos
+./scripts/setup-toolchain.sh ~/Downloads/EagleOS-v0.9.0-9.3-source/eagleos
 ./toolchain/build-toolchain.sh --from=5
 rm -f build/disk.img
-make disk && make && make check && make run
+make disk && make && make check
+
+# Test VirtIO-blk boot (default):
+make run
+
+# Test SATA AHCI (ICH9 8086:2922) boot:
+make run-ahci
 ```
 
 Inside QEMU:
 
 ```sh
 uname -a
+eaglectl status
+eaglectl start heartbeat
+eaglectl status
+eaglectl stop heartbeat
 abitest
-mlibc_dyn
 pthread_test
 ipc_test
 ```

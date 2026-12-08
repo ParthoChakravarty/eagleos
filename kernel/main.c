@@ -4,6 +4,7 @@
 #include <limine.h>
 
 #include <eagleos/acpi.h>
+#include <eagleos/ahci.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
@@ -25,6 +26,7 @@
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/shell.h>
+#include <eagleos/string.h>
 #include <eagleos/syscall.h>
 #include <eagleos/tarfs.h>
 #include <eagleos/timer.h>
@@ -32,7 +34,7 @@
 #include <eagleos/virtio_blk.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.9.0-9.3"
+#define EAGLEOS_VERSION "0.9.0-9.4"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -168,27 +170,46 @@ void kmain(void)
     if (!vfs_ready) { serial_write("[WARN] VFS unavailable.\n"); }
     else if (!initramfs_loaded) { serial_write("[WARN] No initramfs module found.\n"); }
 
-    /* PCI bus enumeration + VirtIO-blk + persistent ext2 mount at /mnt */
+    /* PCI bus enumeration + VirtIO-blk + SATA AHCI + persistent ext2 mount at /mnt */
     pci_init();
     blkdev_init();
     serial_write("[OK] PCI bus enumerated.\n");
 
-    if (memory_ready && heap_ready && virtio_blk_init()) {
-        serial_write("[OK] VirtIO-blk storage online (/dev/vda).\n");
-        struct blkdev *vda = blkdev_find("vda");
-        if (vfs_ready && vda != NULL) {
-            struct vfs_node *ext2_root = ext2_mount(vda);
-            if (ext2_root != NULL) {
-                if (vfs_mount("/mnt", ext2_root, "ext2", "/dev/vda") == 0) {
-                    serial_write("[OK] Persistent ext2 filesystem mounted at /mnt.\n");
+    if (memory_ready && heap_ready) {
+        if (virtio_blk_init()) {
+            serial_write("[OK] VirtIO-blk storage online (/dev/vda).\n");
+        }
+        size_t ahci_drives = ahci_init();
+        if (ahci_drives > 0U) {
+            serial_write("[OK] SATA AHCI storage online (/dev/sda).\n");
+        }
+
+        bool mounted_ext2 = false;
+        if (vfs_ready) {
+            for (size_t i = 0; i < blkdev_count(); i++) {
+                struct blkdev *bdev = blkdev_get(i);
+                if (bdev == NULL) { continue; }
+                struct vfs_node *ext2_root = ext2_mount(bdev);
+                if (ext2_root != NULL) {
+                    char devpath[32];
+                    strlcpy(devpath, "/dev/", sizeof(devpath));
+                    strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
+                    if (vfs_mount("/mnt", ext2_root, "ext2", devpath) == 0) {
+                        serial_write("[OK] Persistent ext2 filesystem mounted at /mnt (");
+                        serial_write(devpath);
+                        serial_write(").\n");
+                        mounted_ext2 = true;
+                    }
+                    vfs_node_unref(ext2_root);
+                    if (mounted_ext2) { break; }
                 }
-                vfs_node_unref(ext2_root);
-            } else {
-                serial_write("[WARN] No valid ext2 superblock on /dev/vda.\n");
             }
         }
-    } else {
-        serial_write("[INFO] No VirtIO-blk device found (running from RAMFS).\n");
+        if (blkdev_count() == 0U) {
+            serial_write("[INFO] No VirtIO-blk or SATA AHCI device found (running from RAMFS).\n");
+        } else if (!mounted_ext2) {
+            serial_write("[WARN] Block device(s) detected, but no valid ext2 superblock found.\n");
+        }
     }
 
     bool sched_ready = heap_ready && sched_init();
@@ -238,15 +259,23 @@ void kmain(void)
     __asm__ volatile ("sti" ::: "memory");
 
     if (vfs_ready && sched_ready) {
-        const char *init_argv[] = { "/bin/init" };
-        int init_pid = process_spawn("/", "/bin/init", init_argv, 1U, NULL, 0U);
+        const char *pid1_path = "/bin/eagled";
+        const char *eagled_argv[] = { "/bin/eagled" };
+        int init_pid = process_spawn("/", "/bin/eagled", eagled_argv, 1U, NULL, 0U);
+        if (init_pid <= 0) {
+            pid1_path = "/bin/init";
+            const char *init_argv[] = { "/bin/init" };
+            init_pid = process_spawn("/", "/bin/init", init_argv, 1U, NULL, 0U);
+        }
         if (init_pid > 0) {
-            serial_write("[OK] Launched Ring 3 /bin/init.\n");
+            serial_write("[OK] Launched Ring 3 ");
+            serial_write(pid1_path);
+            serial_write(".\n");
             int init_status = 0;
             (void)process_waitpid(init_pid, &init_status, 0U);
-            console_write("\n[kernel] /bin/init exited; dropping to emergency kernel shell.\n");
+            console_write("\n[kernel] PID 1 exited; dropping to emergency kernel shell.\n");
         } else {
-            serial_write("[WARN] Could not spawn /bin/init; falling back to kernel shell.\n");
+            serial_write("[WARN] Could not spawn /bin/eagled or /bin/init; falling back to kernel shell.\n");
         }
     }
 

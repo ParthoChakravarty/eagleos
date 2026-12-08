@@ -1,0 +1,24 @@
+# EagleOS v0.9.0-9.4 Declarative Service Manager (/etc/eagled.toml)
+
+[[service]]
+name = "motd"
+exec = "/bin/cat"
+args = ["/etc/motd"]
+restart = "no"
+tty = true
+
+[[service]]
+name = "shell"
+exec = "/bin/sh"
+after = ["motd"]
+restart = "always"
+tty = true
+env = ["PATH=/bin:/mnt/bin", "HOME=/home/user", "TERM=ansi", "OS=EagleOS"]
+
+[[service]]
+name = "heartbeat"
+exec = "/bin/sleep"
+args = ["60"]
+after = ["motd"]
+restart = "on-failure"
+autostart = false

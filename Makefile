@@ -24,6 +24,7 @@ OVMF_CODE ?= $(shell for p in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/
 SOURCES := \
     kernel/main.c \
     kernel/drivers/acpi.c \
+    kernel/drivers/ahci.c \
     kernel/drivers/blkdev.c \
     kernel/drivers/framebuffer.c \
     kernel/drivers/ioapic.c \
@@ -147,8 +148,9 @@ USER_LDFLAGS := \
 
 QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,zoom-to-fit=on
 QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
+QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
 
-.PHONY: all kernel userland initramfs disk image iso run run-iso run-bios font toolchain check clean help
+.PHONY: all kernel userland initramfs disk image iso run run-ahci run-iso run-bios font toolchain check clean help
 
 all: image
 
@@ -160,7 +162,8 @@ help:
 	@echo "  disk      Create a persistent 16 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
-	@echo "  run       Boot UEFI image in QEMU (auto 800x600 EDID + persistent ext2 disk)"
+	@echo "  run       Boot UEFI image in QEMU (VirtIO-blk persistent ext2 disk)"
+	@echo "  run-ahci  Boot UEFI image in QEMU with SATA AHCI ICH9 (8086:2922) ext2 disk"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -213,7 +216,7 @@ $(USER_BUILD)/bin/%: $(USER_BUILD)/userland/coreutils/%.o $(USER_LIB) userland/u
 
 $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt
+	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt $(INITRAMFS_ROOT)/run
 	cp -a initramfs/. $(INITRAMFS_ROOT)/
 	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
 	chmod 0755 $(INITRAMFS_ROOT)/bin/*
@@ -267,6 +270,14 @@ run: image $(DISK_IMG)
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_DISK_ARGS) \
+	    -serial stdio -monitor none
+
+run-ahci: image $(DISK_IMG)
+	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
+	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
+	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
+	    $(QEMU_AHCI_ARGS) \
 	    -serial stdio -monitor none
 
 run-iso: iso $(DISK_IMG)

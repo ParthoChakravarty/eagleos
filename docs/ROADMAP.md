@@ -45,11 +45,16 @@ open-source software compiles cleanly for EagleOS.
   - Upgraded `patch_gcc.py` and `build-toolchain.sh` to relocatable `SYSROOT="${PREFIX}/sysroot"`, `--enable-initfini-array`, `crtbeginS.o`/`crtendS.o`/`crtbeginT.o`, and `-dynamic-linker /lib/ld.so`.
   - Added dynamic PIE + `$ORIGIN` RPATH verification suite (`userland/examples/libdemo.c` + `userland/examples/mlibc_dyn.c`).
 
-- **v0.9.0-9.3 (Current — Phase 9.3: `pthreads`, Futexes, `MAP_SHARED`, `AF_UNIX` Sockets, & `poll()`)**:
+- **v0.9.0-9.3 ( Phase 9.3: `pthreads`, Futexes, `MAP_SHARED`, `AF_UNIX` Sockets, & `poll()`)**:
   - Refcounted shared `vmm_address_space` (`brk`/`mmap_next`) & `vfs_fd_table`, `pid` vs `tid` split, `SYS_CLONE`, `SYS_THREAD_EXIT`, `SYS_GETTID`, and physical-address-keyed `SYS_FUTEX_WAIT`/`SYS_FUTEX_WAKE` with timeout support.
   - Full `mlibc` `pthreads` backend (`thread_entry.S`, `thread.cpp`) supporting `pthread_create`, `pthread_join`, `pthread_mutex`, `pthread_cond`, and per-thread `__thread` TLS.
   - True `MAP_SHARED` (`VMM_FLAG_SHARED` preserved across CoW `fork()`), `AF_UNIX` `SOCK_STREAM` (`socket`, `bind`, `listen`, `accept`, `connect`, `socketpair`, `shutdown`), and `SYS_POLL` across pipes, sockets, and TTY.
   - Added dynamic verification apps `pthread_test` and `ipc_test` alongside expanded 13-suite `/bin/abitest`.
+
+- **v0.9.0-9.4 (Current — Phase 9.4: SATA AHCI & `eagled` Declarative TOML Init)**:
+  - Implemented PCI `01:06` SATA AHCI driver (`kernel/drivers/ahci.c`) with AHCI 1.3.1 BIOS/OS handoff, `IDENTIFY DEVICE`, 48-bit `READ/WRITE DMA EXT`, `/dev/sda` registration, automatic `ext2` discovery across VirtIO/AHCI, and `make run-ahci`.
+  - Built declarative TOML PID 1 supervisor `/bin/eagled` (`/etc/eagled.toml`), `/run/eagled.sock` `AF_UNIX` control API, and `/bin/eaglectl` CLI with safe fallback to `/bin/init`.
+  - Updated `toolchain/build-toolchain.sh` Step 5 to stage all `mlibc` stub `.so` libraries (`libpthread.so`, `libm.so`, `libdl.so`, `librt.so`, `libutil.so`, `libresolv.so`, `libssp.so`) alongside `ld.so` and `libc.so`.
 
 ---
 
