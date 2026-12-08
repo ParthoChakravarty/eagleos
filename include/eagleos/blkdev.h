@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define BLKDEV_SECTOR_SIZE 512U
-#define BLKDEV_MAX_DEVICES 8U
+#define BLKDEV_MAX_DEVICES 32U
 #define BLKDEV_NAME_MAX    16U
 
 struct blkdev;
@@ -21,6 +21,8 @@ struct blkdev {
     uint64_t sector_count;
     uint32_t sector_size;
     bool read_only;
+    bool is_partition;
+    bool part_scanned;
     const struct blkdev_ops *ops;
     void *driver_data;
 };

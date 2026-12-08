@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.13.0-13.2 (Phase 13.2: USB HID Keyboard & Mouse)
+# Build and validation status — EagleOS v0.13.0 (Complete USB 3.0 xHCI Stack & MBR/GPT Storage)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 59 objects, 0 unresolved, 0 SSE/x87). Includes xHCI Interrupt-IN endpoint support (`Configure Endpoint` + Normal TRB ring) and `usb_hid.c` Boot Keyboard/Mouse drivers.
-- **Unit Tests:** Verified `usb_hid_decode_boot_kbd()` (modifiers, uppercase/lowercase, arrows, `Ctrl+C`, `Alt+Q`, key-release diffing, rollover guard) and `usb_hid_decode_boot_mouse()` (buttons, signed `dx`/`dy`, scroll wheel).
-- **Desktop & Shell:** Removed harsh flat perimeter drop shadows in `eagledm.c`, fixed 64-bit `BAR0` output in `usb`, and verified all native & dynamically linked binaries with `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 61 objects, 0 unresolved, 0 SSE/x87). Includes xHCI Core, USB HID Boot Keyboard/Mouse, USB Mass Storage BOT/SCSI (`/dev/usb0`), MBR/GPT partition slices (`/dev/usb0p1`), and pure-ext2 feature guards.
+- **Unit Tests:** Verified MBR & GPT partition parsers (`part_parse_mbr`, `part_parse_gpt`), `scripts/mkusbimg.py` MBR+ext2 image generation, USB HID Boot Keyboard/Mouse decoders, and the `DELL081A:00` touchpad suite.
+- **Userland & Desktop:** `libeagle.a`, all 17 native binaries, `/lib/libeagleui.so`, and all 7 dynamically linked GUI apps compiled cleanly with `-Werror`.

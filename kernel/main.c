@@ -20,6 +20,7 @@
 #include <eagleos/mouse.h>
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
+#include <eagleos/part.h>
 #include <eagleos/usb.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
@@ -42,7 +43,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.13.0-13.2"
+#define EAGLEOS_VERSION "0.13.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -121,6 +122,32 @@ static void draw_boot_header(void)
     console_write("\x1b[1;36mEagleOS v" EAGLEOS_VERSION "\x1b[0m ");
     console_write("\x1b[90m— x86-64 POSIX-oriented Unix-like OS\x1b[0m\n");
     console_write("\x1b[90m────────────────────────────────────────────────────────────\x1b[0m\n");
+}
+
+
+static bool try_mount_ext2_range(size_t start_idx, const char *mountpoint)
+{
+    for (size_t i = start_idx; i < blkdev_count(); i++) {
+        struct blkdev *bdev = blkdev_get(i);
+        if (bdev == NULL) { continue; }
+        struct vfs_node *ext2_root = ext2_mount(bdev);
+        if (ext2_root != NULL) {
+            char devpath[32];
+            strlcpy(devpath, "/dev/", sizeof(devpath));
+            strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
+            if (vfs_mount(mountpoint, ext2_root, "ext2", devpath) == 0) {
+                boot_log("[OK] Persistent ext2 filesystem mounted at ");
+                boot_log(mountpoint);
+                boot_log(" (");
+                boot_log(devpath);
+                boot_log(").\n");
+                vfs_node_unref(ext2_root);
+                return true;
+            }
+            vfs_node_unref(ext2_root);
+        }
+    }
+    return false;
 }
 
 void kmain(void)
@@ -236,6 +263,7 @@ void kmain(void)
     net_init();
     boot_log("[OK] PCI bus enumerated.\n");
 
+    bool mounted_mnt_ext2 = false;
     if (memory_ready && heap_ready) {
         if (virtio_blk_init()) {
             boot_log("[OK] VirtIO-blk storage online (/dev/vda).\n");
@@ -257,31 +285,9 @@ void kmain(void)
             boot_log("[OK] SATA AHCI storage online (/dev/sda).\n");
         }
 
-        bool mounted_ext2 = false;
+        (void)part_scan_all(boot_verbose);
         if (vfs_ready) {
-            for (size_t i = 0; i < blkdev_count(); i++) {
-                struct blkdev *bdev = blkdev_get(i);
-                if (bdev == NULL) { continue; }
-                struct vfs_node *ext2_root = ext2_mount(bdev);
-                if (ext2_root != NULL) {
-                    char devpath[32];
-                    strlcpy(devpath, "/dev/", sizeof(devpath));
-                    strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
-                    if (vfs_mount("/mnt", ext2_root, "ext2", devpath) == 0) {
-                        boot_log("[OK] Persistent ext2 filesystem mounted at /mnt (");
-                        boot_log(devpath);
-                        boot_log(").\n");
-                        mounted_ext2 = true;
-                    }
-                    vfs_node_unref(ext2_root);
-                    if (mounted_ext2) { break; }
-                }
-            }
-        }
-        if (blkdev_count() == 0U) {
-            boot_log("[INFO] No VirtIO-blk or SATA AHCI device found (running from RAMFS).\n");
-        } else if (!mounted_ext2) {
-            boot_log("[WARN] Block device(s) detected, but no valid ext2 superblock found.\n");
+            mounted_mnt_ext2 = try_mount_ext2_range(0U, "/mnt");
         }
     }
 
@@ -356,6 +362,20 @@ void kmain(void)
             if (hid_cnt > 0U) {
                 usb_hid_ready = true;
                 boot_log("[OK] USB HID keyboard/mouse driver online (Interrupt-IN).\n");
+            }
+            size_t pre_usb_blk = blkdev_count();
+            size_t msc_cnt = usb_msc_init(boot_verbose);
+            if (msc_cnt > 0U) {
+                boot_log("[OK] USB Mass Storage (BOT/SCSI) online (/dev/usb0).\n");
+                (void)part_scan_all(boot_verbose);
+                if (vfs_ready) {
+                    if (!mounted_mnt_ext2) {
+                        mounted_mnt_ext2 = try_mount_ext2_range(pre_usb_blk, "/mnt");
+                    } else {
+                        (void)vfs_mkdir("/", "/usb", 0755U);
+                        (void)try_mount_ext2_range(pre_usb_blk, "/usb");
+                    }
+                }
             }
         }
     }

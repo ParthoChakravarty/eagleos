@@ -1609,6 +1609,15 @@ struct vfs_node *ext2_mount(struct blkdev *dev)
         kfree(fs);
         return NULL;
     }
+    /* Reject ext3/ext4 volumes (journal, extents, 64bit, flex_bg, meta_bg, etc.)
+     * so EagleOS only mounts pure ext2 volumes and never touches host ext4 partitions. */
+    if (fs->sb.s_rev_level >= 1U) {
+        if ((fs->sb.s_feature_compat & 0x0004U) != 0U ||       /* HAS_JOURNAL (ext3/4) */
+            (fs->sb.s_feature_incompat & ~0x0002U) != 0U) {    /* anything beyond FILETYPE */
+            kfree(fs);
+            return NULL;
+        }
+    }
 
     fs->block_size = 1024U << fs->sb.s_log_block_size;
     fs->sectors_per_block = fs->block_size / 512U;

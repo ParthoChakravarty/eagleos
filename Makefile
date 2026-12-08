@@ -35,6 +35,7 @@ SOURCES := \
     kernel/drivers/keyboard.c \
     kernel/drivers/lapic.c \
     kernel/drivers/mouse.c \
+    kernel/drivers/part.c \
     kernel/drivers/pci.c \
     kernel/drivers/pic.c \
     kernel/drivers/rtc.c \
@@ -43,6 +44,7 @@ SOURCES := \
     kernel/drivers/virtio_blk.c \
     kernel/drivers/virtio_net.c \
     kernel/drivers/usb_hid.c \
+    kernel/drivers/usb_msc.c \
     kernel/drivers/xhci.c \
     kernel/core/console.c \
     kernel/core/elf.c \
@@ -262,7 +264,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.13.0-13.2!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.13.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -325,7 +327,7 @@ run-e1000e: image $(DISK_IMG)
 
 run-xhci: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
-	@if [ ! -f "$(BUILD)/usb_test.img" ]; then truncate -s 16M "$(BUILD)/usb_test.img"; fi
+	@if [ ! -f "$(BUILD)/usb_test.img" ]; then $(PYTHON3) scripts/mkusbimg.py "$(MKFS_EXT2)" "$(BUILD)/usb_test.img"; fi
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \

@@ -154,10 +154,16 @@ open-source software compiles cleanly for EagleOS.
   - Added `USBLEGSUP` BIOS→OS ownership handoff + SMI clearing, `Supported Protocol` (`ExtCap 0x02`) USB 2.0/3.0 port classification, `HCSPARAMS2` Scratchpad Buffer Array allocation, DCBAA/Command/Event rings, `NOOP` ring verification, Root Hub port reset, `Enable Slot` → `Address Device` → `GET_DESCRIPTOR` (Device, Configuration, Interface, Endpoint, UTF-16LE String) enumeration, and `Evaluate Context` EP0 max-packet update.
   - Added **`usb` / `lsusb`** shell diagnostic command (`SYSCTL_USBINFO`, works inside `Terminal.app`), **`noxhci`** Limine safe-boot entry, and **`make run-xhci`** QEMU test target (USB Keyboard + USB Mouse + USB Mass Storage).
 
-- **v0.13.0-13.2 (Current — Phase 13.2: USB HID Boot Keyboard & Mouse + Clean Chrome)**:
+- **v0.13.0-13.2 (Phase 13.2: USB HID Boot Keyboard & Mouse + Clean Chrome)**:
   - Extended `kernel/drivers/xhci.c` with `xhci_set_configuration()`, `xhci_open_int_in()` (`Configure Endpoint` + Interrupt-IN Normal TRB ring + lock-free cached Event Ring polling), and atomic controller serialization.
   - Implemented **`kernel/drivers/usb_hid.c`**: binds USB HID Boot Keyboards and Mice (`SET_CONFIGURATION`, `SET_PROTOCOL(Boot)`, `SET_IDLE(0)`), decodes USB Usage Page `0x07` keys + modifiers via `keyboard_inject_scancode()` into both console TTY and `/dev/input/kbd0`, and feeds relative mouse/wheel packets via `mouse_push_event()` into `/dev/input/mouse0`.
   - Merged requested fixes: removed flat perimeter shadows from `eagledm.c` for crisp rounded window chrome, and fixed 64-bit `BAR0` printing + HID telemetry in `usb`.
+
+- **v0.13.0 (Current — Phase 13.3 Complete: USB Mass Storage BOT/SCSI & MBR/GPT Partition Slices)**:
+  - Extended `kernel/drivers/xhci.c` with Bulk-IN/Bulk-OUT endpoints (`xhci_open_bulk`, `xhci_bulk_xfer` with 16 KiB contiguous DMA bounce buffers, DCI-filtered Event Ring waiting, and `Reset Endpoint` + `CLEAR_FEATURE(ENDPOINT_HALT)` + `Set TR Dequeue` stall recovery).
+  - Implemented **`kernel/drivers/usb_msc.c`** (Bulk-Only Transport `CBW`/`Data`/`CSW` + SCSI `INQUIRY`, `TEST UNIT READY` with `REQUEST SENSE` retries, `READ CAPACITY(10)`, `READ(10)`, `WRITE(10)`), registering USB drives as `/dev/usb0`..`/dev/usb3`.
+  - Implemented **`kernel/drivers/part.c`** (MBR & GPT partition table scanner registering child block slices `/dev/usb0p1`, `/dev/sda1`, etc.) and hardened `kernel/fs/ext2.c` to reject ext3/ext4 journals and incompatible features so host Linux ext4 partitions are never touched on bare metal.
+  - Added automatic USB ext2 mounting (`/mnt` on bare metal, `/usb` when `/mnt` is already mounted in QEMU), block-device listing in `mount`, MSC stats in `usb`, and rootless MBR+ext2 test image generation (`scripts/mkusbimg.py`) for `make run-xhci`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

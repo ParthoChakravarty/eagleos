@@ -157,4 +157,32 @@ void   usb_hid_get_summary(struct usb_hid_summary *out);
 void usb_hid_decode_boot_kbd(const uint8_t report[8], uint8_t prev_report[8]);
 void usb_hid_decode_boot_mouse(const uint8_t *report, size_t len, uint8_t *prev_buttons);
 
+
+/* Synchronous Bulk Endpoint API (Phase 13.3 — USB Mass Storage) */
+int xhci_open_bulk(uint8_t slot_id, uint8_t ep_addr, uint16_t max_packet);
+int xhci_bulk_xfer(uint8_t slot_id, uint8_t dci, void *buf, size_t len, uint32_t timeout_ms);
+int xhci_clear_bulk_halt(uint8_t slot_id, uint8_t dci);
+
+/* USB Mass Storage Bulk-Only Transport (BOT) + SCSI Driver */
+#define USB_MSC_MAX_DRIVES 4U
+
+struct usb_msc_drive_info {
+    bool     present;
+    char     blk_name[16];
+    char     vendor[12];
+    char     product[20];
+    uint64_t sectors;
+    uint32_t block_size;
+    uint64_t reads;
+    uint64_t writes;
+};
+
+struct usb_msc_summary {
+    uint8_t drive_count;
+    struct usb_msc_drive_info drives[USB_MSC_MAX_DRIVES];
+};
+
+size_t usb_msc_init(bool verbose);
+void   usb_msc_get_summary(struct usb_msc_summary *out);
+
 #endif

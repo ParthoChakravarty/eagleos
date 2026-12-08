@@ -32,7 +32,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.13.0-13.2"
+#define VERSION_STRING "0.13.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -336,6 +336,25 @@ static void diag_mounts(void)
         while (tpad-- > 0U) { out_putc(' '); }
         out_write(info.device);
         out_putc('\n');
+    }
+
+    size_t bcnt = blkdev_count();
+    if (bcnt > 0U) {
+        out_write("\nBLOCK DEVICE     SIZE       TYPE\n");
+        for (size_t i = 0U; i < bcnt; i++) {
+            struct blkdev *b = blkdev_get(i);
+            if (b == NULL) { continue; }
+            out_write("/dev/");
+            out_write(b->name);
+            size_t nlen = 5U + strlen(b->name);
+            size_t pad = (nlen < 17U) ? (17U - nlen) : 1U;
+            while (pad-- > 0U) { out_putc(' '); }
+            uint64_t mib = (b->sector_count * (uint64_t)b->sector_size) / (1024ULL * 1024ULL);
+            write_u64(mib);
+            out_write(" MiB");
+            out_write(mib < 10ULL ? "      " : (mib < 100ULL ? "     " : (mib < 1000ULL ? "    " : "   ")));
+            out_write(b->is_partition ? "partition\n" : "disk\n");
+        }
     }
 }
 
@@ -854,6 +873,16 @@ static void diag_usb(void)
     out_write("  HID: kbd="); write_u64(hs.kbd_count);
     out_write(" ("); write_u64(hs.kbd_reports); out_write(" rpts)  mouse="); write_u64(hs.mouse_count);
     out_write(" ("); write_u64(hs.mouse_reports); out_write(" rpts)\n");
+    struct usb_msc_summary ms;
+    usb_msc_get_summary(&ms);
+    for (uint8_t m = 0U; m < ms.drive_count; m++) {
+        const struct usb_msc_drive_info *di = &ms.drives[m];
+        uint64_t mib = (di->sectors * (uint64_t)di->block_size) / (1024ULL * 1024ULL);
+        out_write("  MSC: /dev/"); out_write(di->blk_name);
+        out_write("  "); out_write(di->vendor); out_putc(' '); out_write(di->product);
+        out_write("  "); write_u64(mib); out_write(" MiB (rd=");
+        write_u64(di->reads); out_write(" wr="); write_u64(di->writes); out_write(" secs)\n");
+    }
 
     size_t ndev = xhci_device_count();
     out_write("Enumerated USB devices: ");
