@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.8.1 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+/* Native EagleOS v0.9.0-9.1A x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
 #define SYS_EXIT          0ULL
 #define SYS_READ          1ULL
 #define SYS_WRITE         2ULL
@@ -49,6 +49,8 @@
 #define SYS_ACCESS        42ULL
 #define SYS_ISATTY        43ULL
 #define SYS_MPROTECT      44ULL
+#define SYS_FTRUNCATE     45ULL
+#define SYS_RENAME        46ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U

@@ -6,9 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ELF_MAX_ARGS         16U
+#define ELF_MAX_ARGS         64U
+#define ELF_MAX_ENVS         64U
 #define ELF_USER_STACK_TOP   0x00007FFFFFF00000ULL
-#define ELF_USER_STACK_PAGES 8U /* 32 KiB */
+#define ELF_USER_STACK_PAGES 16U /* 64 KiB */
 
 #define AT_NULL   0ULL
 #define AT_PHDR   3ULL
@@ -32,6 +33,8 @@ int elf_load_image(
     const char *exec_path,
     const char *const *argv,
     size_t argc,
+    const char *const *envp,
+    size_t envc,
     struct vmm_address_space *space,
     struct elf_load_result *out
 );
@@ -41,6 +44,8 @@ int elf_load_from_vfs(
     const char *path,
     const char *const *argv,
     size_t argc,
+    const char *const *envp,
+    size_t envc,
     struct vmm_address_space *space,
     struct elf_load_result *out
 );

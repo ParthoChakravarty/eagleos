@@ -42,9 +42,11 @@ int kthread_join(int tid);
 __attribute__((noreturn)) void kthread_exit(void);
 
 /* Unix process lifecycle */
-int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc);
+int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc,
+                  const char *const *envp, size_t envc);
 int process_fork(const struct syscall_frame *parent_frame);
-int process_execve(const char *path, const char *const *argv, size_t argc, void *free_before_jump);
+int process_execve(const char *path, const char *const *argv, size_t argc,
+                   const char *const *envp, size_t envc, void *free_before_jump);
 int process_waitpid(int pid, int *status_out, uint32_t flags);
 __attribute__((noreturn)) void sched_exit_current(int exit_code);
 

@@ -1,30 +1,20 @@
-# EagleOS v0.8.1
+# EagleOS v0.9.0-9.1A
 
 EagleOS is an experimental, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.8.1
+## Highlights in v0.9.0-9.1A (Phase 9.1A — Kernel POSIX Core)
 
-- **Stabilized `mlibc` Runtime & Startup:** Added `LibraryGuard` in `sysdeps/eagleos/generic/entry.cpp` so `.init_array` runs `__mlibc_initLocale()` and populates `environ` (`getenv`/`env`), added `sys_sigaction`, `sys_sigprocmask`, `sys_umask`, `sys_readlink`/`sys_readlinkat`, and userspace `*at()` path tracking (`sys_openat`, `sys_mkdirat`, `sys_unlinkat`, `sys_faccessat`, `sys_stat(fd_path)`).
-- **POSIX Pipe/TTY Seek Semantics:** `vfs_lseek()` and `SYS_LSEEK` now return `-ESPIPE` on pipes and `/dev/tty`, eliminating `io_seek() error 9` and stdio flush warnings in piped `mlibc` binaries.
-- **Split RAMFS + Persistent `ext2` Userland (`/bin:/mnt/bin`):** Minimal boot initramfs (`/bin/init`, `/bin/sh`, native coreutils, stripped `mlibc_hello`, 33-applet static `toybox`, `/etc/localtime`), with heavier ports (`lua`, `awk`, `dash`, `kilo`, `tr`) seeded from `diskfs/bin/` into `/mnt/bin` on persistent `ext2` and resolved via `PATH=/bin:/mnt/bin` (including `/bin/sh` Tab completion).
-- **Reproducible Toolchain Sync:** `./toolchain/build-toolchain.sh --from=3` and `--from=5` automatically sync `toolchain/mlibc-sysdeps/eagleos` into `toolchain/src/mlibc` and strip `mlibc_hello`.
-- **Ring 3 ABI Self-Tests (`/bin/abitest`):** Verifies TLS across `sleep`/`fork`, `O_CLOEXEC` across `execve`, RTC/monotonic clocks, `getdents`, `isatty`, pipe `-ESPIPE` seek behavior, file-backed `mmap`, and `mprotect`.
+- **Clean 3-Arg `SYS_EXECVE(path, argv, envp)`:** Removed hardcoded kernel `default_env[]` from `kernel/core/elf.c`. PID 1 (`/bin/init`) establishes the default environment (`PATH=/bin:/mnt/bin`, `HOME=/home/user`, `TERM=ansi`, `OS=EagleOS`), `/bin/sh` forwards its `envp`, and `mlibc::sys_execve` passes userspace `envp` through directly (supporting `env -i` and custom child environments).
+- **Raised Kernel Limits:** Bumped `ELF_MAX_ARGS` to `64`, added `ELF_MAX_ENVS = 64` with a compact 16 KiB exec string pool, raised initial user stack to 64 KiB, and raised `VFS_MAX_FDS` from `32` to `64`.
+- **`SYS_FTRUNCATE` (`45`):** Full shrink and zero-fill extend across VFS, `ramfs`, `ext2` (freeing tail direct/indirect/double-indirect blocks cleanly), and `mlibc`.
+- **`SYS_RENAME` (`46`):** Atomic in-place file overwrite, directory move (updating `".."` and parent `i_links_count` on `ext2`), empty target directory enforcement (`-ENOTEMPTY`), cycle prevention (`-EINVAL`), and cross-mount `-EXDEV` across VFS, `ramfs`, `ext2`, and `mlibc` (`sys_rename` + `sys_renameat`).
+- **One-Time Relocatable Toolchain Setup:** `./scripts/setup-toolchain.sh <old-eagleos-dir>` symlinks your existing compiler and generates sysroot-pinned wrappers in `toolchain/bin/` so GCC never silently links an older release's sysroot.
 
-## Build & Run on Fedora 45
-
-```sh
-make clean
-make disk
-make
-make check
-make run
-```
-
-## Rebuild Static `mlibc` (After Copying Local Toolchain Cache)
+## Quick Start After Extracting on Fedora 45
 
 ```sh
+./scripts/setup-toolchain.sh ../EagleOS-v0.8.1-source/eagleos
 ./toolchain/build-toolchain.sh --from=5
-./scripts/reconfigure-toybox.sh
 make disk && make && make check && make run
 ```

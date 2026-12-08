@@ -461,12 +461,167 @@ static int ramfs_truncate(struct vfs_node *node, uint64_t new_size)
         return 0;
     }
 
-    if (new_size < node->size && data->buffer != NULL) {
-        memset(data->buffer + new_size, 0, (size_t)(node->size - new_size));
+    if (new_size < node->size) {
+        if (data->buffer != NULL) {
+            memset(data->buffer + new_size, 0, (size_t)(node->size - new_size));
+        }
         node->size = new_size;
+        spinlock_irq_restore(&ramfs_lock, irq);
+        return 0;
+    }
+
+    if (new_size > node->size) {
+        size_t target_size = (size_t)new_size;
+        if (target_size > data->capacity) {
+            size_t new_cap = (data->capacity == 0) ? 256U : data->capacity;
+            while (new_cap < target_size) {
+                new_cap *= 2U;
+            }
+            if (new_cap > (size_t)RAMFS_MAX_FILE_SIZE) {
+                new_cap = (size_t)RAMFS_MAX_FILE_SIZE;
+            }
+
+            spinlock_irq_restore(&ramfs_lock, irq);
+            uint8_t *fresh = (uint8_t *)kmalloc(new_cap);
+            if (fresh == NULL) {
+                return -ENOMEM;
+            }
+
+            irq = spinlock_irq_save(&ramfs_lock);
+            if (data->capacity >= target_size) {
+                spinlock_irq_restore(&ramfs_lock, irq);
+                kfree(fresh);
+                irq = spinlock_irq_save(&ramfs_lock);
+            } else {
+                uint8_t *old_buf = data->buffer;
+                size_t old_size = (size_t)node->size;
+                if (old_buf != NULL && old_size > 0) {
+                    memcpy(fresh, old_buf, old_size);
+                }
+                if (new_cap > old_size) {
+                    memset(fresh + old_size, 0, new_cap - old_size);
+                }
+                data->buffer = fresh;
+                data->capacity = new_cap;
+                spinlock_irq_restore(&ramfs_lock, irq);
+                if (old_buf != NULL) {
+                    kfree(old_buf);
+                }
+                irq = spinlock_irq_save(&ramfs_lock);
+            }
+        }
+        if (new_size > node->size && data->buffer != NULL) {
+            memset(data->buffer + node->size, 0, (size_t)(new_size - node->size));
+            node->size = new_size;
+        }
     }
 
     spinlock_irq_restore(&ramfs_lock, irq);
+    return 0;
+}
+
+static int ramfs_rename(
+    struct vfs_node *old_dir,
+    const char *old_name,
+    struct vfs_node *new_dir,
+    const char *new_name
+)
+{
+    if (old_dir == NULL || old_name == NULL || new_dir == NULL || new_name == NULL ||
+        old_name[0] == '\0' || new_name[0] == '\0' || strlen(new_name) > VFS_NAME_MAX ||
+        old_dir->type != VFS_TYPE_DIR || new_dir->type != VFS_TYPE_DIR) {
+        return -EINVAL;
+    }
+    if (strcmp(old_name, ".") == 0 || strcmp(old_name, "..") == 0 ||
+        strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) {
+        return -EINVAL;
+    }
+
+    uint64_t irq = spinlock_irq_save(&ramfs_lock);
+    struct ramfs_data *old_data = (struct ramfs_data *)old_dir->fs_data;
+    struct ramfs_data *new_data = (struct ramfs_data *)new_dir->fs_data;
+
+    struct ramfs_entry **old_prev = &old_data->children;
+    while (*old_prev != NULL && strcmp((*old_prev)->name, old_name) != 0) {
+        old_prev = &(*old_prev)->next;
+    }
+    if (*old_prev == NULL) {
+        spinlock_irq_restore(&ramfs_lock, irq);
+        return -ENOENT;
+    }
+    struct ramfs_entry *src_entry = *old_prev;
+    struct vfs_node *src_node = src_entry->node;
+
+    struct ramfs_entry **new_prev = &new_data->children;
+    while (*new_prev != NULL && strcmp((*new_prev)->name, new_name) != 0) {
+        new_prev = &(*new_prev)->next;
+    }
+    struct ramfs_entry *dst_entry = *new_prev;
+
+    if (dst_entry != NULL) {
+        if (dst_entry->node == src_node) {
+            spinlock_irq_restore(&ramfs_lock, irq);
+            return 0;
+        }
+        if (src_node->type == VFS_TYPE_DIR && dst_entry->node->type != VFS_TYPE_DIR) {
+            spinlock_irq_restore(&ramfs_lock, irq);
+            return -ENOTDIR;
+        }
+        if (src_node->type != VFS_TYPE_DIR && dst_entry->node->type == VFS_TYPE_DIR) {
+            spinlock_irq_restore(&ramfs_lock, irq);
+            return -EISDIR;
+        }
+        if (dst_entry->node->type == VFS_TYPE_DIR) {
+            struct ramfs_data *dst_dir_data = (struct ramfs_data *)dst_entry->node->fs_data;
+            if (dst_dir_data->children != NULL) {
+                spinlock_irq_restore(&ramfs_lock, irq);
+                return -ENOTEMPTY;
+            }
+        }
+    }
+
+    *old_prev = src_entry->next;
+    src_entry->next = NULL;
+    if (old_dir->size > 0) { old_dir->size--; }
+    if (src_node->type == VFS_TYPE_DIR && old_dir->nlink > 2U) {
+        old_dir->nlink--;
+    }
+
+    struct vfs_node *victim_node = NULL;
+    struct ramfs_entry *victim_entry = NULL;
+    if (dst_entry != NULL) {
+        new_prev = &new_data->children;
+        while (*new_prev != NULL && *new_prev != dst_entry) {
+            new_prev = &(*new_prev)->next;
+        }
+        if (*new_prev == dst_entry) {
+            *new_prev = dst_entry->next;
+            if (new_dir->size > 0) { new_dir->size--; }
+            if (dst_entry->node->type == VFS_TYPE_DIR) {
+                if (new_dir->nlink > 2U) { new_dir->nlink--; }
+                dst_entry->node->nlink = 0U;
+            } else if (dst_entry->node->nlink > 0U) {
+                dst_entry->node->nlink--;
+            }
+            victim_node = dst_entry->node;
+            victim_entry = dst_entry;
+        }
+    }
+
+    strlcpy(src_entry->name, new_name, sizeof(src_entry->name));
+    struct ramfs_entry **tail = &new_data->children;
+    while (*tail != NULL) { tail = &(*tail)->next; }
+    *tail = src_entry;
+    new_dir->size++;
+    if (src_node->type == VFS_TYPE_DIR) {
+        new_dir->nlink++;
+        src_node->parent = new_dir;
+    }
+
+    spinlock_irq_restore(&ramfs_lock, irq);
+
+    if (victim_entry != NULL) { kfree(victim_entry); }
+    if (victim_node != NULL) { vfs_node_unref(victim_node); }
     return 0;
 }
 
@@ -528,6 +683,7 @@ static const struct vfs_ops ramfs_ops = {
     .link = ramfs_link,
     .unlink = ramfs_unlink,
     .rmdir = ramfs_rmdir,
+    .rename = ramfs_rename,
     .readdir = ramfs_readdir,
     .release = ramfs_release
 };

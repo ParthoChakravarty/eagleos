@@ -18,23 +18,139 @@ static inline void write_fs_qword(uint64_t offset, uint64_t val)
     __asm__ volatile ("movq %0, %%fs:(%1)" : : "r"(val), "r"(offset) : "memory");
 }
 
+static bool envp_has(char **envp, const char *expected)
+{
+    if (envp == NULL) { return false; }
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        if (strcmp(envp[i], expected) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool test_ftruncate_on(const char *path)
+{
+    int fd = sys_open(path, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    if (fd < 0) { return false; }
+
+    const char *msg = "ABCDEFGHIJKLMNOP";
+    if (sys_write(fd, msg, 16U) != 16) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+
+    if (sys_ftruncate(fd, 5U) != 0) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+    struct eagleos_stat st;
+    if (sys_fstat(fd, &st) != 0 || st.st_size != 5U) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    if (sys_ftruncate(fd, 12U) != 0) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+    if (sys_fstat(fd, &st) != 0 || st.st_size != 12U) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    char buf[16];
+    memset(buf, 0x5A, sizeof(buf));
+    if (sys_lseek(fd, 0, EAGLEOS_SEEK_SET) != 0 || sys_read(fd, buf, 16U) != 12) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    bool ok = (memcmp(buf, "ABCDE", 5U) == 0);
+    for (size_t i = 5U; i < 12U; i++) {
+        if (buf[i] != '\0') { ok = false; }
+    }
+
+    if (sys_ftruncate(fd, 0U) != 0 || sys_fstat(fd, &st) != 0 || st.st_size != 0U) {
+        ok = false;
+    }
+
+    (void)sys_close(fd);
+    (void)sys_unlink(path);
+    return ok;
+}
+
+static bool test_rename_on(const char *base_dir)
+{
+    char p_a[EAGLEOS_PATH_MAX];
+    char p_b[EAGLEOS_PATH_MAX];
+    char p_d1[EAGLEOS_PATH_MAX];
+    char p_d2[EAGLEOS_PATH_MAX];
+    char p_sub[EAGLEOS_PATH_MAX];
+    char p_sub2[EAGLEOS_PATH_MAX];
+
+    size_t blen = strlen(base_dir);
+    bool slash = (blen > 0U && base_dir[blen - 1U] == '/');
+    const char *sep = slash ? "" : "/";
+
+    strlcpy(p_a, base_dir, sizeof(p_a)); strlcpy(p_a + strlen(p_a), sep, sizeof(p_a) - strlen(p_a)); strlcpy(p_a + strlen(p_a), ".rn_a", sizeof(p_a) - strlen(p_a));
+    strlcpy(p_b, base_dir, sizeof(p_b)); strlcpy(p_b + strlen(p_b), sep, sizeof(p_b) - strlen(p_b)); strlcpy(p_b + strlen(p_b), ".rn_b", sizeof(p_b) - strlen(p_b));
+    strlcpy(p_d1, base_dir, sizeof(p_d1)); strlcpy(p_d1 + strlen(p_d1), sep, sizeof(p_d1) - strlen(p_d1)); strlcpy(p_d1 + strlen(p_d1), ".rn_d1", sizeof(p_d1) - strlen(p_d1));
+    strlcpy(p_d2, base_dir, sizeof(p_d2)); strlcpy(p_d2 + strlen(p_d2), sep, sizeof(p_d2) - strlen(p_d2)); strlcpy(p_d2 + strlen(p_d2), ".rn_d2", sizeof(p_d2) - strlen(p_d2));
+    strlcpy(p_sub, p_d1, sizeof(p_sub)); strlcpy(p_sub + strlen(p_sub), "/item", sizeof(p_sub) - strlen(p_sub));
+    strlcpy(p_sub2, p_d2, sizeof(p_sub2)); strlcpy(p_sub2 + strlen(p_sub2), "/item", sizeof(p_sub2) - strlen(p_sub2));
+
+    (void)sys_unlink(p_a); (void)sys_unlink(p_b); (void)sys_unlink(p_sub); (void)sys_unlink(p_sub2);
+    (void)sys_rmdir(p_d1); (void)sys_rmdir(p_d2);
+
+    int fa = sys_open(p_a, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    int fb = sys_open(p_b, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    if (fa < 0 || fb < 0) {
+        if (fa >= 0) { (void)sys_close(fa); }
+        if (fb >= 0) { (void)sys_close(fb); }
+        return false;
+    }
+    (void)sys_write(fa, "NEW_DATA", 8U);
+    (void)sys_write(fb, "OLD", 3U);
+    (void)sys_close(fa);
+    (void)sys_close(fb);
+
+    bool ok = (sys_rename(p_a, p_b) == 0) &&
+              (sys_access(p_a, EAGLEOS_F_OK) == -ENOENT);
+
+    int fr = sys_open(p_b, EAGLEOS_O_RDONLY, 0);
+    if (fr >= 0) {
+        char buf[16];
+        memset(buf, 0, sizeof(buf));
+        int64_t n = sys_read(fr, buf, sizeof(buf));
+        (void)sys_close(fr);
+        ok = ok && (n == 8) && (memcmp(buf, "NEW_DATA", 8U) == 0);
+    } else {
+        ok = false;
+    }
+
+    if (ok && sys_mkdir(p_d1, 0755U) == 0) {
+        int fc = sys_open(p_sub, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+        if (fc >= 0) {
+            (void)sys_write(fc, "OK", 2U);
+            (void)sys_close(fc);
+            ok = (sys_rename(p_d1, p_d2) == 0) &&
+                 (sys_access(p_d1, EAGLEOS_F_OK) == -ENOENT) &&
+                 (sys_access(p_sub2, EAGLEOS_F_OK) == 0);
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+
+    (void)sys_unlink(p_b);
+    (void)sys_unlink(p_sub2);
+    (void)sys_rmdir(p_d2);
+    return ok;
+}
+
 int main(int argc, char **argv, char **envp)
 {
-    (void)envp;
-
     if (argc == 3 && strcmp(argv[1], "--check-cloexec") == 0) {
         bool ok = false;
         int fd = (int)parse_u64_str(argv[2], &ok);
         if (!ok) { return 2; }
         struct eagleos_stat st;
         int rc = sys_fstat(fd, &st);
-        return (rc == -EBADF) ? 0 : 1;
+        bool env_ok = envp_has(envp, "EAGLE_ENV_TEST=ok91a");
+        return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.8.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.9.0-9.1A mlibc ABI self-tests...");
     int failures = 0;
 
-    /* 1. Thread-Local Storage (SYS_TCB_SET / IA32_FS_BASE) across sleep & fork */
     struct fake_tcb tcb;
     tcb.self = (uint64_t)(uintptr_t)&tcb;
     tcb.canary = 0xDEADBEEFCAFEBABEULL;
@@ -63,7 +179,6 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] SYS_TCB_SET (IA32_FS_BASE TLS)");
     if (!tls_ok) { failures++; }
 
-    /* 2. SYS_FSTAT + SYS_FCNTL + O_CLOEXEC across execve() */
     int cfd = sys_open("/etc/hostname", EAGLEOS_O_RDONLY | EAGLEOS_O_CLOEXEC, 0);
     bool fcntl_ok = false;
     if (cfd >= 0) {
@@ -83,7 +198,8 @@ int main(int argc, char **argv, char **envp)
             fdstr[pos++] = (char)('0' + (v % 10));
             fdstr[pos] = '\0';
             const char *cargv[] = { "/bin/abitest", "--check-cloexec", fdstr, NULL };
-            (void)sys_execve("/bin/abitest", cargv);
+            const char *cenvp[] = { "EAGLE_ENV_TEST=ok91a", "PATH=/bin:/mnt/bin", NULL };
+            (void)sys_execve("/bin/abitest", cargv, cenvp);
             sys_exit(99);
         } else if (ep > 0) {
             (void)sys_waitpid(ep, &est);
@@ -95,11 +211,10 @@ int main(int argc, char **argv, char **envp)
         if (dupfd >= 0) { (void)sys_close(dupfd); }
         (void)sys_close(cfd);
     }
-    println(fcntl_ok ? "  [PASS] SYS_FSTAT, SYS_FCNTL, and O_CLOEXEC closed on execve()"
-                     : "  [FAIL] SYS_FSTAT / SYS_FCNTL / O_CLOEXEC");
+    println(fcntl_ok ? "  [PASS] SYS_FSTAT, SYS_FCNTL, O_CLOEXEC & 3-arg SYS_EXECVE envp"
+                     : "  [FAIL] SYS_FSTAT / SYS_FCNTL / O_CLOEXEC / EXECVE envp");
     if (!fcntl_ok) { failures++; }
 
-    /* 3. SYS_CLOCK_GETTIME (REALTIME + MONOTONIC) */
     struct eagleos_timespec r1, m1, m2;
     bool clk_ok = (sys_clock_gettime(EAGLEOS_CLOCK_REALTIME, &r1) == 0) &&
                   (sys_clock_gettime(EAGLEOS_CLOCK_MONOTONIC, &m1) == 0);
@@ -112,7 +227,6 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] SYS_CLOCK_GETTIME");
     if (!clk_ok) { failures++; }
 
-    /* 4. SYS_GETDENTS on open directory FD */
     int dfd = sys_open("/bin", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
     bool dent_ok = false;
     if (dfd >= 0) {
@@ -130,7 +244,6 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] SYS_GETDENTS");
     if (!dent_ok) { failures++; }
 
-    /* 5. SYS_UNAME, SYS_ACCESS, SYS_GETUID/GID, SYS_ISATTY */
     struct eagleos_utsname u;
     int pfds[2] = { -1, -1 };
     bool misc_ok = (sys_uname(&u) == 0) && (strcmp(u.sysname, "EagleOS") == 0) &&
@@ -139,17 +252,17 @@ int main(int argc, char **argv, char **envp)
                    (sys_getuid() == 0) && (sys_geteuid() == 0) &&
                    (sys_getgid() == 0) && (sys_getegid() == 0);
     if (sys_pipe(pfds) == 0) {
-        misc_ok = misc_ok && (sys_isatty(pfds[0]) == -ENOTTY) && (sys_lseek(pfds[0], 0, EAGLEOS_SEEK_CUR) == -ESPIPE);
+        misc_ok = misc_ok && (sys_isatty(pfds[0]) == -ENOTTY) &&
+                  (sys_lseek(pfds[0], 0, EAGLEOS_SEEK_CUR) == -ESPIPE);
         (void)sys_close(pfds[0]);
         (void)sys_close(pfds[1]);
     } else {
         misc_ok = false;
     }
-    println(misc_ok ? "  [PASS] SYS_UNAME, SYS_ACCESS, SYS_GETUID/GID, SYS_ISATTY"
-                    : "  [FAIL] SYS_UNAME / ACCESS / UID / ISATTY");
+    println(misc_ok ? "  [PASS] SYS_UNAME, SYS_ACCESS, SYS_GETUID/GID, SYS_ISATTY, pipe -ESPIPE"
+                    : "  [FAIL] SYS_UNAME / ACCESS / UID / ISATTY / ESPIPE");
     if (!misc_ok) { failures++; }
 
-    /* 6. File-backed SYS_MMAP + SYS_MPROTECT */
     int mfd = sys_open("/etc/hostname", EAGLEOS_O_RDONLY, 0);
     bool mmap_ok = false;
     if (mfd >= 0) {
@@ -171,6 +284,31 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] File-backed SYS_MMAP / SYS_MPROTECT");
     if (!mmap_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.8.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    bool has_mnt = (sys_access("/mnt/welcome_ext2.txt", EAGLEOS_F_OK) == 0);
+    bool trunc_ok = test_ftruncate_on("/.abi_trunc");
+    if (has_mnt) {
+        trunc_ok = trunc_ok && test_ftruncate_on("/mnt/.abi_trunc");
+    }
+    println(trunc_ok ? "  [PASS] SYS_FTRUNCATE (shrink & zero-fill extend on RAMFS + ext2)"
+                     : "  [FAIL] SYS_FTRUNCATE");
+    if (!trunc_ok) { failures++; }
+
+    bool ren_ok = test_rename_on("/");
+    if (has_mnt) {
+        ren_ok = ren_ok && test_rename_on("/mnt");
+        int xf = sys_open("/.abi_xdev", EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+        if (xf >= 0) {
+            (void)sys_close(xf);
+            ren_ok = ren_ok && (sys_rename("/.abi_xdev", "/mnt/.abi_xdev") == -EXDEV);
+            (void)sys_unlink("/.abi_xdev");
+        } else {
+            ren_ok = false;
+        }
+    }
+    println(ren_ok ? "  [PASS] SYS_RENAME (file overwrite, dir move, cross-mount -EXDEV)"
+                   : "  [FAIL] SYS_RENAME");
+    if (!ren_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.9.0-9.1A mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

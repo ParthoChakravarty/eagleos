@@ -20,12 +20,19 @@ open-source software compiles cleanly for EagleOS.
   - Complete `toolchain/mlibc-sysdeps/eagleos/` backend + automated `./toolchain/build-toolchain.sh` building Binutils 2.43.1, GCC 14.4.0 (`c,c++` + `libgcc`), static `mlibc` 5.0.0, and the standard C11 verification binary `userland/examples/mlibc_hello.c`.
   - Ring 3 `/bin/abitest` suite verifying all v0.8.0 kernel primitives.
 
-- **v0.8.1 (Current — POSIX Userland Stabilization, `toybox`, & Split Storage)**:
+- **v0.8.1 ( POSIX Userland Stabilization, `toybox`, & Split Storage)**:
   - Fixed `mlibc` startup via `LibraryGuard` in `sysdeps/eagleos/generic/entry.cpp` (`__mlibc_initLocale()`, `parse_exec_stack`, `set_startup_data` -> working `environ`/`getenv`/`env`).
   - Added `sys_sigaction`, `sys_sigprocmask`, `sys_umask`, `sys_readlink`/`sys_readlinkat`, and userspace `*at()` sysdeps (`sys_openat`, `sys_mkdirat`, `sys_unlinkat`, `sys_faccessat`, `sys_stat(fd_path)`).
   - Fixed pipe and `/dev/tty` seek semantics (`-ESPIPE` in `vfs_lseek()` / `SYS_LSEEK`), eliminating `mlibc` `io_seek()` flush warnings.
   - Shipped `/etc/localtime`, trimmed RAMFS by replacing duplicate `sbase` utilities with a 33-applet static `toybox` and stripped `mlibc_hello`, and moved heavy ports (`lua`, `awk`, `dash`, `kilo`, `tr`) to persistent `ext2` (`/mnt/bin`) with `PATH=/bin:/mnt/bin` execution and Tab completion.
   - Hardened `toolchain/build-toolchain.sh` (`--from=3`/`--from=5` auto-sync sysdeps + strip `mlibc_hello`) and added `scripts/reconfigure-toybox.sh`.
+
+- **v0.9.0-9.1A (Current — Phase 9.1A: Process & File POSIX Core)**:
+  - Clean 3-arg `SYS_EXECVE(path, argv, envp)` removing hardcoded kernel env defaults (owned by `/bin/init`, forwarded by `/bin/sh` and `mlibc`).
+  - Raised `ELF_MAX_ARGS`/`ELF_MAX_ENVS` to `64`, user stack to 64 KiB, and `VFS_MAX_FDS` to `64`.
+  - Implemented `SYS_FTRUNCATE` (`45`) with shrink + zero-fill extend on `ramfs` and `ext2` (including direct/indirect/double-indirect block reclamation).
+  - Implemented `SYS_RENAME` (`46`) across VFS, `ramfs`, `ext2` (verified with `e2fsck -fn`), and `mlibc` (`sys_rename`/`sys_renameat`).
+  - Added `scripts/setup-toolchain.sh` and sysroot-pinned `toolchain/build-toolchain.sh` wrappers.
 
 ---
 

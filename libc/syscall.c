@@ -124,6 +124,16 @@ int sys_link(const char *oldpath, const char *newpath)
 int sys_unlink(const char *path) { return (int)syscall1(SYS_UNLINK, (uint64_t)(uintptr_t)path); }
 int sys_rmdir(const char *path)  { return (int)syscall1(SYS_RMDIR, (uint64_t)(uintptr_t)path); }
 
+int sys_ftruncate(int fd, uint64_t length)
+{
+    return (int)syscall2(SYS_FTRUNCATE, (uint64_t)(int64_t)fd, length);
+}
+
+int sys_rename(const char *oldpath, const char *newpath)
+{
+    return (int)syscall2(SYS_RENAME, (uint64_t)(uintptr_t)oldpath, (uint64_t)(uintptr_t)newpath);
+}
+
 int64_t sys_getcwd(char *buf, size_t size)
 {
     return syscall2(SYS_GETCWD, (uint64_t)(uintptr_t)buf, (uint64_t)size);
@@ -145,9 +155,10 @@ int sys_spawn(const char *path, const char *const *argv)
 
 int sys_fork(void) { return (int)syscall0(SYS_FORK); }
 
-int sys_execve(const char *path, const char *const *argv)
+int sys_execve(const char *path, const char *const *argv, const char *const *envp)
 {
-    return (int)syscall2(SYS_EXECVE, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)argv);
+    return (int)syscall3(SYS_EXECVE, (uint64_t)(uintptr_t)path,
+                         (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp);
 }
 
 int sys_waitpid_flags(int pid, int *status_out, uint32_t flags)

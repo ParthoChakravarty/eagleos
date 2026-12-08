@@ -34,7 +34,14 @@ int main(int argc, char **argv, char **envp)
         }
         if (sh_pid == 0) {
             const char *sh_argv[] = { "/bin/sh", NULL };
-            (void)sys_execve("/bin/sh", sh_argv);
+            const char *sh_envp[] = {
+                "PATH=/bin:/mnt/bin",
+                "HOME=/home/user",
+                "TERM=ansi",
+                "OS=EagleOS",
+                NULL
+            };
+            (void)sys_execve("/bin/sh", sh_argv, sh_envp);
             print_err("init", "/bin/sh", -ENOENT);
             sys_exit(127);
         }

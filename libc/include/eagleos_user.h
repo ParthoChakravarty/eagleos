@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.8.1 ABI: 0..44) */
+/* Syscall wrappers (v0.9.0-9.1A ABI: 0..46) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -25,6 +25,8 @@ int sys_mkdir(const char *path, uint32_t mode);
 int sys_link(const char *oldpath, const char *newpath);
 int sys_unlink(const char *path);
 int sys_rmdir(const char *path);
+int sys_ftruncate(int fd, uint64_t length);
+int sys_rename(const char *oldpath, const char *newpath);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);
@@ -36,7 +38,7 @@ int sys_getegid(void);
 int sys_sleep_ms(uint64_t ms);
 int sys_spawn(const char *path, const char *const *argv);
 int sys_fork(void);
-int sys_execve(const char *path, const char *const *argv);
+int sys_execve(const char *path, const char *const *argv, const char *const *envp);
 int sys_waitpid(int pid, int *status_out);
 int sys_waitpid_flags(int pid, int *status_out, uint32_t flags);
 int sys_pipe(int fds[2]);

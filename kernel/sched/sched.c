@@ -318,7 +318,8 @@ static const char *basename_of(const char *path)
     return last;
 }
 
-int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc)
+int process_spawn(const char *cwd, const char *path, const char *const *argv, size_t argc,
+                  const char *const *envp, size_t envc)
 {
     if (!sched_ready || path == NULL || path[0] == '\0') { return -EINVAL; }
     sched_reap_zombies();
@@ -338,7 +339,7 @@ int process_spawn(const char *cwd, const char *path, const char *const *argv, si
     size_t use_argc = (argv != NULL && argc > 0) ? argc : 1U;
 
     struct elf_load_result loaded;
-    rc = elf_load_from_vfs(effective_cwd, normalized, use_argv, use_argc, space, &loaded);
+    rc = elf_load_from_vfs(effective_cwd, normalized, use_argv, use_argc, envp, envc, space, &loaded);
     if (rc < 0) {
         (void)vmm_destroy_address_space(space, true);
         kfree(space);
@@ -488,7 +489,8 @@ int process_fork(const struct syscall_frame *parent_frame)
     return child_pid;
 }
 
-int process_execve(const char *path, const char *const *argv, size_t argc, void *free_before_jump)
+int process_execve(const char *path, const char *const *argv, size_t argc,
+                   const char *const *envp, size_t envc, void *free_before_jump)
 {
     if (!sched_ready || path == NULL || path[0] == '\0' || !threads[current_slot].is_user) {
         return -EINVAL;
@@ -510,7 +512,7 @@ int process_execve(const char *path, const char *const *argv, size_t argc, void 
     size_t use_argc = (argv != NULL && argc > 0) ? argc : 1U;
 
     struct elf_load_result loaded;
-    rc = elf_load_from_vfs(cur->cwd, normalized, use_argv, use_argc, new_space, &loaded);
+    rc = elf_load_from_vfs(cur->cwd, normalized, use_argv, use_argc, envp, envc, new_space, &loaded);
     if (rc < 0) {
         (void)vmm_destroy_address_space(new_space, true);
         kfree(new_space);

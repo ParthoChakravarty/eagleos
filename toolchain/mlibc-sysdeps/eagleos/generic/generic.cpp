@@ -387,9 +387,10 @@ int sys_fork(pid_t *child) {
     return 0;
 }
 
-int sys_execve(const char *path, char *const argv[], char *const[]) {
-    int64_t rc = raw_syscall2(SYS_EXECVE, reinterpret_cast<uint64_t>(path),
-                              reinterpret_cast<uint64_t>(argv));
+int sys_execve(const char *path, char *const argv[], char *const envp[]) {
+    int64_t rc = raw_syscall3(SYS_EXECVE, reinterpret_cast<uint64_t>(path),
+                              reinterpret_cast<uint64_t>(argv),
+                              reinterpret_cast<uint64_t>(envp));
     return static_cast<int>(-rc);
 }
 
@@ -561,6 +562,28 @@ int sys_sigprocmask(int how, const sigset_t *__restrict set, sigset_t *__restric
         }
     }
     return 0;
+}
+
+int sys_ftruncate(int fd, size_t size) {
+    int64_t rc = raw_syscall2(SYS_FTRUNCATE, static_cast<uint64_t>(fd),
+                              static_cast<uint64_t>(size));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_rename(const char *path, const char *new_path) {
+    int64_t rc = raw_syscall2(SYS_RENAME, reinterpret_cast<uint64_t>(path),
+                              reinterpret_cast<uint64_t>(new_path));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_renameat(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
+    char old_resolved[512];
+    char new_resolved[512];
+    int err = fd_resolve_at(olddirfd, old_path, old_resolved, sizeof(old_resolved));
+    if (err != 0) return err;
+    err = fd_resolve_at(newdirfd, new_path, new_resolved, sizeof(new_resolved));
+    if (err != 0) return err;
+    return sys_rename(old_resolved, new_resolved);
 }
 
 int sys_readlink(const char *path, void *, size_t, ssize_t *) {

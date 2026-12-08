@@ -860,6 +860,124 @@ int vfs_rmdir(const char *cwd, const char *path)
     return rc;
 }
 
+
+int vfs_ftruncate(struct vfs_fd_table *table, int fd, uint64_t new_size)
+{
+    if (!vfs_ready) { return -EINVAL; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return -EBADF; }
+
+    uint32_t acc = file->flags & VFS_O_ACCMODE;
+    if (acc != VFS_O_WRONLY && acc != VFS_O_RDWR) {
+        vfs_file_unref(file);
+        return -EINVAL;
+    }
+    if (file->node == NULL) {
+        vfs_file_unref(file);
+        return -EBADF;
+    }
+    if (file->node->type == VFS_TYPE_DIR) {
+        vfs_file_unref(file);
+        return -EISDIR;
+    }
+    if (file->node->type != VFS_TYPE_FILE) {
+        vfs_file_unref(file);
+        return -EINVAL;
+    }
+    if (file->node->ops == NULL || file->node->ops->truncate == NULL) {
+        vfs_file_unref(file);
+        return -EROFS;
+    }
+
+    int rc = file->node->ops->truncate(file->node, new_size);
+    vfs_file_unref(file);
+    return rc;
+}
+
+static bool vfs_is_mountpoint(const char *normalized)
+{
+    uint64_t irq = spinlock_irq_save(&mount_lock);
+    bool found = false;
+    for (size_t i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].path, normalized) == 0) {
+            found = true;
+            break;
+        }
+    }
+    spinlock_irq_restore(&mount_lock, irq);
+    return found;
+}
+
+int vfs_rename(const char *cwd, const char *oldpath, const char *newpath)
+{
+    if (!vfs_ready || oldpath == NULL || newpath == NULL) { return -EINVAL; }
+
+    char old_norm[VFS_PATH_MAX];
+    char new_norm[VFS_PATH_MAX];
+    int rc = vfs_normalize_path(cwd, oldpath, old_norm, sizeof(old_norm));
+    if (rc < 0) { return rc; }
+    rc = vfs_normalize_path(cwd, newpath, new_norm, sizeof(new_norm));
+    if (rc < 0) { return rc; }
+
+    if ((old_norm[0] == '/' && old_norm[1] == '\0') ||
+        (new_norm[0] == '/' && new_norm[1] == '\0') ||
+        vfs_is_mountpoint(old_norm) ||
+        vfs_is_mountpoint(new_norm)) {
+        return -EBUSY;
+    }
+
+    size_t old_len = strlen(old_norm);
+    if (strncmp(new_norm, old_norm, old_len) == 0 && new_norm[old_len] == '/') {
+        return -EINVAL;
+    }
+
+    int old_mount = -1;
+    int new_mount = -1;
+    struct vfs_node *old_parent = NULL;
+    struct vfs_node *new_parent = NULL;
+    char old_leaf[VFS_NAME_MAX + 1U];
+    char new_leaf[VFS_NAME_MAX + 1U];
+
+    rc = resolve_parent_ex(old_norm, &old_parent, old_leaf, sizeof(old_leaf), &old_mount);
+    if (rc < 0) { return rc; }
+
+    rc = resolve_parent_ex(new_norm, &new_parent, new_leaf, sizeof(new_leaf), &new_mount);
+    if (rc < 0) {
+        vfs_node_unref(old_parent);
+        return rc;
+    }
+
+    if (old_mount != new_mount) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -EXDEV;
+    }
+
+    if (strcmp(old_norm, new_norm) == 0) {
+        struct vfs_node *probe = NULL;
+        if (old_parent->ops == NULL || old_parent->ops->lookup == NULL) {
+            rc = -ENOTSUP;
+        } else {
+            rc = old_parent->ops->lookup(old_parent, old_leaf, &probe);
+            if (rc == 0 && probe != NULL) { vfs_node_unref(probe); }
+        }
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return rc;
+    }
+
+    if (old_parent->ops == NULL || old_parent->ops->rename == NULL) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -ENOTSUP;
+    }
+
+    rc = old_parent->ops->rename(old_parent, old_leaf, new_parent, new_leaf);
+    vfs_node_unref(new_parent);
+    vfs_node_unref(old_parent);
+    return rc;
+}
+
 int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dirent *out)
 {
     if (!vfs_ready || path == NULL || out == NULL) { return -EINVAL; }

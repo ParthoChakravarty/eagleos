@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.8.1 Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
+# EagleOS v0.9.0-9.1A Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
 # Target triple: x86_64-eagleos
 # Usage:
 #   ./toolchain/build-toolchain.sh            # Run all steps (1..5)
@@ -29,7 +29,9 @@ for arg in "$@"; do
     esac
 done
 
-export PATH="${PREFIX}/bin:${PATH}"
+TOOL_BIN="${PREFIX}/bin"
+[ -x "${SCRIPT_DIR}/bin/${TARGET}-gcc" ] && TOOL_BIN="${SCRIPT_DIR}/bin"
+export PATH="${TOOL_BIN}:${PREFIX}/bin:${PATH}"
 
 mkdir -p "${PREFIX}" "${SYSROOT}/usr/include" "${SYSROOT}/usr/lib" "${SRC_DIR}" "${BUILD_DIR}"
 
@@ -73,17 +75,20 @@ fetch_sources() {
 }
 
 write_meson_cross_file() {
+    local tbin="${PREFIX}/bin"
+    [ -x "${SCRIPT_DIR}/bin/${TARGET}-gcc" ] && tbin="${SCRIPT_DIR}/bin"
     cat > "${BUILD_DIR}/eagleos-cross.ini" <<EOF
 [binaries]
-c = '${PREFIX}/bin/${TARGET}-gcc'
-cpp = '${PREFIX}/bin/${TARGET}-g++'
-ar = '${PREFIX}/bin/${TARGET}-ar'
-strip = '${PREFIX}/bin/${TARGET}-strip'
+c = '${tbin}/${TARGET}-gcc'
+cpp = '${tbin}/${TARGET}-g++'
+ar = '${tbin}/${TARGET}-ar'
+strip = '${tbin}/${TARGET}-strip'
 
 [built-in options]
-cpp_args = ['-D_GNU_SOURCE']
-c_link_args = ['-nostdlib']
-cpp_link_args = ['-nostdlib']
+c_args = ['--sysroot=${SYSROOT}']
+cpp_args = ['--sysroot=${SYSROOT}', '-D_GNU_SOURCE']
+c_link_args = ['--sysroot=${SYSROOT}', '-nostdlib']
+cpp_link_args = ['--sysroot=${SYSROOT}', '-nostdlib']
 
 [host_machine]
 system = 'eagleos'
@@ -201,10 +206,10 @@ build_mlibc_and_verify() {
 
     echo "Compiling userland/examples/mlibc_hello.c with ${TARGET}-gcc..."
     mkdir -p "${REPO_ROOT}/initramfs/bin"
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
+    "${TOOL_BIN}/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
         "${REPO_ROOT}/userland/examples/mlibc_hello.c" \
         -o "${REPO_ROOT}/initramfs/bin/mlibc_hello"
-    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
+    "${TOOL_BIN}/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
 
     echo ""
     echo "SUCCESS! x86_64-eagleos toolchain and mlibc are ready:"

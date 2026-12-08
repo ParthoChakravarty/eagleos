@@ -9,7 +9,7 @@
 
 #define VFS_NAME_MAX   63U
 #define VFS_PATH_MAX   256U
-#define VFS_MAX_FDS    32U
+#define VFS_MAX_FDS    64U
 #define VFS_MAX_MOUNTS 8U
 
 /* POSIX open(2) flags */
@@ -81,6 +81,8 @@ struct vfs_ops {
     int (*link)(struct vfs_node *dir, const char *name, struct vfs_node *target);
     int (*unlink)(struct vfs_node *dir, const char *name);
     int (*rmdir)(struct vfs_node *dir, const char *name);
+    int (*rename)(struct vfs_node *old_dir, const char *old_name,
+                  struct vfs_node *new_dir, const char *new_name);
     int (*readdir)(struct vfs_node *dir, size_t index, struct vfs_dirent *out);
     void (*release)(struct vfs_node *node);
 };
@@ -157,6 +159,8 @@ int vfs_mkdir(const char *cwd, const char *path, uint32_t mode);
 int vfs_link(const char *cwd, const char *oldpath, const char *newpath);
 int vfs_unlink(const char *cwd, const char *path);
 int vfs_rmdir(const char *cwd, const char *path);
+int vfs_ftruncate(struct vfs_fd_table *table, int fd, uint64_t new_size);
+int vfs_rename(const char *cwd, const char *oldpath, const char *newpath);
 int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dirent *out);
 
 #endif

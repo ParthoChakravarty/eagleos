@@ -32,7 +32,7 @@
 #include <eagleos/virtio_blk.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.8.1"
+#define EAGLEOS_VERSION "0.9.0-9.1A"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -239,7 +239,7 @@ void kmain(void)
 
     if (vfs_ready && sched_ready) {
         const char *init_argv[] = { "/bin/init" };
-        int init_pid = process_spawn("/", "/bin/init", init_argv, 1U);
+        int init_pid = process_spawn("/", "/bin/init", init_argv, 1U, NULL, 0U);
         if (init_pid > 0) {
             serial_write("[OK] Launched Ring 3 /bin/init.\n");
             int init_status = 0;

@@ -89,6 +89,8 @@ static int build_initial_user_stack(
     const char *exec_path,
     const char *const *argv,
     size_t argc,
+    const char *const *envp,
+    size_t envc,
     const struct elf64_ehdr *ehdr,
     uint64_t phdr_vaddr,
     uint64_t *user_rsp_out
@@ -109,38 +111,37 @@ static int build_initial_user_stack(
         }
     }
 
-    static const char *const default_env[] = {
-        "PATH=/bin:/mnt/bin", "HOME=/home/user", "TERM=ansi", "OS=EagleOS"
-    };
-    const size_t envc = sizeof(default_env) / sizeof(default_env[0]);
-
+    if (argv == NULL) { argc = 0U; }
+    if (envp == NULL) { envc = 0U; }
     if (argc > ELF_MAX_ARGS) { argc = ELF_MAX_ARGS; }
+    if (envc > ELF_MAX_ENVS) { envc = ELF_MAX_ENVS; }
     uint64_t sp = ELF_USER_STACK_TOP;
 
     const char *fn = (exec_path != NULL && exec_path[0] != '\0') ? exec_path : "/";
     size_t fn_len = strlen(fn) + 1U;
-    if (fn_len > 256U || sp - fn_len < stack_bottom + 512U) { return -E2BIG; }
+    if (fn_len > 512U || sp - fn_len < stack_bottom + 1024U) { return -E2BIG; }
     sp -= fn_len;
     uint64_t execfn_user_ptr = sp;
     if (!write_to_space(space, sp, fn, fn_len)) { return -EFAULT; }
 
-    uint64_t env_ptrs[8];
+    uint64_t env_ptrs[ELF_MAX_ENVS];
     for (size_t i = envc; i > 0; i--) {
-        size_t len = strlen(default_env[i - 1U]) + 1U;
-        if (sp - len < stack_bottom + 512U) { return -E2BIG; }
+        const char *es = (envp[i - 1U] != NULL) ? envp[i - 1U] : "";
+        size_t len = strlen(es) + 1U;
+        if (len > 512U || sp - len < stack_bottom + 1024U) { return -E2BIG; }
         sp -= len;
         env_ptrs[i - 1U] = sp;
-        if (!write_to_space(space, sp, default_env[i - 1U], len)) { return -EFAULT; }
+        if (!write_to_space(space, sp, es, len)) { return -EFAULT; }
     }
 
     uint64_t arg_ptrs[ELF_MAX_ARGS];
     for (size_t i = argc; i > 0; i--) {
-        const char *s = (argv != NULL && argv[i - 1U] != NULL) ? argv[i - 1U] : "";
-        size_t len = strlen(s) + 1U;
-        if (len > 256U || sp - len < stack_bottom + 512U) { return -E2BIG; }
+        const char *as = (argv[i - 1U] != NULL) ? argv[i - 1U] : "";
+        size_t len = strlen(as) + 1U;
+        if (len > 512U || sp - len < stack_bottom + 1024U) { return -E2BIG; }
         sp -= len;
         arg_ptrs[i - 1U] = sp;
-        if (!write_to_space(space, sp, s, len)) { return -EFAULT; }
+        if (!write_to_space(space, sp, as, len)) { return -EFAULT; }
     }
 
     /* Place 16 bytes for AT_RANDOM (used by mlibc startup & stack canary). */
@@ -205,6 +206,8 @@ int elf_load_image(
     const char *exec_path,
     const char *const *argv,
     size_t argc,
+    const char *const *envp,
+    size_t envc,
     struct vmm_address_space *space,
     struct elf_load_result *out
 )
@@ -308,7 +311,7 @@ int elf_load_image(
     if (loaded_segments == 0) { return -ENOEXEC; }
 
     uint64_t user_rsp = 0;
-    int rc = build_initial_user_stack(space, exec_path, argv, argc, ehdr, phdr_vaddr, &user_rsp);
+    int rc = build_initial_user_stack(space, exec_path, argv, argc, envp, envc, ehdr, phdr_vaddr, &user_rsp);
     if (rc < 0) { return rc; }
 
     out->entry_rip = ehdr->e_entry;
@@ -322,6 +325,8 @@ int elf_load_from_vfs(
     const char *path,
     const char *const *argv,
     size_t argc,
+    const char *const *envp,
+    size_t envc,
     struct vmm_address_space *space,
     struct elf_load_result *out
 )
@@ -359,7 +364,7 @@ int elf_load_from_vfs(
 
     if (total_read != (size_t)st.st_size) { kfree(image); return -EIO; }
 
-    rc = elf_load_image(image, total_read, normalized, argv, argc, space, out);
+    rc = elf_load_image(image, total_read, normalized, argv, argc, envp, envc, space, out);
     kfree(image);
     return rc;
 }
