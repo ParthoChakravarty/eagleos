@@ -42,7 +42,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.13.0-13.1"
+#define EAGLEOS_VERSION "0.13.0-13.2"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -345,12 +345,18 @@ void kmain(void)
         }
     }
 
+    bool usb_hid_ready = false;
     if (boot_disable_xhci) {
         boot_log("[INFO] USB xHCI probe skipped (noxhci).\n");
     } else if (memory_ready && heap_ready) {
         boot_log("[..] Probing USB 3.0 xHCI host controller...\n");
         if (xhci_init(boot_verbose)) {
             boot_log("[OK] USB xHCI controller online (run 'usb' to inspect devices).\n");
+            size_t hid_cnt = usb_hid_init(boot_verbose);
+            if (hid_cnt > 0U) {
+                usb_hid_ready = true;
+                boot_log("[OK] USB HID keyboard/mouse driver online (Interrupt-IN).\n");
+            }
         }
     }
 
@@ -373,6 +379,7 @@ void kmain(void)
         if (init_pid > 0) {
             net_start_rx_thread();
             if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
+            if (usb_hid_ready) { (void)usb_hid_start_thread(); }
             boot_log("[OK] Launched Ring 3 ");
             boot_log(pid1_path);
             boot_log(".\n");

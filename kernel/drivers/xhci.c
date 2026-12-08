@@ -9,6 +9,7 @@
 #include <eagleos/errno.h>
 #include <eagleos/pci.h>
 #include <eagleos/pmm.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/string.h>
 #include <eagleos/vmm.h>
@@ -61,6 +62,7 @@
 #define XHCI_IR_ERDP         0x18U
 
 /* TRB Types */
+#define TRB_TYPE_NORMAL         1U
 #define TRB_TYPE_SETUP          2U
 #define TRB_TYPE_DATA           3U
 #define TRB_TYPE_STATUS         4U
@@ -81,6 +83,7 @@
 
 #define TRB_CYCLE               (1U << 0)
 #define TRB_LINK_TC             (1U << 1)
+#define TRB_ISP                 (1U << 2)
 #define TRB_IOC                 (1U << 5)
 #define TRB_IDT                 (1U << 6)
 #define TRB_DIR_IN              (1U << 16)
@@ -99,11 +102,31 @@ struct xhci_erst_entry {
     uint32_t reserved;
 } __attribute__((packed));
 
+#define XHCI_MAX_INT_PIPES 8U
+#define XHCI_INT_RING_TRBS 32U
+
+struct xhci_int_pipe {
+    bool     active;
+    uint8_t  slot_id;
+    uint8_t  dci;
+    uint16_t max_packet;
+    struct xhci_trb *ring;
+    uint64_t ring_phys;
+    uint32_t enq;
+    uint8_t  pcs;
+    uint8_t *buf;
+    uint64_t buf_phys;
+    xhci_int_cb_t cb;
+    void    *ctx;
+};
+
 struct xhci_slot_state {
     bool     active;
     uint8_t  slot_id;
     uint8_t  port_id;
     uint8_t  speed;
+    uint8_t  configured_val;
+    uint8_t  max_dci;
     void    *dev_ctx_virt;
     uint64_t dev_ctx_phys;
     struct xhci_trb *ep0_ring;
@@ -144,6 +167,8 @@ struct xhci_state {
 
     uint8_t  port_proto[XHCI_MAX_PORTS + 1U]; /* 2 or 3 */
     struct xhci_slot_state slots[XHCI_MAX_SLOTS + 1U];
+    struct xhci_int_pipe int_pipes[XHCI_MAX_INT_PIPES];
+    volatile uint32_t busy;
     struct usb_device_info devices[USB_MAX_DEVICES];
     size_t   device_count;
 };
@@ -231,6 +256,82 @@ static void pci_wake_d0(const struct pci_device *dev)
     }
 }
 
+
+static uint32_t *ctx_ptr(void *base, size_t index);
+
+static void xhci_lock(void)
+{
+    while (__atomic_exchange_n(&g_xhci.busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        if (sched_is_initialized()) { sched_yield(); }
+        else { __asm__ volatile ("pause" ::: "memory"); }
+    }
+}
+
+static void xhci_unlock(void)
+{
+    __atomic_store_n(&g_xhci.busy, 0U, __ATOMIC_RELEASE);
+}
+
+static void xhci_queue_int_trb_locked(struct xhci_int_pipe *p)
+{
+    if (p->enq >= XHCI_INT_RING_TRBS - 1U) {
+        struct xhci_trb *link = &p->ring[XHCI_INT_RING_TRBS - 1U];
+        link->param = p->ring_phys;
+        link->status = 0U;
+        link->control = TRB_TYPE(TRB_TYPE_LINK) | TRB_LINK_TC | (uint32_t)p->pcs;
+        __asm__ volatile ("sfence" ::: "memory");
+        p->enq = 0U;
+        p->pcs ^= 1U;
+    }
+
+    uint32_t len = (p->max_packet > 64U) ? 64U : (uint32_t)p->max_packet;
+    if (len == 0U) { len = 8U; }
+    memset(p->buf, 0, len);
+
+    struct xhci_trb *trb = &p->ring[p->enq++];
+    trb->param = p->buf_phys;
+    trb->status = len;
+    __asm__ volatile ("sfence" ::: "memory");
+    trb->control = TRB_TYPE(TRB_TYPE_NORMAL) | TRB_ISP | TRB_IOC | (uint32_t)p->pcs;
+    __asm__ volatile ("sfence" ::: "memory");
+
+    g_xhci.db[p->slot_id] = (uint32_t)p->dci;
+}
+
+static void xhci_dispatch_int_ev_locked(const struct xhci_trb *ev)
+{
+    uint8_t slot = (uint8_t)((ev->control >> 24) & 0xFFU);
+    uint8_t dci  = (uint8_t)((ev->control >> 16) & 0x1FU);
+    uint8_t cc   = (uint8_t)((ev->status >> 24) & 0xFFU);
+    uint32_t res = ev->status & 0xFFFFFFU;
+
+    for (size_t i = 0U; i < XHCI_MAX_INT_PIPES; i++) {
+        struct xhci_int_pipe *p = &g_xhci.int_pipes[i];
+        if (!p->active || p->slot_id != slot || p->dci != dci) { continue; }
+
+        g_xhci.info.xfer_completed++;
+        uint32_t req_len = (p->max_packet > 64U) ? 64U : (uint32_t)p->max_packet;
+        if (req_len == 0U) { req_len = 8U; }
+        uint32_t got = (req_len > res) ? (req_len - res) : 0U;
+
+        uint8_t copy[64];
+        bool ok = (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) && got > 0U;
+        if (ok) {
+            __asm__ volatile ("lfence" ::: "memory");
+            if (got > sizeof(copy)) { got = sizeof(copy); }
+            memcpy(copy, p->buf, got);
+        }
+
+        /* Re-arm next Interrupt-IN TRB immediately before invoking callback */
+        xhci_queue_int_trb_locked(p);
+
+        if (ok && p->cb != NULL) {
+            p->cb(slot, dci, copy, got, p->ctx);
+        }
+        return;
+    }
+}
+
 /* ---- Event Ring Polling ---- */
 static bool xhci_pop_event(struct xhci_trb *out)
 {
@@ -278,12 +379,16 @@ static bool xhci_wait_event(uint32_t want_type, uint8_t want_slot, uint64_t want
                     }
                 } else if (want_type == TRB_TYPE_TRANSFER_EV) {
                     uint8_t ev_slot = (uint8_t)((ev.control >> 24) & 0xFFU);
-                    if (want_slot == 0U || ev_slot == want_slot) {
+                    uint8_t ev_dci  = (uint8_t)((ev.control >> 16) & 0x1FU);
+                    if (ev_dci == 1U && (want_slot == 0U || ev_slot == want_slot)) {
                         g_xhci.info.xfer_completed++;
                         if (out != NULL) { *out = ev; }
                         return true;
                     }
+                    xhci_dispatch_int_ev_locked(&ev);
                 }
+            } else if (etype == TRB_TYPE_TRANSFER_EV) {
+                xhci_dispatch_int_ev_locked(&ev);
             }
         }
         xhci_delay_us(50U);
@@ -351,8 +456,8 @@ static void xhci_ep0_push(struct xhci_slot_state *st, uint64_t param, uint32_t s
     trb->control = (control & ~TRB_CYCLE) | (uint32_t)st->ep0_pcs;
 }
 
-int xhci_control_xfer(uint8_t slot_id, const struct usb_setup_packet *setup,
-                      void *data, uint16_t length)
+static int xhci_control_xfer_locked(uint8_t slot_id, const struct usb_setup_packet *setup,
+                                    void *data, uint16_t length)
 {
     if (!g_xhci.info.online || setup == NULL || slot_id == 0U || slot_id > g_xhci.info.max_slots) {
         return -EINVAL;
@@ -409,6 +514,169 @@ int xhci_control_xfer(uint8_t slot_id, const struct usb_setup_packet *setup,
         memcpy(data, g_xhci.dma_buf_virt, length);
     }
     return (int)xferred;
+}
+
+int xhci_control_xfer(uint8_t slot_id, const struct usb_setup_packet *setup,
+                      void *data, uint16_t length)
+{
+    xhci_lock();
+    int rc = xhci_control_xfer_locked(slot_id, setup, data, length);
+    xhci_unlock();
+    return rc;
+}
+
+int xhci_set_configuration(uint8_t slot_id, uint8_t config_value)
+{
+    if (!g_xhci.info.online || slot_id == 0U || slot_id > g_xhci.info.max_slots) {
+        return -EINVAL;
+    }
+    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
+    if (!st->active) { return -ENODEV; }
+    if (config_value == 0U) { config_value = 1U; }
+    if (st->configured_val == config_value) { return 0; }
+
+    struct usb_setup_packet req;
+    req.bmRequestType = 0x00U;
+    req.bRequest = 9U; /* SET_CONFIGURATION */
+    req.wValue = config_value;
+    req.wIndex = 0U;
+    req.wLength = 0U;
+
+    int rc = xhci_control_xfer(slot_id, &req, NULL, 0U);
+    if (rc >= 0) { st->configured_val = config_value; return 0; }
+    return rc;
+}
+
+static uint8_t compute_xhci_int_interval(uint8_t speed, uint8_t b_interval)
+{
+    if (speed == USB_SPEED_FULL || speed == USB_SPEED_LOW) {
+        /* USB bInterval is in 1 ms frames (1..255); xHCI Interval is 125us * 2^val -> val in [3..10] */
+        uint32_t ms = (b_interval == 0U) ? 8U : (uint32_t)b_interval;
+        uint8_t exp = 3U; /* 1 ms */
+        uint32_t cur = 1U;
+        while (exp < 10U && (cur * 2U) <= ms) {
+            cur *= 2U;
+            exp++;
+        }
+        return exp;
+    }
+    /* High/SuperSpeed: bInterval is 1..16 -> xHCI Interval = bInterval - 1 */
+    if (b_interval <= 1U) { return 0U; }
+    if (b_interval > 16U) { return 15U; }
+    return (uint8_t)(b_interval - 1U);
+}
+
+int xhci_open_int_in(uint8_t slot_id, uint8_t ep_addr, uint16_t max_packet,
+                     uint8_t interval, xhci_int_cb_t cb, void *ctx)
+{
+    if (!g_xhci.info.online || slot_id == 0U || slot_id > g_xhci.info.max_slots || cb == NULL) {
+        return -EINVAL;
+    }
+    if ((ep_addr & 0x80U) == 0U) { return -EINVAL; }
+    uint8_t ep_num = ep_addr & 0x0FU;
+    if (ep_num == 0U || ep_num > 15U) { return -EINVAL; }
+    uint8_t dci = (uint8_t)(ep_num * 2U + 1U);
+
+    xhci_lock();
+    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
+    if (!st->active) { xhci_unlock(); return -ENODEV; }
+
+    int p_idx = -1;
+    for (size_t i = 0U; i < XHCI_MAX_INT_PIPES; i++) {
+        if (!g_xhci.int_pipes[i].active) { p_idx = (int)i; break; }
+    }
+    if (p_idx < 0) { xhci_unlock(); return -ENOMEM; }
+
+    struct xhci_trb *ring = (struct xhci_trb *)pmm_alloc_page();
+    uint8_t *buf = (uint8_t *)pmm_alloc_page();
+    if (ring == NULL || buf == NULL) {
+        if (ring != NULL) { (void)pmm_free_page(ring); }
+        if (buf != NULL)  { (void)pmm_free_page(buf); }
+        xhci_unlock();
+        return -ENOMEM;
+    }
+
+    uint64_t ring_phys = pmm_virt_to_phys(ring);
+    uint64_t buf_phys  = pmm_virt_to_phys(buf);
+    if (max_packet == 0U) { max_packet = 8U; }
+    if (max_packet > 64U) { max_packet = 64U; }
+
+    /* Build Input Context for Configure Endpoint command */
+    memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
+    uint32_t *icc  = ctx_ptr(g_xhci.input_ctx_virt, 0U);
+    uint32_t *sctx = ctx_ptr(g_xhci.input_ctx_virt, 1U);
+    uint32_t *epc  = ctx_ptr(g_xhci.input_ctx_virt, 1U + (size_t)dci);
+
+    /* Copy existing Slot Context from Output Device Context and raise Context Entries */
+    memcpy(sctx, st->dev_ctx_virt, g_xhci.info.context_size);
+    uint8_t new_max_dci = (dci > st->max_dci) ? dci : st->max_dci;
+    sctx[0] = (sctx[0] & ~(0x1FU << 27)) | ((uint32_t)new_max_dci << 27);
+
+    icc[1] = (1U << 0) | (1U << dci); /* Add Slot Context + Interrupt-IN Endpoint Context */
+
+    uint8_t xhci_iv = compute_xhci_int_interval(st->speed, interval);
+    epc[0] = ((uint32_t)xhci_iv << 16);
+    epc[1] = (3U << 1) | (7U << 3) | ((uint32_t)max_packet << 16); /* CErr=3, EPType=7 (Int IN) */
+    epc[2] = (uint32_t)((ring_phys & 0xFFFFFFFFULL) | 1ULL);       /* DCS = 1 */
+    epc[3] = (uint32_t)(ring_phys >> 32);
+    epc[4] = (uint32_t)max_packet | ((uint32_t)max_packet << 16);  /* AvgTRBLen + MaxESITLo */
+
+    __asm__ volatile ("sfence" ::: "memory");
+    uint8_t cc = 0U;
+    bool ok = xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
+                           TRB_TYPE(TRB_TYPE_CONFIG_EP) | ((uint32_t)slot_id << 24),
+                           NULL, &cc);
+    if (!ok) {
+        (void)pmm_free_page(ring);
+        (void)pmm_free_page(buf);
+        xhci_unlock();
+        return -EIO;
+    }
+
+    st->max_dci = new_max_dci;
+    struct xhci_int_pipe *p = &g_xhci.int_pipes[p_idx];
+    memset(p, 0, sizeof(*p));
+    p->active     = true;
+    p->slot_id    = slot_id;
+    p->dci        = dci;
+    p->max_packet = max_packet;
+    p->ring       = ring;
+    p->ring_phys  = ring_phys;
+    p->enq        = 0U;
+    p->pcs        = 1U;
+    p->buf        = buf;
+    p->buf_phys   = buf_phys;
+    p->cb         = cb;
+    p->ctx        = ctx;
+
+    /* Arm the first Interrupt-IN transfer TRB immediately */
+    xhci_queue_int_trb_locked(p);
+
+    xhci_unlock();
+    return (int)dci;
+}
+
+size_t xhci_poll_events(void)
+{
+    if (!g_xhci.info.online) { return 0U; }
+    /* Lock-free fast-path: single cached RAM read when Event Ring is idle! */
+    volatile struct xhci_trb *ev = &g_xhci.ev_ring[g_xhci.ev_deq];
+    __asm__ volatile ("lfence" ::: "memory");
+    if ((ev->control & TRB_CYCLE) != (uint32_t)g_xhci.ev_ccs) {
+        return 0U;
+    }
+
+    xhci_lock();
+    size_t handled = 0U;
+    struct xhci_trb item;
+    while (handled < 32U && xhci_pop_event(&item)) {
+        if (TRB_GET_TYPE(item.control) == TRB_TYPE_TRANSFER_EV) {
+            xhci_dispatch_int_ev_locked(&item);
+        }
+        handled++;
+    }
+    xhci_unlock();
+    return handled;
 }
 
 /* ---- Context Helpers (dynamically handles 32-byte and 64-byte contexts!) ---- */
@@ -564,6 +832,7 @@ static bool xhci_enumerate_port(uint8_t port_id)
     st->ep0_ring_phys = ep0_phys;
     st->ep0_enq = 0U;
     st->ep0_pcs = 1U;
+    st->max_dci = 1U;
 
     /* 2. Build Input Context & Address Device */
     memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);

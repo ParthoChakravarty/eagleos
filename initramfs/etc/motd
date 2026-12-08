@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.13.0-13.1!
-USB 3.0 xHCI host controller & enumeration, IOAPIC I2C-HID touchpad, Intellihide Dock, & macOS-style eagledm!
+Welcome to EagleOS v0.13.0-13.2!
+USB 3.0 xHCI + USB HID Keyboard/Mouse (Interrupt-IN), IOAPIC I2C-HID touchpad, & clean macOS-style eagledm!
 Try: usb, i2c, mem, abitest, eagledm --demo, shutdown!

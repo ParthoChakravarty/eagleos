@@ -39,7 +39,7 @@
 #define DOCK_MARGIN_B   10
 #define DOCK_ICON_SZ    40
 #define DOCK_SLOT_W     52
-#define SHADOW_PAD      14
+#define SHADOW_PAD      2
 #define RESIZE_BORDER   6
 #define RESIZE_CORNER   13
 #define MIN_WIN_W       260
@@ -1065,12 +1065,7 @@ static void blit_window(int slot, bool is_focused)
     struct ui_surface *s = &g_dm.back_surf;
     int rad = w->maximized ? 0 : WIN_RADIUS;
 
-    if (!w->maximized) {
-        uint32_t sa = is_focused ? 75U : 42U;
-        ui_fill_rect_alpha(s, w->x + 6, w->y + total_h, total_w - 2, 6, 0x000000U, sa);
-        ui_fill_rect_alpha(s, w->x + total_w, w->y + 8, 6, total_h - 2, 0x000000U, sa);
-        ui_fill_rect_alpha(s, w->x - 3, w->y + 8, 3, total_h - 6, 0x000000U, sa / 2U);
-    }
+    /* Clean border-only chrome (blurred shadows deferred to visual polish phase) */
 
     uint32_t tb_bg = is_focused ? 0x1D2432U : 0x181E2AU;
     if (rad > 0) {
@@ -1172,7 +1167,6 @@ static void draw_sys_menu_dropdown(void)
     }
 
     struct ui_surface *s = &g_dm.back_surf;
-    ui_fill_rounded_rect_alpha(s, mx + 2, my + 4, mw, mh, 9, 0x000000U, 100U);
     ui_fill_rounded_rect_alpha(s, mx, my, mw, mh, 8, 0x161D2BU, 232U);
     ui_draw_rounded_outline(s, mx, my, mw, mh, 8, 0xFFFFFFU, 40U);
 
@@ -1257,7 +1251,6 @@ static void draw_dock(void)
     }
 
     struct ui_surface *s = &g_dm.back_surf;
-    ui_fill_rounded_rect_alpha(s, dx + 2, dy + 4, dw, DOCK_H, 16, 0x000000U, 95U);
     ui_fill_rounded_rect_alpha(s, dx, dy, dw, DOCK_H, 16, 0x161D2CU, 206U);
     ui_draw_rounded_outline(s, dx, dy, dw, DOCK_H, 16, 0xFFFFFFU, 44U);
 

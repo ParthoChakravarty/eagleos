@@ -340,6 +340,27 @@ bool keyboard_init(void)
     return true;
 }
 
+
+void keyboard_inject_scancode(uint16_t scancode, bool pressed)
+{
+    uint8_t key = (uint8_t)(scancode & 0x7FU);
+    if (key == 0U) { return; }
+    bool is_ext = (scancode & 0x100U) != 0U;
+    uint8_t byte = (uint8_t)(key | (pressed ? 0x00U : 0x80U));
+
+    uint64_t flags = spinlock_irq_save(&ps2_lock);
+    bool got = false;
+    if (is_ext) {
+        (void)process_scancode(0xE0U);
+        got = process_scancode(byte);
+    } else {
+        extended_code = false;
+        got = process_scancode(byte);
+    }
+    spinlock_irq_restore(&ps2_lock, flags);
+    if (got) { sched_wake_console(); }
+}
+
 void keyboard_handle_irq(void)
 {
     (void)ps2_drain_shared();

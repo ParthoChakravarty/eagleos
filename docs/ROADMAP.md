@@ -149,10 +149,15 @@ open-source software compiles cleanly for EagleOS.
   - Upgraded **`eagledm`** with unified glitch-free traffic-light hover hit-testing, **8-way live window resizing** (all 4 edges + all 4 corners) with dedicated 16×16 resize cursor sprites (`↔`, `↕`, `↖↘`, `↗↙`), full-height Maximize, and an **Ubuntu-style Intellihide Dock** that hides when windows maximize or overlap and reveals when touching the bottom edge.
   - Refined **`kernel/drivers/touchpad.c`** with a fixed-point velocity acceleration curve (`1.0×` -> `2.25×`), 16-unit touchdown anchor deadzone, tap-to-click, double-tap-and-drag, and `ui_win_poll()` button-edge preservation in `libeagleui.so`.
 
-- **v0.13.0-13.1 (Current — Phase 13.1: USB 3.0 xHCI Core Controller & Device Enumeration)**:
+- **v0.13.0-13.1 (Phase 13.1: USB 3.0 xHCI Core Controller & Device Enumeration)**:
   - Implemented the xHCI host controller driver (`include/eagleos/usb.h`, `kernel/drivers/xhci.c`) supporting PCI `0C:03:30` controllers (both `qemu-xhci` 32-byte contexts and Intel Sunrise Point-LP `8086:9d2f` 64-byte contexts).
   - Added `USBLEGSUP` BIOS→OS ownership handoff + SMI clearing, `Supported Protocol` (`ExtCap 0x02`) USB 2.0/3.0 port classification, `HCSPARAMS2` Scratchpad Buffer Array allocation, DCBAA/Command/Event rings, `NOOP` ring verification, Root Hub port reset, `Enable Slot` → `Address Device` → `GET_DESCRIPTOR` (Device, Configuration, Interface, Endpoint, UTF-16LE String) enumeration, and `Evaluate Context` EP0 max-packet update.
   - Added **`usb` / `lsusb`** shell diagnostic command (`SYSCTL_USBINFO`, works inside `Terminal.app`), **`noxhci`** Limine safe-boot entry, and **`make run-xhci`** QEMU test target (USB Keyboard + USB Mouse + USB Mass Storage).
+
+- **v0.13.0-13.2 (Current — Phase 13.2: USB HID Boot Keyboard & Mouse + Clean Chrome)**:
+  - Extended `kernel/drivers/xhci.c` with `xhci_set_configuration()`, `xhci_open_int_in()` (`Configure Endpoint` + Interrupt-IN Normal TRB ring + lock-free cached Event Ring polling), and atomic controller serialization.
+  - Implemented **`kernel/drivers/usb_hid.c`**: binds USB HID Boot Keyboards and Mice (`SET_CONFIGURATION`, `SET_PROTOCOL(Boot)`, `SET_IDLE(0)`), decodes USB Usage Page `0x07` keys + modifiers via `keyboard_inject_scancode()` into both console TTY and `/dev/input/kbd0`, and feeds relative mouse/wheel packets via `mouse_push_event()` into `/dev/input/mouse0`.
+  - Merged requested fixes: removed flat perimeter shadows from `eagledm.c` for crisp rounded window chrome, and fixed 64-bit `BAR0` printing + HID telemetry in `usb`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

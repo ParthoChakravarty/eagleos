@@ -125,4 +125,36 @@ bool xhci_get_device(size_t index, struct usb_device_info *out);
 int xhci_control_xfer(uint8_t slot_id, const struct usb_setup_packet *setup,
                       void *data, uint16_t length);
 
+
+/* Interrupt-IN endpoint callback invoked when xHCI completes a Normal TRB */
+typedef void (*xhci_int_cb_t)(uint8_t slot_id, uint8_t dci,
+                              const uint8_t *data, size_t len, void *ctx);
+
+/* Set active USB configuration (SET_CONFIGURATION on EP0) */
+int xhci_set_configuration(uint8_t slot_id, uint8_t config_value);
+
+/* Configure an Interrupt-IN endpoint and register its report callback.
+ * Returns DCI (3..31) on success, or negative errno on failure. */
+int xhci_open_int_in(uint8_t slot_id, uint8_t ep_addr, uint16_t max_packet,
+                     uint8_t interval, xhci_int_cb_t cb, void *ctx);
+
+/* Drain pending xHCI Event Ring entries and dispatch Interrupt-IN callbacks. */
+size_t xhci_poll_events(void);
+
+/* USB HID Boot Keyboard & Mouse Driver (Phase 13.2) */
+struct usb_hid_summary {
+    uint8_t  kbd_count;
+    uint8_t  mouse_count;
+    uint64_t kbd_reports;
+    uint64_t mouse_reports;
+};
+
+size_t usb_hid_init(bool verbose);
+bool   usb_hid_start_thread(void);
+void   usb_hid_get_summary(struct usb_hid_summary *out);
+
+/* Pure report decoders (exposed for kernel unit testing) */
+void usb_hid_decode_boot_kbd(const uint8_t report[8], uint8_t prev_report[8]);
+void usb_hid_decode_boot_mouse(const uint8_t *report, size_t len, uint8_t *prev_buttons);
+
 #endif

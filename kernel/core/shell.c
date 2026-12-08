@@ -32,7 +32,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.13.0-13.1"
+#define VERSION_STRING "0.13.0-13.2"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -833,7 +833,7 @@ static void diag_usb(void)
     out_write("  ");
     write_hex_pad(ci.vendor_id, 4); out_putc(':');
     write_hex_pad(ci.device_id, 4);
-    out_write("  BAR0=0x"); write_hex_pad(ci.bar0_phys, 8);
+    out_write("  BAR0="); write_hex64(ci.bar0_phys);
     out_write("  xHCI v");
     write_hex_pad(ci.hci_version >> 8, 1); out_putc('.');
     write_hex_pad(ci.hci_version & 0xFFU, 2);
@@ -848,6 +848,12 @@ static void diag_usb(void)
     out_write("  cmds="); write_u64(ci.cmd_completed);
     out_write("  xfers="); write_u64(ci.xfer_completed);
     out_putc('\n');
+
+    struct usb_hid_summary hs;
+    usb_hid_get_summary(&hs);
+    out_write("  HID: kbd="); write_u64(hs.kbd_count);
+    out_write(" ("); write_u64(hs.kbd_reports); out_write(" rpts)  mouse="); write_u64(hs.mouse_count);
+    out_write(" ("); write_u64(hs.mouse_reports); out_write(" rpts)\n");
 
     size_t ndev = xhci_device_count();
     out_write("Enumerated USB devices: ");
