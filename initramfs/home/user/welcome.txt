@@ -1,2 +1,2 @@
 Hello, user!
-Your home directory lives in RAMFS until disk storage (VirtIO-blk + ext2) arrives in v0.6.0.
+EagleOS v0.5.0 is running standalone Ring 3 programs on your x86-64 CPU.

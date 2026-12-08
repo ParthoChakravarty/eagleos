@@ -1,0 +1,56 @@
+#ifndef EAGLEOS_USER_H
+#define EAGLEOS_USER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <eagleos/errno.h>
+#include <eagleos/syscall.h>
+
+extern const char *__eagleos_execfn;
+
+__attribute__((noreturn)) void sys_exit(int status);
+int64_t sys_read(int fd, void *buf, size_t count);
+int64_t sys_write(int fd, const void *buf, size_t count);
+int sys_open(const char *path, uint32_t flags, uint32_t mode);
+int sys_close(int fd);
+int64_t sys_lseek(int fd, int64_t offset, int whence);
+int sys_stat(const char *path, struct eagleos_stat *out);
+int sys_readdir(const char *path, size_t index, struct eagleos_dirent *out);
+int sys_mkdir(const char *path, uint32_t mode);
+int sys_unlink(const char *path);
+int sys_rmdir(const char *path);
+int64_t sys_getcwd(char *buf, size_t size);
+int sys_chdir(const char *path);
+int sys_getpid(void);
+int sys_sleep_ms(uint64_t ms);
+int sys_spawn(const char *path, const char *const *argv);
+int sys_waitpid(int pid, int *status_out);
+uint64_t sys_uptime_ms(void);
+int sys_dup(int oldfd);
+int sys_dup2(int oldfd, int newfd);
+int64_t sys_sysctl(uint32_t cmd);
+
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int value, size_t n);
+int memcmp(const void *left, const void *right, size_t n);
+size_t strlen(const char *s);
+int strcmp(const char *left, const char *right);
+int strncmp(const char *left, const char *right, size_t n);
+size_t strlcpy(char *dst, const char *src, size_t size);
+const char *strchr(const char *s, int c);
+
+void putc_fd(int fd, char c);
+void write_str_fd(int fd, const char *s);
+void print(const char *s);
+void println(const char *s);
+void print_u64(uint64_t value);
+void print_i64(int64_t value);
+void print_octal_mode(uint32_t mode);
+const char *strerror_code(int err);
+void print_err(const char *prog, const char *target, int rc);
+uint64_t parse_u64_str(const char *s, bool *ok_out);
+
+#endif

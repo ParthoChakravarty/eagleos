@@ -1,0 +1,44 @@
+#ifndef EAGLEOS_ELF_H
+#define EAGLEOS_ELF_H
+
+#include <eagleos/vmm.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define ELF_MAX_ARGS         16U
+#define ELF_USER_STACK_TOP   0x00007FFFFFF00000ULL
+#define ELF_USER_STACK_PAGES 8U
+
+#define AT_NULL   0ULL
+#define AT_PHENT  4ULL
+#define AT_PHNUM  5ULL
+#define AT_PAGESZ 6ULL
+#define AT_ENTRY  9ULL
+#define AT_EXECFN 31ULL
+
+struct elf_load_result {
+    uint64_t entry_rip;
+    uint64_t user_rsp;
+};
+
+int elf_load_image(
+    const uint8_t *image,
+    size_t image_size,
+    const char *exec_path,
+    const char *const *argv,
+    size_t argc,
+    struct vmm_address_space *space,
+    struct elf_load_result *out
+);
+
+int elf_load_from_vfs(
+    const char *cwd,
+    const char *path,
+    const char *const *argv,
+    size_t argc,
+    struct vmm_address_space *space,
+    struct elf_load_result *out
+);
+
+#endif

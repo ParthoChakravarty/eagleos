@@ -1,0 +1,79 @@
+#include <eagleos_user.h>
+
+static void print_entry_long(const struct eagleos_dirent *ent)
+{
+    putc_fd(1, ent->type == EAGLEOS_TYPE_DIR ? 'd' : '-');
+    putc_fd(1, ' ');
+    print_octal_mode(ent->mode);
+    putc_fd(1, ' ');
+    print_u64(ent->size);
+    print(ent->type == EAGLEOS_TYPE_DIR ? " items  " : " B      ");
+    print(ent->name);
+    if (ent->type == EAGLEOS_TYPE_DIR && strcmp(ent->name, ".") != 0 && strcmp(ent->name, "..") != 0) {
+        putc_fd(1, '/');
+    }
+    putc_fd(1, '\n');
+}
+
+static int list_path(const char *path, bool show_all, bool long_fmt)
+{
+    struct eagleos_stat st;
+    int rc = sys_stat(path, &st);
+    if (rc < 0) { print_err("ls", path, rc); return 1; }
+    if (st.st_type != EAGLEOS_TYPE_DIR) {
+        if (long_fmt) { print("- "); print_octal_mode(st.st_mode); putc_fd(1, ' '); print_u64(st.st_size); print(" B  "); }
+        println(path);
+        return 0;
+    }
+
+    struct eagleos_dirent ent;
+    bool printed_any = false;
+    for (size_t idx = 0;; idx++) {
+        rc = sys_readdir(path, idx, &ent);
+        if (rc < 0) { break; }
+        if (!show_all && ent.name[0] == '.') { continue; }
+        if (long_fmt) {
+            print_entry_long(&ent);
+        } else {
+            if (printed_any) { print("  "); }
+            print(ent.name);
+            if (ent.type == EAGLEOS_TYPE_DIR && strcmp(ent.name, ".") != 0 && strcmp(ent.name, "..") != 0) {
+                putc_fd(1, '/');
+            }
+            printed_any = true;
+        }
+    }
+    if (!long_fmt && printed_any) { putc_fd(1, '\n'); }
+    return 0;
+}
+
+int main(int argc, char **argv, char **envp)
+{
+    (void)envp;
+    bool show_all = false, long_fmt = false;
+    int path_count = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            for (size_t j = 1U; argv[i][j] != '\0'; j++) {
+                if (argv[i][j] == 'a') { show_all = true; }
+                else if (argv[i][j] == 'l') { long_fmt = true; }
+                else {
+                    write_str_fd(2, "ls: unknown option -"); putc_fd(2, argv[i][j]); putc_fd(2, '\n');
+                    return 1;
+                }
+            }
+        } else {
+            path_count++;
+        }
+    }
+
+    if (path_count == 0) { return list_path(".", show_all, long_fmt); }
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') { continue; }
+        if (path_count > 1) { print(argv[i]); println(":"); }
+        if (list_path(argv[i], show_all, long_fmt) != 0) { status = 1; }
+    }
+    return status;
+}

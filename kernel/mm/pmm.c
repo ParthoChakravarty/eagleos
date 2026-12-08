@@ -4,6 +4,8 @@
 
 #include <stddef.h>
 
+#define PMM_MAX_PHYS_LIMIT (512ULL * 1024ULL * 1024ULL * 1024ULL)
+
 struct free_page {
     struct free_page *next;
 };
@@ -15,11 +17,35 @@ static struct pmm_memmap_summary memmap_summary;
 static uint64_t direct_map_offset;
 static uint64_t total_pages;
 static uint64_t available_pages;
+
+static uint8_t *free_bitmap;
+static uint64_t bitmap_page_count;
+static uint64_t bitmap_phys_start;
+static uint64_t bitmap_phys_end;
 static bool initialized;
+
+static inline bool bitmap_test(uint64_t page_index)
+{
+    return (free_bitmap[page_index >> 3] & (uint8_t)(1U << (page_index & 7U))) != 0U;
+}
+
+static inline void bitmap_set(uint64_t page_index)
+{
+    free_bitmap[page_index >> 3] |= (uint8_t)(1U << (page_index & 7U));
+}
+
+static inline void bitmap_clear(uint64_t page_index)
+{
+    free_bitmap[page_index >> 3] &= (uint8_t)~(1U << (page_index & 7U));
+}
 
 static bool is_usable_physical_page(uint64_t address)
 {
     if (active_map == NULL || active_map->entries == NULL) {
+        return false;
+    }
+
+    if (address >= bitmap_phys_start && address < bitmap_phys_end) {
         return false;
     }
 
@@ -52,6 +78,10 @@ bool pmm_init(struct limine_memmap_response *memory_map, uint64_t hhdm_offset)
     direct_map_offset = hhdm_offset;
     total_pages = 0;
     available_pages = 0;
+    free_bitmap = NULL;
+    bitmap_page_count = 0;
+    bitmap_phys_start = 0;
+    bitmap_phys_end = 0;
     initialized = false;
 
     if (memory_map == NULL || memory_map->entries == NULL ||
@@ -61,6 +91,8 @@ bool pmm_init(struct limine_memmap_response *memory_map, uint64_t hhdm_offset)
 
     active_map = memory_map;
     memmap_summary.region_count = memory_map->entry_count;
+
+    uint64_t highest_usable_end = 0;
 
     for (uint64_t i = 0; i < memory_map->entry_count; i++) {
         const struct limine_memmap_entry *entry = memory_map->entries[i];
@@ -101,19 +133,84 @@ bool pmm_init(struct limine_memmap_response *memory_map, uint64_t hhdm_offset)
             continue;
         }
 
-        uint64_t start = entry->base;
-        if (start > UINT64_MAX - (PMM_PAGE_SIZE - 1)) {
+        uint64_t end = (entry->base + entry->length) & ~(PMM_PAGE_SIZE - 1);
+        if (end > PMM_MAX_PHYS_LIMIT) {
+            end = PMM_MAX_PHYS_LIMIT;
+        }
+        if (end > highest_usable_end) {
+            highest_usable_end = end;
+        }
+    }
+
+    if (highest_usable_end < PMM_PAGE_SIZE) {
+        return false;
+    }
+
+    bitmap_page_count = highest_usable_end / PMM_PAGE_SIZE;
+    uint64_t bitmap_bytes = (bitmap_page_count + 7ULL) / 8ULL;
+    uint64_t bitmap_region_bytes =
+        (bitmap_bytes + PMM_PAGE_SIZE - 1ULL) & ~(PMM_PAGE_SIZE - 1ULL);
+
+    for (uint64_t i = 0; i < memory_map->entry_count; i++) {
+        const struct limine_memmap_entry *entry = memory_map->entries[i];
+        if (entry == NULL || entry->type != LIMINE_MEMMAP_USABLE ||
+            entry->length > UINT64_MAX - entry->base) {
             continue;
         }
-        start = (start + PMM_PAGE_SIZE - 1) & ~(PMM_PAGE_SIZE - 1);
 
-        uint64_t end = (entry->base + entry->length) & ~(PMM_PAGE_SIZE - 1);
+        uint64_t start = entry->base;
+        if (start > UINT64_MAX - (PMM_PAGE_SIZE - 1ULL)) {
+            continue;
+        }
+        start = (start + PMM_PAGE_SIZE - 1ULL) & ~(PMM_PAGE_SIZE - 1ULL);
+        uint64_t end = (entry->base + entry->length) & ~(PMM_PAGE_SIZE - 1ULL);
+
+        if (end > start && (end - start) >= bitmap_region_bytes &&
+            start <= UINT64_MAX - direct_map_offset) {
+            bitmap_phys_start = start;
+            bitmap_phys_end = start + bitmap_region_bytes;
+            free_bitmap = (uint8_t *)(uintptr_t)(direct_map_offset + bitmap_phys_start);
+            memset(free_bitmap, 0, (size_t)bitmap_region_bytes);
+            break;
+        }
+    }
+
+    if (free_bitmap == NULL) {
+        return false;
+    }
+
+    for (uint64_t i = 0; i < memory_map->entry_count; i++) {
+        const struct limine_memmap_entry *entry = memory_map->entries[i];
+
+        if (entry == NULL || entry->type != LIMINE_MEMMAP_USABLE ||
+            entry->length > UINT64_MAX - entry->base) {
+            continue;
+        }
+
+        uint64_t start = entry->base;
+        if (start > UINT64_MAX - (PMM_PAGE_SIZE - 1ULL)) {
+            continue;
+        }
+        start = (start + PMM_PAGE_SIZE - 1ULL) & ~(PMM_PAGE_SIZE - 1ULL);
+
+        uint64_t end = (entry->base + entry->length) & ~(PMM_PAGE_SIZE - 1ULL);
+        if (end > highest_usable_end) {
+            end = highest_usable_end;
+        }
         if (end <= start || end - start < PMM_PAGE_SIZE) {
             continue;
         }
 
         for (uint64_t physical = start; physical < end; physical += PMM_PAGE_SIZE) {
+            if (physical >= bitmap_phys_start && physical < bitmap_phys_end) {
+                continue;
+            }
             if (physical > UINT64_MAX - direct_map_offset) {
+                continue;
+            }
+
+            uint64_t page_index = physical / PMM_PAGE_SIZE;
+            if (page_index >= bitmap_page_count || bitmap_test(page_index)) {
                 continue;
             }
 
@@ -121,6 +218,7 @@ bool pmm_init(struct limine_memmap_response *memory_map, uint64_t hhdm_offset)
                 (struct free_page *)(uintptr_t)(direct_map_offset + physical);
             page->next = free_list;
             free_list = page;
+            bitmap_set(page_index);
             total_pages++;
             available_pages++;
         }
@@ -141,6 +239,8 @@ void *pmm_alloc_page(void)
 
     struct free_page *page = free_list;
     free_list = page->next;
+    uint64_t physical = (uint64_t)(uintptr_t)page - direct_map_offset;
+    bitmap_clear(physical / PMM_PAGE_SIZE);
     available_pages--;
 
     spinlock_irq_restore(&pmm_lock, flags);
@@ -161,27 +261,29 @@ bool pmm_free_page(void *address)
     }
 
     uint64_t physical = virtual_address - direct_map_offset;
-    if ((physical & (PMM_PAGE_SIZE - 1)) != 0 ||
+    if ((physical & (PMM_PAGE_SIZE - 1ULL)) != 0 ||
         !is_usable_physical_page(physical)) {
         return false;
     }
 
-    uint64_t flags = spinlock_irq_save(&pmm_lock);
-    struct free_page *page = (struct free_page *)address;
-
-    /* Reject a page that is already on the free list. */
-    for (struct free_page *current = free_list;
-         current != NULL;
-         current = current->next) {
-        if (current == page) {
-            spinlock_irq_restore(&pmm_lock, flags);
-            return false;
-        }
+    uint64_t page_index = physical / PMM_PAGE_SIZE;
+    if (page_index >= bitmap_page_count) {
+        return false;
     }
 
+    uint64_t flags = spinlock_irq_save(&pmm_lock);
+
+    if (bitmap_test(page_index)) {
+        spinlock_irq_restore(&pmm_lock, flags);
+        return false;
+    }
+
+    struct free_page *page = (struct free_page *)address;
     page->next = free_list;
     free_list = page;
+    bitmap_set(page_index);
     available_pages++;
+
     spinlock_irq_restore(&pmm_lock, flags);
     return true;
 }

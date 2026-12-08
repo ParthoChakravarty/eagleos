@@ -1,15 +1,19 @@
 CC         ?= gcc
+AR         ?= ar
 HOSTCC     ?= cc
 QEMU       ?= qemu-system-x86_64
 TAR        ?= tar
 BUILD_TYPE ?= debug
 
-BUILD     := build
-KERNEL    := $(BUILD)/kernel.elf
-INITRAMFS := $(BUILD)/initramfs.tar
-ESP       := $(BUILD)/esp
-ISO_ROOT  := $(BUILD)/iso-root
-ISO       := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c).iso
+BUILD          := build
+KERNEL         := $(BUILD)/kernel.elf
+USER_BUILD     := $(BUILD)/userland
+USER_LIB       := $(USER_BUILD)/libeagle.a
+INITRAMFS_ROOT := $(BUILD)/initramfs-root
+INITRAMFS      := $(BUILD)/initramfs.tar
+ESP            := $(BUILD)/esp
+ISO_ROOT       := $(BUILD)/iso-root
+ISO            := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c).iso
 
 OVMF_CODE ?= $(shell for p in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do test -f "$$p" && { echo "$$p"; break; }; done)
 
@@ -23,6 +27,7 @@ SOURCES := \
     kernel/drivers/pic.c \
     kernel/drivers/serial.c \
     kernel/core/console.c \
+    kernel/core/elf.c \
     kernel/core/exception.c \
     kernel/core/irq.c \
     kernel/core/panic.c \
@@ -36,6 +41,7 @@ SOURCES := \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \
     kernel/sched/sched.c \
+    kernel/syscall/syscall.c \
     kernel/time/timer.c \
     kernel/arch/x86_64/gdt.c \
     kernel/arch/x86_64/idt.c
@@ -44,15 +50,29 @@ ASM_SOURCES := \
     kernel/arch/x86_64/context_switch.S \
     kernel/arch/x86_64/exceptions.S \
     kernel/arch/x86_64/gdt_load.S \
-    kernel/arch/x86_64/irqs.S
+    kernel/arch/x86_64/irqs.S \
+    kernel/arch/x86_64/syscall_entry.S
 
 OBJECTS := \
     $(SOURCES:%.c=$(BUILD)/%.o) \
     $(ASM_SOURCES:%.S=$(BUILD)/%.o)
 
+LIBC_C_SOURCES := libc/syscall.c libc/string.c libc/stdio.c
+LIBC_S_SOURCES := libc/crt0.S
+LIBC_OBJECTS   := $(LIBC_C_SOURCES:%.c=$(USER_BUILD)/%.o) $(LIBC_S_SOURCES:%.S=$(USER_BUILD)/%.o)
+
+USER_BINS := \
+    $(USER_BUILD)/bin/init \
+    $(USER_BUILD)/bin/sh \
+    $(USER_BUILD)/bin/hello \
+    $(USER_BUILD)/bin/ls \
+    $(USER_BUILD)/bin/cat \
+    $(USER_BUILD)/bin/uname \
+    $(USER_BUILD)/bin/faulttest
+
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
 
-CPPFLAGS := -Iinclude -Ithird_party/limine-protocol/include
+CPPFLAGS := -DEAGLEOS_KERNEL -Iinclude -Ithird_party/limine-protocol/include
 
 ifeq ($(BUILD_TYPE),release)
 OPT_FLAGS := -O2 -DNDEBUG
@@ -73,28 +93,34 @@ ASFLAGS := -g -m64 -fno-pic -fno-pie
 
 LDFLAGS := \
     -nostdlib -static -no-pie \
-    -Wl,-z,max-page-size=0x1000 \
-    -Wl,-z,noexecstack \
-    -Wl,--gc-sections \
-    -Wl,-m,elf_x86_64 \
-    -Wl,-T,linker.ld
+    -Wl,-z,max-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections \
+    -Wl,-m,elf_x86_64 -Wl,-T,linker.ld
 
-.PHONY: all kernel initramfs image iso run run-iso run-bios check clean help
+USER_CPPFLAGS := -Iinclude -Ilibc/include
+
+USER_CFLAGS := \
+    -std=gnu11 $(OPT_FLAGS) -Wall -Wextra -Wshadow -Wconversion \
+    -ffreestanding -fno-builtin -fno-stack-protector -fno-stack-check \
+    -fno-PIC -fno-PIE -fno-common \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables \
+    -ffunction-sections -fdata-sections -fcf-protection=none \
+    -m64 -march=x86-64 -mno-mmx -mno-sse -mno-80387 -mno-red-zone
+
+USER_LDFLAGS := \
+    -nostdlib -static -no-pie \
+    -Wl,-z,max-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections \
+    -Wl,-m,elf_x86_64 -Wl,-T,userland/user.ld
+
+.PHONY: all kernel userland initramfs image iso run run-iso run-bios check clean help
 
 all: image
 
 help:
-	@echo "Targets: all image kernel initramfs iso run run-iso run-bios check clean"
+	@echo "Targets: all image kernel userland initramfs iso run run-iso run-bios check clean"
 	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release"
-	@echo "  image     Build kernel, initramfs, and UEFI ESP directory"
-	@echo "  initramfs Build USTAR initramfs.tar from initramfs/"
-	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
-	@echo "  run       Boot UEFI image in QEMU using an OVMF firmware file"
-	@echo "  run-iso   Boot hybrid ISO in QEMU with UEFI firmware"
-	@echo "  run-bios  Boot hybrid ISO in QEMU with SeaBIOS"
 
 kernel: $(KERNEL)
-
+userland: $(USER_BINS)
 initramfs: $(INITRAMFS)
 
 $(BUILD):
@@ -111,8 +137,37 @@ $(BUILD)/%.o: %.S | $(BUILD)
 $(KERNEL): $(OBJECTS) linker.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJECTS) -o $@
 
-$(INITRAMFS): $(INITRAMFS_FILES) | $(BUILD)
-	$(TAR) --format=ustar -cf $@ -C initramfs .
+$(USER_BUILD)/%.o: %.c | $(BUILD)
+	mkdir -p $(dir $@)
+	$(CC) $(USER_CPPFLAGS) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_BUILD)/%.o: %.S | $(BUILD)
+	mkdir -p $(dir $@)
+	$(CC) $(USER_CPPFLAGS) $(ASFLAGS) -c $< -o $@
+
+$(USER_LIB): $(LIBC_OBJECTS)
+	mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(USER_BUILD)/bin/init: $(USER_BUILD)/userland/init/init.o $(USER_LIB) userland/user.ld
+	mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< $(USER_LIB) -o $@
+
+$(USER_BUILD)/bin/sh: $(USER_BUILD)/userland/shell/sh.o $(USER_LIB) userland/user.ld
+	mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< $(USER_LIB) -o $@
+
+$(USER_BUILD)/bin/%: $(USER_BUILD)/userland/coreutils/%.o $(USER_LIB) userland/user.ld
+	mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< $(USER_LIB) -o $@
+
+$(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
+	rm -rf $(INITRAMFS_ROOT)
+	mkdir -p $(INITRAMFS_ROOT)/bin
+	cp -a initramfs/. $(INITRAMFS_ROOT)/
+	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
+	chmod 0755 $(INITRAMFS_ROOT)/bin/*
+	$(TAR) --format=ustar -cf $@ -C $(INITRAMFS_ROOT) .
 	@echo "USTAR initramfs ready: $@"
 
 image: $(KERNEL) $(INITRAMFS)
@@ -161,12 +216,17 @@ run-bios: iso
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -cdrom $(ISO) \
 	    -boot d -serial stdio -monitor none
 
-check: $(KERNEL)
+check: $(KERNEL) $(USER_BINS)
 	@echo "Checking kernel ELF..."
 	readelf -h $(KERNEL) | grep -E 'Class:|Machine:|Entry point'
-	@! nm -u $(KERNEL) | grep . || { echo "Unresolved symbols found."; exit 1; }
-	@! objdump -d $(KERNEL) | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 instructions found."; exit 1; }
-	@echo "No unresolved symbols and no SSE/x87 instructions."
+	@! nm -u $(KERNEL) | grep . || { echo "Unresolved symbols found in kernel."; exit 1; }
+	@! objdump -d $(KERNEL) | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 instructions in kernel."; exit 1; }
+	@echo "Checking Ring 3 userland ELF64 binaries..."
+	@for bin in $(USER_BINS); do \
+	    ! nm -u "$$bin" | grep . || { echo "Unresolved symbols in $$bin"; exit 1; }; \
+	    ! objdump -d "$$bin" | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 in $$bin"; exit 1; }; \
+	done
+	@echo "Kernel and all Ring 3 binaries passed ELF checks."
 
 clean:
 	rm -rf $(BUILD)

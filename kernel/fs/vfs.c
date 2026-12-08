@@ -98,6 +98,30 @@ void vfs_fd_table_destroy(struct vfs_fd_table *table)
     }
 }
 
+bool vfs_fd_table_attach_stdio(struct vfs_fd_table *table, struct vfs_node *console_node)
+{
+    if (table == NULL || console_node == NULL) {
+        return false;
+    }
+
+    const uint32_t stdio_flags[3] = { VFS_O_RDONLY, VFS_O_WRONLY, VFS_O_WRONLY };
+    for (int fd = 0; fd < 3; fd++) {
+        struct vfs_file *file = (struct vfs_file *)kcalloc(1U, sizeof(struct vfs_file));
+        if (file == NULL) {
+            vfs_fd_table_destroy(table);
+            return false;
+        }
+        vfs_node_ref(console_node);
+        file->node = console_node;
+        file->offset = 0;
+        file->flags = stdio_flags[fd];
+        file->refcount = 1U;
+        spinlock_init(&file->lock);
+        table->entries[fd] = file;
+    }
+    return true;
+}
+
 int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_cap)
 {
     if (path == NULL || path[0] == '\0' || out == NULL || out_cap < 2U) {

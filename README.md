@@ -1,15 +1,17 @@
-# EagleOS v0.4.0
+# EagleOS v0.5.0
 
 EagleOS is an experimental, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.4.0
+## Highlights in v0.5.0
 
-- **Preemptive Kernel Threads:** Round-robin scheduler (`kernel/sched/sched.c` + `context_switch.S`) driven by the 100 Hz LAPIC timer, with `kthread_create`, `kthread_join`, `sched_yield`, `sched_sleep_ms`, `ps`, and `sleep`.
-- **POSIX VFS + Writable RAMFS + USTAR Initramfs:** Separate vnodes, open file descriptions (`dup`/`dup2`), and FD tables, populated at boot from `/boot/initramfs.tar` via Limine's module request.
-- **Shell File Commands:** `pwd`, `cd`, `ls`, `cat`, `stat`, `mkdir`, `touch`, `write`, `rm`, `rmdir`, `ps`, `sleep`, and an expanded 5-part `selftest`.
-- **Fixed Hybrid ISO Build:** Corrected `--efi-boot-image` in `make iso` so `xorriso` generates a bootable hybrid UEFI/BIOS ISO cleanly.
-- **Real-Hardware Serial Resilience:** Probes the 16550A scratch register before touching COM1 so machines without legacy serial ports never hang.
+- **Ring 3 User Mode & `SYSCALL`/`SYSRET`:** Hardware privilege isolation with `SWAPGS`, `TSS.rsp0`, user-pointer validation (`-EFAULT`), and crash-isolated Ring 3 exception handling.
+- **ELF64 Static Loader:** Loads real x86-64 executables from VFS with System V AMD64 `argc`/`argv`/`envp`/`auxv` (including `AT_EXECFN`).
+- **First Standalone Ring 3 Userland (`/bin/`):**
+  - `/bin/init` — First Ring 3 process (supervises and respawns `/bin/sh`).
+  - `/bin/sh` — Standalone interactive shell with visible cursor, Left/Right/Home/End/Delete line editing, Up/Down command history, and `Tab` command/path completion.
+  - `/bin/hello`, `/bin/ls` (`-l`, `-a`, `-la`), `/bin/cat`, `/bin/uname` (`-asrmn`), and `/bin/faulttest` (`null`, `div0`, `kread`, `badptr`).
+- **Bare-Metal & Console Polish:** O(1) bitmap-backed `pmm_free_page()` (eliminating multi-second pauses on 8+ GiB laptops), visible framebuffer cursor, ANSI escape engine, and expanded `5x7` font glyphs (`@`, `$`, `%`, `^`, `&`, `\`, `{`, `}`, `~`, `` ` ``).
 
 ## Build & Run on Fedora
 
@@ -20,7 +22,7 @@ make check
 make run
 ```
 
-Build and boot the hybrid ISO:
+Build and boot the hybrid UEFI/BIOS ISO:
 
 ```sh
 make iso

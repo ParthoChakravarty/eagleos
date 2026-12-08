@@ -581,6 +581,69 @@ void *vmm_map_ro(uint64_t phys, size_t size)
     return vmm_map_physical(phys, size, VMM_FLAG_NO_EXECUTE);
 }
 
+bool vmm_check_user_range(
+    struct vmm_address_space *space,
+    uint64_t virt,
+    size_t len,
+    bool require_writable
+)
+{
+    if (!vmm_ready || space == NULL || space->pml4_phys == 0) {
+        return false;
+    }
+    if (len == 0) {
+        return virt < 0x0000800000000000ULL;
+    }
+    if (virt == 0 || virt >= 0x0000800000000000ULL ||
+        len > (size_t)(0x0000800000000000ULL - virt)) {
+        return false;
+    }
+
+    uint64_t start_page = virt & ~(VMM_PAGE_SIZE - 1ULL);
+    uint64_t end_addr = virt + (uint64_t)len;
+
+    uint64_t irq_flags = spinlock_irq_save(&space->lock);
+    const uint64_t *pml4 = phys_to_table(space->pml4_phys);
+
+    for (uint64_t addr = start_page; addr < end_addr; addr += VMM_PAGE_SIZE) {
+        size_t pml4_i = (size_t)((addr >> 39) & 0x1FFU);
+        size_t pdpt_i = (size_t)((addr >> 30) & 0x1FFU);
+        size_t pd_i   = (size_t)((addr >> 21) & 0x1FFU);
+        size_t pt_i   = (size_t)((addr >> 12) & 0x1FFU);
+
+        uint64_t pml4e = pml4[pml4_i];
+        if ((pml4e & (VMM_FLAG_PRESENT | VMM_FLAG_USER)) != (VMM_FLAG_PRESENT | VMM_FLAG_USER)) {
+            spinlock_irq_restore(&space->lock, irq_flags);
+            return false;
+        }
+        const uint64_t *pdpt = phys_to_table(pml4e);
+        uint64_t pdpte = pdpt[pdpt_i];
+        if ((pdpte & (VMM_FLAG_PRESENT | VMM_FLAG_USER)) != (VMM_FLAG_PRESENT | VMM_FLAG_USER) ||
+            (pdpte & VMM_FLAG_HUGE_PAGE) != 0) {
+            spinlock_irq_restore(&space->lock, irq_flags);
+            return false;
+        }
+        const uint64_t *pd = phys_to_table(pdpte);
+        uint64_t pde = pd[pd_i];
+        if ((pde & (VMM_FLAG_PRESENT | VMM_FLAG_USER)) != (VMM_FLAG_PRESENT | VMM_FLAG_USER) ||
+            (pde & VMM_FLAG_HUGE_PAGE) != 0) {
+            spinlock_irq_restore(&space->lock, irq_flags);
+            return false;
+        }
+        const uint64_t *pt = phys_to_table(pde);
+        uint64_t pte = pt[pt_i];
+        uint64_t required = VMM_FLAG_PRESENT | VMM_FLAG_USER |
+                            (require_writable ? VMM_FLAG_WRITABLE : 0ULL);
+        if ((pte & required) != required) {
+            spinlock_irq_restore(&space->lock, irq_flags);
+            return false;
+        }
+    }
+
+    spinlock_irq_restore(&space->lock, irq_flags);
+    return true;
+}
+
 uint64_t vmm_heap_base(void)
 {
     return heap_region_base;

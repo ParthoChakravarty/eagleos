@@ -3,6 +3,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/sched.h>
 #include <eagleos/spinlock.h>
 
 #include <stdint.h>
@@ -49,43 +50,45 @@ static bool buffer_pop(char *character)
     return true;
 }
 
-static void drain_rx(void)
+static bool drain_rx(void)
 {
     if (!serial_present) {
-        return;
+        return false;
     }
-
+    bool got_any = false;
     for (unsigned int i = 0; i < 64U; i++) {
         uint8_t lsr = inb(COM1 + 5);
         if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
             break;
         }
-
         uint8_t value = inb(COM1);
-
         if (value == '\r') {
             previous_was_cr = true;
             buffer_push('\n');
+            got_any = true;
             continue;
         }
-
         if (value == '\n') {
             if (previous_was_cr) {
                 previous_was_cr = false;
                 continue;
             }
             buffer_push('\n');
+            got_any = true;
             continue;
         }
-
         previous_was_cr = false;
-
         if (value == 0x08U || value == 0x7FU) {
             buffer_push('\b');
-        } else if (value >= 0x20U && value <= 0x7EU) {
+            got_any = true;
+        } else if (value == '\t' || value == 0x1BU ||
+                   (value >= 0x01U && value <= 0x1AU) ||
+                   (value >= 0x20U && value <= 0x7EU)) {
             buffer_push((char)value);
+            got_any = true;
         }
     }
+    return got_any;
 }
 
 void serial_init(void)
@@ -96,7 +99,6 @@ void serial_init(void)
     previous_was_cr = false;
     serial_present = false;
 
-    /* Probe 16550A scratch register so machines without COM1 do not hang. */
     outb(COM1 + 7, 0x5AU);
     if (inb(COM1 + 7) != 0x5AU) {
         return;
@@ -108,12 +110,11 @@ void serial_init(void)
 
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x80);
-    outb(COM1 + 0, 0x01); /* 115200 baud / 1 = 115200. */
+    outb(COM1 + 0, 0x01);
     outb(COM1 + 1, 0x00);
-    outb(COM1 + 3, 0x03); /* 8 data bits, no parity, one stop bit. */
-    outb(COM1 + 2, 0xC7); /* Enable and clear FIFO. */
-    outb(COM1 + 4, 0x0B); /* DTR, RTS, OUT2 (IRQ enable). */
-
+    outb(COM1 + 3, 0x03);
+    outb(COM1 + 2, 0xC7);
+    outb(COM1 + 4, 0x0B);
     serial_present = true;
 }
 
@@ -127,10 +128,7 @@ void serial_enable_irq(void)
     if (!serial_present) {
         return;
     }
-
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
-
-    /* Drain bounded stale bytes before enabling receive interrupts. */
     for (unsigned int i = 0; i < 64U; i++) {
         uint8_t lsr = inb(COM1 + 5);
         if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
@@ -139,8 +137,7 @@ void serial_enable_irq(void)
         (void)inb(COM1);
     }
     (void)inb(COM1 + 2);
-
-    outb(COM1 + 1, 0x01); /* Enable Received Data Available interrupt. */
+    outb(COM1 + 1, 0x01);
     spinlock_irq_restore(&serial_rx_lock, flags);
 
     if (irq_is_apic_mode()) {
@@ -155,11 +152,13 @@ void serial_handle_irq(void)
     if (!serial_present) {
         return;
     }
-
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
-    (void)inb(COM1 + 2); /* Acknowledge IIR. */
-    drain_rx();
+    (void)inb(COM1 + 2);
+    bool got_any = drain_rx();
     spinlock_irq_restore(&serial_rx_lock, flags);
+    if (got_any) {
+        sched_wake_console();
+    }
 }
 
 void serial_putc(char c)
@@ -167,11 +166,9 @@ void serial_putc(char c)
     if (!serial_present) {
         return;
     }
-
     if (c == '\n') {
         serial_putc('\r');
     }
-
     for (uint32_t i = 0; i < SERIAL_TX_TIMEOUT; i++) {
         uint8_t lsr = inb(COM1 + 5);
         if (lsr == 0xFFU) {
@@ -190,27 +187,21 @@ void serial_write(const char *text)
     if (!serial_present || text == 0) {
         return;
     }
-
     while (*text != '\0') {
         serial_putc(*text++);
     }
 }
 
-/* Non-blocking receive. CRLF is treated as one newline. */
 bool serial_try_getc(char *character)
 {
     if (!serial_present || character == 0) {
         return false;
     }
-
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
-
     if (rx_head == rx_tail) {
-        drain_rx();
+        (void)drain_rx();
     }
-
     bool available = buffer_pop(character);
-
     spinlock_irq_restore(&serial_rx_lock, flags);
     return available;
 }

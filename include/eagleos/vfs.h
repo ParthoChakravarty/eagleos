@@ -99,6 +99,7 @@ void vfs_node_unref(struct vfs_node *node);
 
 void vfs_fd_table_init(struct vfs_fd_table *table);
 void vfs_fd_table_destroy(struct vfs_fd_table *table);
+bool vfs_fd_table_attach_stdio(struct vfs_fd_table *table, struct vfs_node *console_node);
 
 int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_cap);
 

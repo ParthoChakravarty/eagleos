@@ -395,6 +395,36 @@ static const uint8_t *get_glyph(char c)
     static const uint8_t hash[7] = {
         0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A
     };
+    static const uint8_t at_sign[7] = {
+        0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E
+    };
+    static const uint8_t dollar[7] = {
+        0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04
+    };
+    static const uint8_t percent[7] = {
+        0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13
+    };
+    static const uint8_t caret[7] = {
+        0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00
+    };
+    static const uint8_t ampersand[7] = {
+        0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D
+    };
+    static const uint8_t backslash[7] = {
+        0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01
+    };
+    static const uint8_t left_brace[7] = {
+        0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02
+    };
+    static const uint8_t right_brace[7] = {
+        0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08
+    };
+    static const uint8_t tilde[7] = {
+        0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00
+    };
+    static const uint8_t backtick[7] = {
+        0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00
+    };
 
     if (c == ' ') {
         return blank;
@@ -436,6 +466,16 @@ static const uint8_t *get_glyph(char c)
         case '\'': return apostrophe;
         case '|': return pipe;
         case '#': return hash;
+        case '@': return at_sign;
+        case '$': return dollar;
+        case '%': return percent;
+        case '^': return caret;
+        case '&': return ampersand;
+        case '\\': return backslash;
+        case '{': return left_brace;
+        case '}': return right_brace;
+        case '~': return tilde;
+        case '`': return backtick;
 
         default: return question;
     }

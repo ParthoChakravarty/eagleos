@@ -52,6 +52,13 @@ void *vmm_map_physical(uint64_t phys, size_t size, uint64_t flags);
 void *vmm_map_mmio(uint64_t phys, size_t size);
 void *vmm_map_ro(uint64_t phys, size_t size);
 
+bool vmm_check_user_range(
+    struct vmm_address_space *space,
+    uint64_t virt,
+    size_t len,
+    bool require_writable
+);
+
 uint64_t vmm_heap_base(void);
 uint64_t vmm_heap_limit(void);
 
