@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 shared library test ($ORIGIN RPATH).
+ * EagleOS v0.9.0 shared library test ($ORIGIN RPATH).
  */
 #include <stdio.h>
 

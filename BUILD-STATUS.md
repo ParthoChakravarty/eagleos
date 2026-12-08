@@ -1,12 +1,6 @@
-# Build and validation status
+# Build and validation status — EagleOS v0.9.0
 
-EagleOS v0.9.0-9.4 (kernel with VirtIO-blk + SATA AHCI, `libeagle.a`, 14 native
-Ring 3 binaries, and dynamic `eagled` + `eaglectl`) compiled cleanly in both
-`debug` and `release` modes with GCC (`-Wall -Wextra -Wshadow -Wconversion
--Werror`) producing zero warnings, zero unresolved symbols, and zero SSE/x87
-instructions in `kernel.elf`.
-
-Host-side integration tests compiled and ran `userland/eagled/eagled.c` and
-`userland/eagled/eaglectl.c` end-to-end against `/etc/eagled.toml` over an
-`AF_UNIX` control socket, verifying `status`, `start`, `stop`, `restart`,
-`reload`, oneshot dependency ordering (`after`), and clean child reaping.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`) with zero warnings, zero unresolved symbols (`nm -u`), and zero SSE/x87 instructions (`objdump -d`). Includes VirtIO-blk + SATA AHCI storage, dynamic `ET_DYN`/`PT_INTERP` ELF64 loader, 69 syscalls (`0..68`), refcounted threads + futexes, `MAP_SHARED`, `AF_UNIX`, and `poll()`.
+- **Native Ring 3 Userland:** `libeagle.a` and all 14 native binaries (including POSIX-seconds `/bin/sleep` and 13-suite `/bin/abitest`) compiled cleanly with `-Werror` and zero unresolved symbols.
+- **Supervision & Dynamic Apps:** `eagled.c`, `eaglectl.c`, `pthread_test.c`, `ipc_test.c`, `mlibc_dyn.c`, and `libdemo.c` compiled cleanly with `-Wall -Wextra -Werror` and passed host integration tests.
+- **Scripts & Ports:** All `ports/*.sh`, `scripts/*.sh`, and `toolchain/build-toolchain.sh` scripts passed `bash -n`, and all `toolchain/scripts/*.py` + `scripts/gen_font.py` passed `py_compile`.

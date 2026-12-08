@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.9.0-9.4 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
+# EagleOS v0.9.0 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
 # Target triple: x86_64-eagleos
 #
 # Usage:
@@ -216,19 +216,19 @@ build_mlibc_and_verify() {
     done
 
     echo "Compiling static userland/examples/mlibc_hello.c -> initramfs/bin/mlibc_hello..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/examples/mlibc_hello.c" \
         -o "${REPO_ROOT}/initramfs/bin/mlibc_hello"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
 
     echo "Compiling shared libdemo.so + dynamic PIE mlibc_dyn (\$ORIGIN RPATH) -> diskfs/bin/..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIC -shared \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIC -shared -Wl,-z,noexecstack \
         -Wl,-soname,libdemo.so \
         "${REPO_ROOT}/userland/examples/libdemo.c" \
         -o "${REPO_ROOT}/diskfs/bin/libdemo.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/diskfs/bin/libdemo.so"
 
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/examples/mlibc_dyn.c" \
         -L"${REPO_ROOT}/diskfs/bin" -ldemo \
         -Wl,-rpath,'$ORIGIN' \
@@ -236,23 +236,23 @@ build_mlibc_and_verify() {
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
 
     echo "Compiling dynamic pthread_test & ipc_test -> diskfs/bin/..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/examples/pthread_test.c" -lpthread \
         -o "${REPO_ROOT}/diskfs/bin/pthread_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/pthread_test"
 
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/examples/ipc_test.c" \
         -o "${REPO_ROOT}/diskfs/bin/ipc_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/ipc_test"
 
     echo "Compiling dynamic /bin/eagled & /bin/eaglectl -> initramfs/bin/..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/eagled/eagled.c" \
         -o "${REPO_ROOT}/initramfs/bin/eagled"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/eagled"
 
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
         "${REPO_ROOT}/userland/eagled/eaglectl.c" \
         -o "${REPO_ROOT}/initramfs/bin/eaglectl"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/eaglectl"

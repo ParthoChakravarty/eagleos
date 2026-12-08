@@ -1189,9 +1189,15 @@ int64_t vfs_read(struct vfs_fd_table *table, int fd, void *buf, size_t count)
     }
 
     uint64_t irq = spinlock_irq_save(&file->lock);
-    int64_t n = file->node->ops->read(file->node, file->offset, buf, count);
-    if (n > 0) { file->offset += (uint64_t)n; }
+    uint64_t off = file->offset;
     spinlock_irq_restore(&file->lock, irq);
+
+    int64_t n = file->node->ops->read(file->node, off, buf, count);
+    if (n > 0) {
+        irq = spinlock_irq_save(&file->lock);
+        file->offset = off + (uint64_t)n;
+        spinlock_irq_restore(&file->lock, irq);
+    }
 
     vfs_file_unref(file);
     return n;
@@ -1216,9 +1222,15 @@ int64_t vfs_write(struct vfs_fd_table *table, int fd, const void *buf, size_t co
     if ((file->flags & VFS_O_APPEND) != 0) {
         file->offset = file->node->size;
     }
-    int64_t n = file->node->ops->write(file->node, file->offset, buf, count);
-    if (n > 0) { file->offset += (uint64_t)n; }
+    uint64_t off = file->offset;
     spinlock_irq_restore(&file->lock, irq);
+
+    int64_t n = file->node->ops->write(file->node, off, buf, count);
+    if (n > 0) {
+        irq = spinlock_irq_save(&file->lock);
+        file->offset = off + (uint64_t)n;
+        spinlock_irq_restore(&file->lock, irq);
+    }
 
     vfs_file_unref(file);
     return n;

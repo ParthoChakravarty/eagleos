@@ -51,15 +51,18 @@ open-source software compiles cleanly for EagleOS.
   - True `MAP_SHARED` (`VMM_FLAG_SHARED` preserved across CoW `fork()`), `AF_UNIX` `SOCK_STREAM` (`socket`, `bind`, `listen`, `accept`, `connect`, `socketpair`, `shutdown`), and `SYS_POLL` across pipes, sockets, and TTY.
   - Added dynamic verification apps `pthread_test` and `ipc_test` alongside expanded 13-suite `/bin/abitest`.
 
-- **v0.9.0-9.4 (Current — Phase 9.4: SATA AHCI & `eagled` Declarative TOML Init)**:
+- **v0.9.0-9.4 ( Phase 9.4: SATA AHCI & `eagled` Declarative TOML Init)**:
   - Implemented PCI `01:06` SATA AHCI driver (`kernel/drivers/ahci.c`) with AHCI 1.3.1 BIOS/OS handoff, `IDENTIFY DEVICE`, 48-bit `READ/WRITE DMA EXT`, `/dev/sda` registration, automatic `ext2` discovery across VirtIO/AHCI, and `make run-ahci`.
   - Built declarative TOML PID 1 supervisor `/bin/eagled` (`/etc/eagled.toml`), `/run/eagled.sock` `AF_UNIX` control API, and `/bin/eaglectl` CLI with safe fallback to `/bin/init`.
   - Updated `toolchain/build-toolchain.sh` Step 5 to stage all `mlibc` stub `.so` libraries (`libpthread.so`, `libm.so`, `libdl.so`, `librt.so`, `libutil.so`, `libresolv.so`, `libssp.so`) alongside `ld.so` and `libc.so`.
+
+- **v0.9.0 (Current — Phase 9.5 Complete: Dynamic Ports, Native `tcc` Self-Hosting, & Release Polish)**:
+  - Added reproducible dynamic `ports/` recipes (`ports/build-ports.sh`, `make ports`) building dynamic `toybox`, `lua`, `kilo`, `dash`, and Tiny C Compiler (`tcc`) + native C SDK (`/mnt/usr/{include,lib}`) on a 32 MiB persistent `ext2` disk image.
+  - Upgraded `/bin/sleep` to POSIX seconds (fixing `eagled.toml` `heartbeat` supervision), raised initial user stack to 256 KiB (`ELF_USER_STACK_PAGES = 64`), fixed `eagled` stack usage (`static parsed[]`), preserved `PF_X` on shared `PT_LOAD` pages in `elf.c`, fixed QEMU AHCI port (`bus=ide.1`), and silenced `crtendS.o` linker notes with `-Wl,-z,noexecstack`.
 
 ---
 
 ## Upcoming Milestones
 
-- **v0.9.0 (Dynamic Linking `ld.so`, `pthreads`, SATA AHCI, `eagled` Init, & First Real Ports)** — Enable dynamic `mlibc` (`ld.so` + `$ORIGIN` RPATH for `.app` bundles), add POSIX threads (`clone`/futexes) + Unix domain sockets + shared `mmap` + VFS watches, add SATA AHCI (`01:06` — covers both QEMU `q35` `8086:2922` and Intel Sunrise Point-LP `8086:9D03` bare metal), build declarative TOML init `eagled`, and cross-compile real C tools (`dash`, `tcc`, Toybox/coreutils).
 - **v0.10.0 (Networking & Unified Package Manager `pkg`)** — VirtIO-net & Intel e1000e (`8086:15D7`), ARP/IPv4/UDP/TCP/DNS/BSD sockets, and the native `pkg` package manager (`.epkg` format supporting both Unix CLI tools and `.app` GUI bundles).
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

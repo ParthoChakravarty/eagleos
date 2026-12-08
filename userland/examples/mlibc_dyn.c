@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 dynamic ELF64 PIE + ld.so + $ORIGIN RPATH verification app.
+ * EagleOS v0.9.0 dynamic ELF64 PIE + ld.so + $ORIGIN RPATH verification app.
  * Compiled dynamically with x86_64-eagleos-gcc -fPIE -pie against libc.so & libdemo.so.
  */
 #include <errno.h>

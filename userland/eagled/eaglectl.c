@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 Control CLI for /bin/eagled (/run/eagled.sock).
+ * EagleOS v0.9.0 Control CLI for /bin/eagled (/run/eagled.sock).
  */
 #include <stdbool.h>
 #include <stdio.h>

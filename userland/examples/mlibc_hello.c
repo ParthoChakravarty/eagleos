@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 mlibc verification program.
+ * EagleOS v0.9.0 mlibc verification program.
  * Compiled with x86_64-eagleos-gcc against static mlibc (standard C11 + POSIX).
  */
 #include <dirent.h>

@@ -212,6 +212,22 @@ static int load_elf_segments(
                 if (vmm_check_user_range(space, va, VMM_PAGE_SIZE, true)) {
                     merged_flags |= VMM_FLAG_WRITABLE;
                 }
+                /* If an earlier PT_LOAD segment on this shared page was executable, keep PF_X. */
+                for (uint16_t j = 0; j < i; j++) {
+                    const struct elf64_phdr *prev_ph = (const struct elf64_phdr *)(
+                        image + ehdr->e_phoff + (uint64_t)j * (uint64_t)ehdr->e_phentsize
+                    );
+                    if (prev_ph->p_type == PT_LOAD && prev_ph->p_memsz > 0 &&
+                        (prev_ph->p_flags & PF_X) != 0U) {
+                        uint64_t p_lo = (load_bias + prev_ph->p_vaddr) & ~(VMM_PAGE_SIZE - 1ULL);
+                        uint64_t p_hi = (load_bias + prev_ph->p_vaddr + prev_ph->p_memsz + VMM_PAGE_SIZE - 1ULL)
+                                        & ~(VMM_PAGE_SIZE - 1ULL);
+                        if (va >= p_lo && va < p_hi) {
+                            merged_flags &= ~VMM_FLAG_NO_EXECUTE;
+                            break;
+                        }
+                    }
+                }
                 if (!vmm_map_page_in(space, va, phys, merged_flags)) { return -ENOMEM; }
             } else {
                 page_virt = pmm_alloc_page();

@@ -1,39 +1,43 @@
-# EagleOS v0.9.0-9.4
+# EagleOS v0.9.0
 
-EagleOS is an experimental, freestanding x86-64 Unix-like operating system
+EagleOS is an independent, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.9.0-9.4 (Phase 9.4 — SATA AHCI & `eagled` Declarative TOML Init)
+## Highlights in v0.9.0
 
-- **SATA AHCI Block Driver (`kernel/drivers/ahci.c`):** Discovers PCI `01:06` (`prog_if=0x01`) AHCI controllers (covering QEMU `q35` ICH9 `8086:2922` and bare-metal Intel `8086:9D03`), executes AHCI 1.3.1 BIOS/OS handoff (`BOHC`), sets up 32-bit DMA command list / received FIS / PRDT bounce buffers, runs `IDENTIFY DEVICE` for 48-bit LBA capacity, implements `READ/WRITE DMA EXT`, and registers drives as `/dev/sda`, `/dev/sdb`, ... alongside `VirtIO-blk`.
-- **Automatic Storage Discovery & `make run-ahci`:** `kernel/main.c` probes both `VirtIO-blk` and `AHCI` and mounts the first block device containing a valid `ext2` superblock at `/mnt`. Run `make run-ahci` to boot QEMU `q35` using the AHCI controller instead of VirtIO.
-- **Declarative TOML Init `eagled` + `eaglectl`:** Dynamic PID 1 supervisor (`/bin/eagled`) reading `/etc/eagled.toml` (`[[service]]` units with `exec`, `args`, `after`, `restart`, `tty`, `env`, `autostart`), exposing live control over `/run/eagled.sock` (`eaglectl status|start|stop|restart|reload|reboot|poweroff`), with automatic fallback to `/bin/init`.
-- **Complete Dynamic Runtime Staging:** `./toolchain/build-toolchain.sh --from=5` stages `ld.so`, `libc.so`, and all `mlibc` stub shared libraries (`libpthread.so`, `libm.so`, `libdl.so`, `librt.so`, `libutil.so`, `libresolv.so`, `libssp.so`) into `initramfs/lib/` and builds `/bin/eagled` + `/bin/eaglectl`.
+- **69-Syscall POSIX Kernel ABI (`0..68`):** 3-arg `SYS_EXECVE` with user-owned `envp`, `SYS_FTRUNCATE`, `SYS_RENAME`, native mount-crossing vnode `*at()` syscalls (`openat`, `fstatat`, `mkdirat`, `unlinkat`, `faccessat`, `renameat`), 64-bit kernel `SYS_SIGPROCMASK`, process-group job control (`setpgid`/`getpgid` + group `kill`/`Ctrl+C`), raised limits (`VFS_MAX_FDS=64`, `ELF_MAX_ARGS=64`, 256 KiB user stack), and POSIX-seconds `/bin/sleep`.
+- **Dynamic Linking (`ld.so` + Shared `mlibc` + `$ORIGIN` RPATH):** Kernel `ET_DYN`/PIE & `PT_INTERP` loader with `AT_BASE`, permanently relocatable `x86_64-eagleos` cross-toolchain (`toolchain/prefix/sysroot`), full `/lib/{ld.so,libc.so,libpthread.so,libm.so,...}` runtime, and verified `mlibc_dyn` + `libdemo.so` (`-Wl,-rpath,'$ORIGIN'`).
+- **Concurrency & Shared IPC:** Kernel `SYS_CLONE`, `SYS_THREAD_EXIT`, `SYS_GETTID`, physical-address-keyed blocking `SYS_FUTEX_WAIT`/`WAKE`, full `mlibc` `pthreads` (`pthread_create`, `pthread_join`, `pthread_mutex`, `pthread_cond`, per-thread `__thread` TLS), `VMM_FLAG_SHARED` `MAP_SHARED` across `fork()`, `AF_UNIX` `SOCK_STREAM` sockets, and unified `SYS_POLL`.
+- **Dual Storage (VirtIO-blk + Bare-Metal SATA AHCI):** PCI `01:06` AHCI driver (`kernel/drivers/ahci.c`) with AHCI 1.3.1 BIOS/OS handoff, `IDENTIFY DEVICE`, and 48-bit `READ/WRITE DMA EXT` (`/dev/sda`, `/dev/sdb`), automatic `ext2` mounting at `/mnt`, and both `make run` (VirtIO) and `make run-ahci` (ICH9 AHCI).
+- **Declarative TOML Init (`eagled` + `eaglectl`):** Dynamic PID 1 supervisor reading `/etc/eagled.toml` with dependency ordering (`after`), restart policies, orphan reaping, and live `/run/eagled.sock` control (`eaglectl status|start|stop|restart|reload|reboot|poweroff`), with safe fallback to `/bin/init`.
+- **Reproducible Dynamic Ports & Native C Self-Hosting (`ports/`):** `./ports/build-ports.sh` (`make ports`) cross-compiles dynamic `toybox`, `lua`, `kilo`, `dash`, and Tiny C Compiler (`tcc`) + stages the native C SDK into `/mnt/usr/{include,lib}` on a 32 MiB `ext2` disk image.
 
-## Setup & Test on Fedora 45
+## Quick Start on Fedora 45
 
 ```sh
-./scripts/setup-toolchain.sh ~/Downloads/EagleOS-v0.9.0-9.3-source/eagleos
+# 1. Link your existing relocatable Phase 9.2+ toolchain (instant, zero GCC rebuild)
+./scripts/setup-toolchain.sh ~/Downloads/EagleOS-v0.9.0-9.4-source/eagleos
+
+# 2. Rebuild mlibc + stage /lib/*.so + compile /bin/eagled & verification apps
 ./toolchain/build-toolchain.sh --from=5
+
+# 3. Build dynamic ports (toybox, lua, kilo, dash, tcc + native C SDK)
+make ports
+
+# 4. Build 32 MiB ext2 disk, kernel, initramfs, run ELF checks, and boot QEMU (AHCI)
 rm -f build/disk.img
-make disk && make && make check
-
-# Test VirtIO-blk boot (default):
-make run
-
-# Test SATA AHCI (ICH9 8086:2922) boot:
-make run-ahci
+make disk && make && make check && make run-ahci
 ```
 
-Inside QEMU:
+Inside EagleOS v0.9.0:
 
 ```sh
 uname -a
 eaglectl status
-eaglectl start heartbeat
-eaglectl status
-eaglectl stop heartbeat
+eaglectl start heartbeat && eaglectl status && eaglectl stop heartbeat
 abitest
+mlibc_dyn
 pthread_test
 ipc_test
+tcc /mnt/hello_native.c -o /mnt/hello_native && /mnt/hello_native
 ```

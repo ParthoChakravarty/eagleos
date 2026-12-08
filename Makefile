@@ -150,16 +150,17 @@ QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,
 QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
 
-.PHONY: all kernel userland initramfs disk image iso run run-ahci run-iso run-bios font toolchain check clean help
+.PHONY: all kernel userland initramfs disk image iso run run-ahci run-iso run-bios font toolchain ports check clean help
 
 all: image
 
 help:
-	@echo "Targets: all image kernel userland initramfs disk iso run run-iso run-bios font toolchain check clean"
+	@echo "Targets: all image kernel userland initramfs disk iso run run-ahci run-iso run-bios font toolchain ports check clean"
 	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release | FONT_TTF=/path/to/FiraCode.ttf"
 	@echo "  font      Regenerate anti-aliased console_font.h (auto-detects Fira Code on Fedora)"
-	@echo "  toolchain Build x86_64-eagleos Binutils + GCC + static mlibc + mlibc_hello"
-	@echo "  disk      Create a persistent 16 MiB ext2 disk image at build/disk.img"
+	@echo "  toolchain Build x86_64-eagleos Binutils + GCC + static/shared mlibc + eagled"
+	@echo "  ports     Cross-compile dynamic ports (toybox, dash, lua, kilo, tcc + C SDK)"
+	@echo "  disk      Create a persistent 32 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
 	@echo "  run       Boot UEFI image in QEMU (VirtIO-blk persistent ext2 disk)"
@@ -170,6 +171,9 @@ font:
 
 toolchain:
 	./toolchain/build-toolchain.sh
+
+ports:
+	./ports/build-ports.sh
 
 kernel: $(KERNEL)
 userland: $(USER_BINS)
@@ -227,11 +231,11 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on /dev/vda!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
-	truncate -s 16M $@
+	@printf "Hello from persistent ext2 storage on EagleOS v0.9.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
-	@echo "Persistent 16 MiB ext2 disk image created: $@"
+	@echo "Persistent 32 MiB ext2 disk image created: $@"
 
 image: $(KERNEL) $(INITRAMFS)
 	rm -rf $(ESP)
@@ -270,7 +274,7 @@ run: image $(DISK_IMG)
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_DISK_ARGS) \
-	    -serial stdio -monitor none
+	    -serial stdio -monitor vc
 
 run-ahci: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
@@ -278,17 +282,17 @@ run-ahci: image $(DISK_IMG)
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_AHCI_ARGS) \
-	    -serial stdio -monitor none
+	    -serial stdio -monitor vc
 
 run-iso: iso $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
-	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
+	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor vc
 
 run-bios: iso $(DISK_IMG)
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 $(QEMU_VIDEO_ARGS) -cdrom $(ISO) \
-	    -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
+	    -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor vc
 
 check: $(KERNEL) $(USER_BINS)
 	@echo "Checking kernel ELF (must have zero unresolved symbols and zero SSE/x87)..."

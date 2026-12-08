@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 Declarative TOML Init & Service Supervisor (PID 1).
+ * EagleOS v0.9.0 Declarative TOML Init & Service Supervisor (PID 1).
  *
  * Reads /etc/eagled.toml, manages [[service]] units with dependency ordering
  * and restart policies, reaps orphaned children, and serves live control

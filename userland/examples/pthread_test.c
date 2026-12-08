@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.9.0-9.4 dynamic pthread + futex + TLS verification app.
+ * EagleOS v0.9.0 dynamic pthread + futex + TLS verification app.
  */
 #include <pthread.h>
 #include <stdint.h>
