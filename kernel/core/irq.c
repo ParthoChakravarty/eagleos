@@ -5,6 +5,7 @@
 #include <eagleos/keyboard.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/timer.h>
 
@@ -56,8 +57,9 @@ void irq_dispatch(uint64_t vector)
     }
 
     uint8_t irq = (uint8_t)(vector - 32);
+    bool is_timer = (vector == IRQ_TIMER_VECTOR);
 
-    if (vector == IRQ_TIMER_VECTOR) {
+    if (is_timer) {
         timer_tick();
     } else if (vector == IRQ_KBD_VECTOR) {
         keyboard_handle_irq();
@@ -68,9 +70,14 @@ void irq_dispatch(uint64_t vector)
         pic_mask(irq);
     }
 
+    /* Send EOI before preempting so the next thread still receives timer IRQs. */
     if (apic_mode) {
         lapic_send_eoi();
     } else {
         pic_send_eoi(irq);
+    }
+
+    if (is_timer) {
+        sched_on_tick();
     }
 }

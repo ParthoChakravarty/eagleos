@@ -9,12 +9,14 @@
 
 #define COM1               0x3F8
 #define SERIAL_BUFFER_SIZE 128U
+#define SERIAL_TX_TIMEOUT  100000U
 
 static spinlock_t serial_rx_lock = SPINLOCK_INIT;
 static volatile char rx_buffer[SERIAL_BUFFER_SIZE];
 static volatile uint8_t rx_head = 0;
 static volatile uint8_t rx_tail = 0;
 static bool previous_was_cr = false;
+static bool serial_present = false;
 
 static inline void outb(uint16_t port, uint8_t value)
 {
@@ -49,8 +51,13 @@ static bool buffer_pop(char *character)
 
 static void drain_rx(void)
 {
+    if (!serial_present) {
+        return;
+    }
+
     for (unsigned int i = 0; i < 64U; i++) {
-        if ((inb(COM1 + 5) & 0x01U) == 0) {
+        uint8_t lsr = inb(COM1 + 5);
+        if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
             break;
         }
 
@@ -87,6 +94,17 @@ void serial_init(void)
     rx_head = 0;
     rx_tail = 0;
     previous_was_cr = false;
+    serial_present = false;
+
+    /* Probe 16550A scratch register so machines without COM1 do not hang. */
+    outb(COM1 + 7, 0x5AU);
+    if (inb(COM1 + 7) != 0x5AU) {
+        return;
+    }
+    outb(COM1 + 7, 0xA5U);
+    if (inb(COM1 + 7) != 0xA5U) {
+        return;
+    }
 
     outb(COM1 + 1, 0x00);
     outb(COM1 + 3, 0x80);
@@ -95,14 +113,29 @@ void serial_init(void)
     outb(COM1 + 3, 0x03); /* 8 data bits, no parity, one stop bit. */
     outb(COM1 + 2, 0xC7); /* Enable and clear FIFO. */
     outb(COM1 + 4, 0x0B); /* DTR, RTS, OUT2 (IRQ enable). */
+
+    serial_present = true;
+}
+
+bool serial_is_present(void)
+{
+    return serial_present;
 }
 
 void serial_enable_irq(void)
 {
+    if (!serial_present) {
+        return;
+    }
+
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
 
-    /* Drain any stale bytes before enabling receive interrupts. */
-    while ((inb(COM1 + 5) & 0x01U) != 0) {
+    /* Drain bounded stale bytes before enabling receive interrupts. */
+    for (unsigned int i = 0; i < 64U; i++) {
+        uint8_t lsr = inb(COM1 + 5);
+        if (lsr == 0xFFU || (lsr & 0x01U) == 0) {
+            break;
+        }
         (void)inb(COM1);
     }
     (void)inb(COM1 + 2);
@@ -119,6 +152,10 @@ void serial_enable_irq(void)
 
 void serial_handle_irq(void)
 {
+    if (!serial_present) {
+        return;
+    }
+
     uint64_t flags = spinlock_irq_save(&serial_rx_lock);
     (void)inb(COM1 + 2); /* Acknowledge IIR. */
     drain_rx();
@@ -127,20 +164,30 @@ void serial_handle_irq(void)
 
 void serial_putc(char c)
 {
+    if (!serial_present) {
+        return;
+    }
+
     if (c == '\n') {
         serial_putc('\r');
     }
 
-    while ((inb(COM1 + 5) & 0x20) == 0) {
+    for (uint32_t i = 0; i < SERIAL_TX_TIMEOUT; i++) {
+        uint8_t lsr = inb(COM1 + 5);
+        if (lsr == 0xFFU) {
+            return;
+        }
+        if ((lsr & 0x20U) != 0) {
+            outb(COM1, (uint8_t)c);
+            return;
+        }
         __asm__ volatile ("pause");
     }
-
-    outb(COM1, (uint8_t)c);
 }
 
 void serial_write(const char *text)
 {
-    if (text == 0) {
+    if (!serial_present || text == 0) {
         return;
     }
 
@@ -152,7 +199,7 @@ void serial_write(const char *text)
 /* Non-blocking receive. CRLF is treated as one newline. */
 bool serial_try_getc(char *character)
 {
-    if (character == 0) {
+    if (!serial_present || character == 0) {
         return false;
     }
 

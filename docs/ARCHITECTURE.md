@@ -1,24 +1,17 @@
-# EagleOS Architecture (v0.3.0)
+# EagleOS Architecture (v0.4.0)
 
-## Boot & Core Infrastructure
+## Multitasking (`kernel/sched/`)
 
-1. UEFI or BIOS loads Limine, which loads `boot/kernel.elf` via Limine base revision 6.
-2. Early boot brings up COM1 serial, 64-bit GDT/TSS (with dedicated IST1 double-fault stack), IDT exception gates (0-31), hardware IRQ gates (32-47), and the APIC spurious vector (255).
-3. The legacy 8259 PIC is remapped to vectors 32-47 and permanently masked.
-4. Framebuffer console, PMM, 4-level VMM, and the dynamic kernel heap initialize in strict layering order: `PMM -> VMM -> Heap`.
-5. ACPI RSDP -> XSDT/RSDT -> MADT is parsed through read-only VMM mappings; Local APIC and IOAPIC registers are mapped uncacheable (`PCD | PWT | NX`).
-6. The 100 Hz periodic LAPIC timer is calibrated against PIT Channel 2; PS/2 keyboard (IRQ1 -> vector 33) and COM1 serial (IRQ4 -> vector 36) are routed through the IOAPIC.
+- Preemptive round-robin kernel scheduler driven by the 100 Hz LAPIC timer (`50 ms` default time slice).
+- `irq_dispatch()` sends APIC/PIC EOI **before** invoking `sched_on_tick()`, ensuring timer interrupts continue firing across preemptive context switches.
+- `context_switch.S` saves/restores System V AMD64 callee-saved registers (`rbp`, `rbx`, `r12`–`r15`, `rsp`), and launches new threads through `kthread_trampoline` -> `kthread_bootstrap` with 16-byte stack alignment.
+- Supports `kthread_create()`, `kthread_join()`, `kthread_exit()`, `sched_yield()`, `sched_sleep_ms()`, and automatic zombie stack reclamation.
 
-## Virtual Memory & Address Spaces
+## Virtual Filesystem & Storage (`kernel/fs/`)
 
-- `vmm_init()` reserves two unused higher-half PML4 slots (512 GiB each) and pre-allocates their top-level PDPT pages:
-  - **MMIO/ACPI window** for `vmm_map_mmio()` and `vmm_map_ro()`.
-  - **Kernel Heap window** for `kmalloc()` expansion.
-- `vmm_create_address_space()` allocates a fresh PML4 with zeroed lower-half entries (`0..255`) and shared upper-half kernel entries (`256..511`), so later kernel heap or MMIO mappings are automatically visible in every address space.
-- `vmm_unmap_page_in()` clears leaf PTEs, issues `invlpg`, and prunes empty page tables while preserving shared kernel PDPTs.
-- `vmm_destroy_address_space()` tears down all lower-half user page tables (and optionally mapped user pages) cleanly.
-
-## Kernel Heap & Locking
-
-- `kernel/mm/heap.c` implements a 16-byte aligned, doubly-linked block allocator with magic sentinels (`HEAP_MAGIC_USED` / `HEAP_MAGIC_FREE`), immediate forward/backward coalescing, in-place `krealloc` shrink/grow, and automatic VMM/PMM page expansion up to 64 MiB.
-- Shared subsystems (`PMM`, `VMM`, `Heap`, `Keyboard`, `Serial`) use atomic TTAS `spinlock_t` with IRQ-save/restore (`spinlock_irq_save`/`spinlock_irq_restore`), enforcing a strict lock order: `heap -> vmm -> pmm`.
+- **Three-layer POSIX separation:**
+  1. `struct vfs_node`: filesystem vnode with reference counting, mode, size, type, and operation vtable (`vfs_ops`).
+  2. `struct vfs_file`: open file description holding offset, access flags, and refcount (shared across `vfs_dup` / `vfs_dup2` and future `fork()`).
+  3. `struct vfs_fd_table`: per-context descriptor table mapping integer FDs to `struct vfs_file *`.
+- **RAMFS:** Writable in-memory filesystem with dynamic heap-backed file buffers, directory trees, `.`/`..` traversal, and POSIX deferred deletion when an open file is unlinked.
+- **TarFS:** Unpacks the Limine-loaded USTAR `/boot/initramfs.tar` module into the mounted `/` RAMFS at boot.

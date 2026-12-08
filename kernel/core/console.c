@@ -1,6 +1,7 @@
 #include <eagleos/console.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/serial.h>
+#include <eagleos/spinlock.h>
 
 #include <stdint.h>
 #include <stddef.h>
@@ -20,6 +21,7 @@
 #define CHARACTER_WIDTH     (6 * CONSOLE_SCALE)
 #define CHARACTER_HEIGHT    (9 * CONSOLE_SCALE)
 
+static spinlock_t console_lock = SPINLOCK_INIT;
 static uint64_t cursor_x;
 static uint64_t cursor_y;
 
@@ -81,31 +83,7 @@ static void console_draw_character(char c)
     cursor_x += CHARACTER_WIDTH;
 }
 
-bool console_init(void)
-{
-    if (!framebuffer_is_initialized()) {
-        return false;
-    }
-
-    screen_width = framebuffer_get_width();
-    screen_height = framebuffer_get_height();
-
-    if (screen_width <= CONSOLE_MARGIN_X * 2 + CHARACTER_WIDTH ||
-        screen_height <= CONSOLE_TOP + CONSOLE_BOTTOM + CHARACTER_HEIGHT) {
-        return false;
-    }
-
-    cursor_x = CONSOLE_MARGIN_X;
-    cursor_y = CONSOLE_TOP;
-
-    initialized = true;
-
-    console_clear();
-
-    return true;
-}
-
-void console_putc(char c)
+static void console_putc_locked(char c)
 {
     if (!initialized) {
         serial_putc(c);
@@ -162,20 +140,62 @@ void console_putc(char c)
     }
 }
 
+bool console_init(void)
+{
+    spinlock_init(&console_lock);
+
+    if (!framebuffer_is_initialized()) {
+        return false;
+    }
+
+    screen_width = framebuffer_get_width();
+    screen_height = framebuffer_get_height();
+
+    if (screen_width <= CONSOLE_MARGIN_X * 2 + CHARACTER_WIDTH ||
+        screen_height <= CONSOLE_TOP + CONSOLE_BOTTOM + CHARACTER_HEIGHT) {
+        return false;
+    }
+
+    cursor_x = CONSOLE_MARGIN_X;
+    cursor_y = CONSOLE_TOP;
+
+    initialized = true;
+
+    console_clear();
+
+    return true;
+}
+
+void console_force_unlock(void)
+{
+    spinlock_init(&console_lock);
+}
+
+void console_putc(char c)
+{
+    uint64_t flags = spinlock_irq_save(&console_lock);
+    console_putc_locked(c);
+    spinlock_irq_restore(&console_lock, flags);
+}
+
 void console_write(const char *text)
 {
     if (text == NULL) {
         return;
     }
 
+    uint64_t flags = spinlock_irq_save(&console_lock);
     while (*text != '\0') {
-        console_putc(*text++);
+        console_putc_locked(*text++);
     }
+    spinlock_irq_restore(&console_lock, flags);
 }
 
 void console_clear(void)
 {
+    uint64_t flags = spinlock_irq_save(&console_lock);
     if (!initialized) {
+        spinlock_irq_restore(&console_lock, flags);
         return;
     }
 
@@ -189,4 +209,5 @@ void console_clear(void)
 
     cursor_x = CONSOLE_MARGIN_X;
     cursor_y = CONSOLE_TOP;
+    spinlock_irq_restore(&console_lock, flags);
 }

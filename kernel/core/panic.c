@@ -45,6 +45,8 @@ void kpanic(const char *file, int line, const char *message)
         }
     }
 
+    console_force_unlock();
+
     console_write("\n========================================\n");
     console_write("          EagleOS KERNEL PANIC          \n");
     console_write("========================================\n");

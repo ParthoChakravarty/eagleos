@@ -1,0 +1,3 @@
+Welcome to EagleOS v0.4.0!
+Preemptive kernel multitasking, VFS, writable RAMFS, and USTAR initramfs are online.
+Try: ls /etc, cat /etc/os-release, ps, selftest

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 void serial_init(void);
+bool serial_is_present(void);
 void serial_enable_irq(void);
 void serial_handle_irq(void);
 void serial_putc(char c);

@@ -1,6 +1,7 @@
 #include <eagleos/shell.h>
 #include <eagleos/acpi.h>
 #include <eagleos/console.h>
+#include <eagleos/errno.h>
 #include <eagleos/heap.h>
 #include <eagleos/ioapic.h>
 #include <eagleos/irq.h>
@@ -8,17 +9,21 @@
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
 #include <eagleos/pmm.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/string.h>
 #include <eagleos/timer.h>
+#include <eagleos/vfs.h>
 #include <eagleos/vmm.h>
 
 #include <stdint.h>
 #include <stddef.h>
 
-#define INPUT_CAPACITY 128
-#define VERSION_STRING "0.3.0"
+#define INPUT_CAPACITY 192
+#define VERSION_STRING "0.4.0"
+
+static char current_cwd[VFS_PATH_MAX] = "/";
 
 static void write_u64(uint64_t value)
 {
@@ -38,6 +43,14 @@ static void write_u64(uint64_t value)
     while (used > 0) {
         console_putc(digits[--used]);
     }
+}
+
+static void write_octal_mode(uint32_t mode)
+{
+    console_putc('0');
+    console_putc((char)('0' + ((mode >> 6) & 7U)));
+    console_putc((char)('0' + ((mode >> 3) & 7U)));
+    console_putc((char)('0' + (mode & 7U)));
 }
 
 static void write_hex64(uint64_t value)
@@ -72,6 +85,66 @@ static void write_mib_pages(uint64_t pages)
     console_write(" MiB (");
     write_u64(pages);
     console_write(" pages)");
+}
+
+static const char *errno_string(int err)
+{
+    int code = (err < 0) ? -err : err;
+    switch (code) {
+        case ENOENT:       return "No such file or directory";
+        case EEXIST:       return "File exists";
+        case EISDIR:       return "Is a directory";
+        case ENOTDIR:      return "Not a directory";
+        case ENOTEMPTY:    return "Directory not empty";
+        case EBADF:        return "Bad file descriptor";
+        case EBUSY:        return "Device or resource busy";
+        case EINVAL:       return "Invalid argument";
+        case ENOMEM:       return "Out of memory";
+        case EFBIG:        return "File too large";
+        case ENAMETOOLONG: return "Filename too long";
+        case EMFILE:       return "Too many open files";
+        default:           return "I/O or kernel error";
+    }
+}
+
+static void print_vfs_error(const char *cmd, const char *target, int rc)
+{
+    console_write(cmd);
+    console_write(": ");
+    if (target != NULL && target[0] != '\0') {
+        console_write(target);
+        console_write(": ");
+    }
+    console_write(errno_string(rc));
+    console_putc('\n');
+}
+
+static uint64_t parse_u64(const char *s, bool *ok_out)
+{
+    if (s == NULL || *s == '\0') {
+        if (ok_out != NULL) {
+            *ok_out = false;
+        }
+        return 0;
+    }
+
+    uint64_t value = 0;
+    while (*s >= '0' && *s <= '9') {
+        uint64_t digit = (uint64_t)(*s - '0');
+        if (value > (UINT64_MAX - digit) / 10ULL) {
+            if (ok_out != NULL) {
+                *ok_out = false;
+            }
+            return 0;
+        }
+        value = value * 10ULL + digit;
+        s++;
+    }
+
+    if (ok_out != NULL) {
+        *ok_out = (*s == '\0');
+    }
+    return value;
 }
 
 static void store_u32_le(char *destination, uint32_t value)
@@ -219,9 +292,328 @@ static void command_heap(void)
     console_write(heap_validate() ? "OK\n" : "FAILED\n");
 }
 
+static void command_ps(void)
+{
+    if (!sched_is_initialized()) {
+        console_write("Scheduler is unavailable.\n");
+        return;
+    }
+
+    sched_reap_zombies();
+
+    struct kthread_info list[SCHED_MAX_THREADS];
+    size_t count = sched_snapshot(list, SCHED_MAX_THREADS);
+
+    console_write("TID  STATE     TICKS    SWITCHES  NAME\n");
+    for (size_t i = 0; i < count; i++) {
+        write_u64(list[i].tid);
+        console_write("    ");
+        const char *st = kthread_state_name(list[i].state);
+        console_write(st);
+        size_t pad = (strlen(st) < 10U) ? (10U - strlen(st)) : 1U;
+        while (pad-- > 0) {
+            console_putc(' ');
+        }
+        write_u64(list[i].ticks);
+        console_write("        ");
+        write_u64(list[i].switches);
+        console_write("         ");
+        console_write(list[i].name);
+        console_putc('\n');
+    }
+}
+
+static void command_ls(const char *arg)
+{
+    if (!vfs_is_initialized()) {
+        console_write("VFS is unavailable.\n");
+        return;
+    }
+
+    const char *target = (arg != NULL && arg[0] != '\0') ? arg : current_cwd;
+    struct vfs_stat st;
+    int rc = vfs_stat(current_cwd, target, &st);
+    if (rc < 0) {
+        print_vfs_error("ls", target, rc);
+        return;
+    }
+
+    if (st.st_type != VFS_TYPE_DIR) {
+        console_putc('-');
+        console_putc(' ');
+        write_octal_mode(st.st_mode);
+        console_putc(' ');
+        write_u64(st.st_size);
+        console_write(" B  ");
+        console_write(target);
+        console_putc('\n');
+        return;
+    }
+
+    struct vfs_dirent ent;
+    for (size_t idx = 0;; idx++) {
+        rc = vfs_readdir(current_cwd, target, idx, &ent);
+        if (rc < 0) {
+            break;
+        }
+        console_putc(ent.type == VFS_TYPE_DIR ? 'd' : '-');
+        console_putc(' ');
+        write_octal_mode(ent.mode);
+        console_putc(' ');
+        write_u64(ent.size);
+        console_write(ent.type == VFS_TYPE_DIR ? " items  " : " B      ");
+        console_write(ent.name);
+        if (ent.type == VFS_TYPE_DIR && strcmp(ent.name, ".") != 0 && strcmp(ent.name, "..") != 0) {
+            console_putc('/');
+        }
+        console_putc('\n');
+    }
+}
+
+static void command_cd(const char *arg)
+{
+    if (!vfs_is_initialized()) {
+        console_write("VFS is unavailable.\n");
+        return;
+    }
+
+    const char *target = (arg != NULL && arg[0] != '\0') ? arg : "/";
+    char normalized[VFS_PATH_MAX];
+    int rc = vfs_normalize_path(current_cwd, target, normalized, sizeof(normalized));
+    if (rc < 0) {
+        print_vfs_error("cd", target, rc);
+        return;
+    }
+
+    struct vfs_stat st;
+    rc = vfs_stat("/", normalized, &st);
+    if (rc < 0) {
+        print_vfs_error("cd", target, rc);
+        return;
+    }
+    if (st.st_type != VFS_TYPE_DIR) {
+        print_vfs_error("cd", target, -ENOTDIR);
+        return;
+    }
+
+    strlcpy(current_cwd, normalized, sizeof(current_cwd));
+}
+
+static void command_cat(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: cat PATH\n");
+        return;
+    }
+
+    struct vfs_fd_table *fds = vfs_kernel_fd_table();
+    int fd = vfs_open(fds, current_cwd, arg, VFS_O_RDONLY, 0);
+    if (fd < 0) {
+        print_vfs_error("cat", arg, fd);
+        return;
+    }
+
+    char buf[129];
+    bool ended_with_nl = true;
+    for (;;) {
+        int64_t n = vfs_read(fds, fd, buf, sizeof(buf) - 1U);
+        if (n < 0) {
+            print_vfs_error("cat", arg, (int)n);
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        buf[n] = '\0';
+        console_write(buf);
+        ended_with_nl = (buf[n - 1] == '\n');
+    }
+
+    if (!ended_with_nl) {
+        console_putc('\n');
+    }
+    (void)vfs_close(fds, fd);
+}
+
+static void command_stat(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: stat PATH\n");
+        return;
+    }
+
+    struct vfs_stat st;
+    int rc = vfs_stat(current_cwd, arg, &st);
+    if (rc < 0) {
+        print_vfs_error("stat", arg, rc);
+        return;
+    }
+
+    console_write("Path:  ");
+    console_write(arg);
+    console_write("\nInode: ");
+    write_u64(st.st_ino);
+    console_write("\nType:  ");
+    console_write(st.st_type == VFS_TYPE_DIR ? "directory" : "regular file");
+    console_write("\nMode:  ");
+    write_octal_mode(st.st_mode);
+    console_write("\nLinks: ");
+    write_u64(st.st_nlink);
+    console_write("\nSize:  ");
+    write_u64(st.st_size);
+    console_write(st.st_type == VFS_TYPE_DIR ? " entries\n" : " bytes\n");
+}
+
+static void command_mkdir(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: mkdir PATH\n");
+        return;
+    }
+
+    int rc = vfs_mkdir(current_cwd, arg, 0755U);
+    if (rc < 0) {
+        print_vfs_error("mkdir", arg, rc);
+    }
+}
+
+static void command_touch(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: touch PATH\n");
+        return;
+    }
+
+    struct vfs_fd_table *fds = vfs_kernel_fd_table();
+    int fd = vfs_open(fds, current_cwd, arg, VFS_O_WRONLY | VFS_O_CREAT, 0644U);
+    if (fd < 0) {
+        print_vfs_error("touch", arg, fd);
+        return;
+    }
+    (void)vfs_close(fds, fd);
+}
+
+static void command_write_file(char *args)
+{
+    if (args == NULL || args[0] == '\0') {
+        console_write("Usage: write PATH TEXT\n");
+        return;
+    }
+
+    char *path = args;
+    char *text = path;
+    while (*text != '\0' && *text != ' ' && *text != '\t') {
+        text++;
+    }
+    if (*text != '\0') {
+        *text++ = '\0';
+        while (*text == ' ' || *text == '\t') {
+            text++;
+        }
+    }
+
+    struct vfs_fd_table *fds = vfs_kernel_fd_table();
+    int fd = vfs_open(
+        fds,
+        current_cwd,
+        path,
+        VFS_O_WRONLY | VFS_O_CREAT | VFS_O_TRUNC,
+        0644U
+    );
+    if (fd < 0) {
+        print_vfs_error("write", path, fd);
+        return;
+    }
+
+    size_t len = strlen(text);
+    if (len > 0) {
+        int64_t written = vfs_write(fds, fd, text, len);
+        if (written < 0) {
+            print_vfs_error("write", path, (int)written);
+            (void)vfs_close(fds, fd);
+            return;
+        }
+    }
+    (void)vfs_write(fds, fd, "\n", 1U);
+    (void)vfs_close(fds, fd);
+}
+
+static void command_rm(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: rm PATH\n");
+        return;
+    }
+
+    int rc = vfs_unlink(current_cwd, arg);
+    if (rc < 0) {
+        print_vfs_error("rm", arg, rc);
+    }
+}
+
+static void command_rmdir(const char *arg)
+{
+    if (arg == NULL || arg[0] == '\0') {
+        console_write("Usage: rmdir PATH\n");
+        return;
+    }
+
+    int rc = vfs_rmdir(current_cwd, arg);
+    if (rc < 0) {
+        print_vfs_error("rmdir", arg, rc);
+    }
+}
+
+static void command_sleep(const char *arg)
+{
+    bool ok = false;
+    uint64_t ms = parse_u64(arg, &ok);
+    if (!ok || ms > 60000ULL) {
+        console_write("Usage: sleep MILLISECONDS (0..60000)\n");
+        return;
+    }
+
+    uint64_t start = timer_get_ticks();
+    sched_sleep_ms(ms);
+    uint64_t elapsed = timer_get_ticks() - start;
+
+    console_write("Slept for ");
+    write_u64(elapsed * (1000ULL / TIMER_HZ));
+    console_write(" ms (");
+    write_u64(elapsed);
+    console_write(" ticks).\n");
+}
+
+struct sched_test_ctx {
+    volatile uint64_t spin_loops;
+    volatile uint64_t sleeper_steps;
+    volatile uint32_t stop_spinner;
+};
+
+/* CPU-bound worker that never yields: proves true timer preemption. */
+static void test_spinner_worker(void *arg)
+{
+    struct sched_test_ctx *ctx = (struct sched_test_ctx *)arg;
+    while (__atomic_load_n(&ctx->stop_spinner, __ATOMIC_ACQUIRE) == 0U) {
+        __atomic_add_fetch(&ctx->spin_loops, 1ULL, __ATOMIC_RELAXED);
+        __asm__ volatile ("pause" ::: "memory");
+    }
+}
+
+/* Sleeping worker that exercises sched_sleep_ms and signals spinner to stop. */
+static void test_sleeper_worker(void *arg)
+{
+    struct sched_test_ctx *ctx = (struct sched_test_ctx *)arg;
+    for (int i = 0; i < 4; i++) {
+        sched_sleep_ms(30ULL);
+        __atomic_add_fetch(&ctx->sleeper_steps, 1ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&ctx->stop_spinner, 1U, __ATOMIC_RELEASE);
+}
+
 static void command_selftest(void)
 {
-    console_write("Running EagleOS v" VERSION_STRING " Phase 2 self-tests...\n");
+    console_write("Running EagleOS v" VERSION_STRING " self-tests...\n");
 
     /* 1. Spinlock test */
     spinlock_t test_lock = SPINLOCK_INIT;
@@ -241,7 +633,7 @@ static void command_selftest(void)
     if (heap_ok) {
         uint8_t *a = (uint8_t *)kmalloc(128U);
         uint8_t *b = (uint8_t *)kcalloc(64U, 4U);
-        uint8_t *big = (uint8_t *)kmalloc(80U * 1024U); /* forces heap expansion */
+        uint8_t *big = (uint8_t *)kmalloc(80U * 1024U);
 
         if (a == NULL || b == NULL || big == NULL) {
             heap_ok = false;
@@ -313,7 +705,6 @@ static void command_selftest(void)
                             unmapped_phys == p1 &&
                             !vmm_translate(&test_space, va1, NULL);
 
-            /* Free page1 manually; let destroy_address_space free page2. */
             bool freed1 = pmm_free_page(page1);
             bool destroyed = vmm_destroy_address_space(&test_space, true);
 
@@ -334,8 +725,94 @@ static void command_selftest(void)
     console_write(vmm_ok ? "PASS" : "FAIL");
     console_write("] VMM address space map/translate/unmap/destroy (0 leaked pages)\n");
 
+    /* 4. Preemptive kernel thread test */
+    bool sched_ok = false;
+    if (sched_is_initialized()) {
+        struct heap_stats hs_s0;
+        struct heap_stats hs_s1;
+        bool got_s0 = heap_get_stats(&hs_s0);
+
+        struct sched_test_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+
+        int t_spin = kthread_create("test-spin", test_spinner_worker, &ctx, true);
+        int t_sleep = kthread_create("test-sleep", test_sleeper_worker, &ctx, true);
+
+        if (t_spin > 0 && t_sleep > 0) {
+            int j1 = kthread_join(t_sleep);
+            int j2 = kthread_join(t_spin);
+            bool got_s1 = heap_get_stats(&hs_s1);
+
+            sched_ok = (j1 == 0) && (j2 == 0) &&
+                       (ctx.sleeper_steps == 4ULL) &&
+                       (ctx.spin_loops > 0ULL) &&
+                       got_s0 && got_s1 &&
+                       (hs_s1.active_allocations == hs_s0.active_allocations) &&
+                       heap_validate();
+        }
+    }
+
+    console_write("  [");
+    console_write(sched_ok ? "PASS" : "FAIL");
+    console_write("] Preemptive scheduler create/preempt/sleep/join\n");
+
+    /* 5. VFS / RAMFS / POSIX FD + dup + deferred unlink test */
+    bool vfs_ok = false;
+    if (vfs_is_initialized()) {
+        struct vfs_fd_table *fds = vfs_kernel_fd_table();
+        struct heap_stats hs_v0;
+        struct heap_stats hs_v1;
+        bool got_v0 = heap_get_stats(&hs_v0);
+
+        struct vfs_stat osrel;
+        bool has_initrd = (vfs_stat("/", "/etc/os-release", &osrel) == 0 && osrel.st_size > 0);
+
+        int mk = vfs_mkdir("/", "/.selftest", 0755U);
+        int fd1 = vfs_open(fds, "/", "/.selftest/data.txt",
+                           VFS_O_RDWR | VFS_O_CREAT | VFS_O_TRUNC, 0644U);
+        int fd2 = (fd1 >= 0) ? vfs_dup(fds, fd1) : -1;
+
+        bool io_ok = false;
+        if (mk == 0 && fd1 >= 0 && fd2 >= 0) {
+            int64_t w1 = vfs_write(fds, fd1, "Hello ", 6U);
+            /* Writing via dup'd fd2 must advance the shared open-file offset! */
+            int64_t w2 = vfs_write(fds, fd2, "POSIX!", 6U);
+            int64_t sk = vfs_lseek(fds, fd1, 0, VFS_SEEK_SET);
+
+            /* Unlink while still open (POSIX deferred deletion). */
+            int ul = vfs_unlink("/", "/.selftest/data.txt");
+
+            char rbuf[16];
+            memset(rbuf, 0, sizeof(rbuf));
+            int64_t rd = vfs_read(fds, fd2, rbuf, 12U);
+
+            io_ok = (w1 == 6) && (w2 == 6) && (sk == 0) && (ul == 0) &&
+                    (rd == 12) && (strcmp(rbuf, "Hello POSIX!") == 0);
+        }
+
+        if (fd2 >= 0) {
+            (void)vfs_close(fds, fd2);
+        }
+        if (fd1 >= 0) {
+            (void)vfs_close(fds, fd1);
+        }
+        int rm_dir = vfs_rmdir("/", "/.selftest");
+        bool got_v1 = heap_get_stats(&hs_v1);
+
+        vfs_ok = has_initrd && io_ok && (rm_dir == 0) &&
+                 got_v0 && got_v1 &&
+                 (hs_v1.active_allocations == hs_v0.active_allocations) &&
+                 heap_validate();
+    }
+
+    console_write("  [");
+    console_write(vfs_ok ? "PASS" : "FAIL");
+    console_write("] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n");
+
     console_write("Self-test summary: ");
-    console_write((locked_ok && unlocked_ok && heap_ok && vmm_ok) ? "ALL PASSED\n" : "FAILED\n");
+    console_write((locked_ok && unlocked_ok && heap_ok && vmm_ok && sched_ok && vfs_ok)
+                      ? "ALL PASSED\n"
+                      : "FAILED\n");
 }
 
 static void command_uptime(void)
@@ -412,21 +889,10 @@ static void command_apic(void)
 static void command_help(void)
 {
     console_write("Built-in commands:\n");
-    console_write("  help       Show this command list\n");
-    console_write("  about      About EagleOS\n");
-    console_write("  version    Show release and architecture\n");
-    console_write("  clear      Clear the console\n");
-    console_write("  echo TEXT  Print TEXT\n");
-    console_write("  cpu        Show processor identification\n");
-    console_write("  apic       Show APIC and IRQ routing details\n");
-    console_write("  mem        Show physical memory, map, and heap stats\n");
-    console_write("  heap       Show kernel heap layout and integrity\n");
-    console_write("  selftest   Verify spinlocks, VMM, and kernel heap\n");
-    console_write("  uptime     Show time since boot\n");
-    console_write("  alloc      Test one physical page allocation\n");
-    console_write("  panic now  Trigger a test kernel panic\n");
-    console_write("  reboot     Request a hardware reset\n");
-    console_write("  halt       Stop the processor\n");
+    console_write("  help, about, version, clear, echo TEXT, cpu, apic, mem, heap\n");
+    console_write("  ps, sleep MS, uptime, alloc, selftest, panic now, reboot, halt\n");
+    console_write("  pwd, cd [PATH], ls [PATH], cat PATH, stat PATH\n");
+    console_write("  mkdir PATH, touch PATH, write PATH TEXT, rm PATH, rmdir PATH\n");
 }
 
 static void command_reboot(void)
@@ -499,7 +965,7 @@ static void execute_command(char *line)
     } else if (strcmp(command, "about") == 0) {
         console_write("EagleOS is an experimental x86-64 operating system.\n");
         console_write("Independent Unix-like kernel targeting POSIX.1-2024 + mlibc.\n");
-        console_write("Built around Limine rev 6, 4-level VMM, kernel heap, and APIC.\n");
+        console_write("v0.4.0 adds preemptive kernel threads, VFS, RAMFS, and USTAR initramfs.\n");
     } else if (strcmp(command, "version") == 0 || strcmp(command, "ver") == 0) {
         console_write("EagleOS v" VERSION_STRING " (x86_64");
 #ifdef EAGLEOS_DEBUG
@@ -521,6 +987,31 @@ static void execute_command(char *line)
         command_memory();
     } else if (strcmp(command, "heap") == 0) {
         command_heap();
+    } else if (strcmp(command, "ps") == 0) {
+        command_ps();
+    } else if (strcmp(command, "sleep") == 0) {
+        command_sleep(arguments);
+    } else if (strcmp(command, "pwd") == 0) {
+        console_write(current_cwd);
+        console_putc('\n');
+    } else if (strcmp(command, "cd") == 0) {
+        command_cd(arguments);
+    } else if (strcmp(command, "ls") == 0) {
+        command_ls(arguments);
+    } else if (strcmp(command, "cat") == 0) {
+        command_cat(arguments);
+    } else if (strcmp(command, "stat") == 0) {
+        command_stat(arguments);
+    } else if (strcmp(command, "mkdir") == 0) {
+        command_mkdir(arguments);
+    } else if (strcmp(command, "touch") == 0) {
+        command_touch(arguments);
+    } else if (strcmp(command, "write") == 0) {
+        command_write_file(arguments);
+    } else if (strcmp(command, "rm") == 0) {
+        command_rm(arguments);
+    } else if (strcmp(command, "rmdir") == 0) {
+        command_rmdir(arguments);
     } else if (strcmp(command, "selftest") == 0) {
         command_selftest();
     } else if (strcmp(command, "uptime") == 0) {
@@ -553,7 +1044,9 @@ static void execute_command(char *line)
 
 static void print_prompt(void)
 {
-    console_write("eagle> ");
+    console_write("eagle:");
+    console_write(current_cwd);
+    console_write("> ");
 }
 
 __attribute__((noreturn))
@@ -582,7 +1075,10 @@ void shell_run(bool keyboard_available)
         }
 
         if (!received) {
-            if (irq_is_apic_mode() || timer_get_ticks() >= 2ULL) {
+            if (sched_has_ready_work()) {
+                __asm__ volatile ("sti" ::: "memory");
+                sched_yield();
+            } else if (irq_is_apic_mode() || timer_get_ticks() >= 2ULL) {
                 /* Atomic interrupt enable + halt closes lost-wakeup races. */
                 __asm__ volatile ("sti\n\thlt" ::: "memory");
             } else {

@@ -1,0 +1,5 @@
+NAME="EagleOS"
+VERSION="0.4.0"
+ID=eagleos
+PRETTY_NAME="EagleOS v0.4.0 (x86_64)"
+HOME_URL="https://github.com/parthochakravarty"

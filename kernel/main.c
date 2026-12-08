@@ -16,12 +16,16 @@
 #include <eagleos/panic.h>
 #include <eagleos/pic.h>
 #include <eagleos/pmm.h>
+#include <eagleos/ramfs.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/shell.h>
+#include <eagleos/tarfs.h>
 #include <eagleos/timer.h>
+#include <eagleos/vfs.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.3.0"
+#define EAGLEOS_VERSION "0.4.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -50,6 +54,12 @@ static volatile struct limine_rsdp_request rsdp_request = {
     .revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST_ID,
+    .revision = 0
+};
+
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
@@ -70,6 +80,31 @@ static void draw_boot_screen(void)
     framebuffer_draw_text(32, 25, "EagleOS", 0x64E6BE, 3);
     framebuffer_draw_text(210, 31, "v" EAGLEOS_VERSION, 0xD9E6F2, 2);
     framebuffer_draw_text(32, 72, "A POSIX-oriented operating system for x86-64", 0xA7B8C8, 1);
+}
+
+static void print_motd(void)
+{
+    if (!vfs_is_initialized()) {
+        return;
+    }
+
+    struct vfs_fd_table *fds = vfs_kernel_fd_table();
+    int fd = vfs_open(fds, "/", "/etc/motd", VFS_O_RDONLY, 0);
+    if (fd < 0) {
+        return;
+    }
+
+    char buf[129];
+    for (;;) {
+        int64_t n = vfs_read(fds, fd, buf, sizeof(buf) - 1U);
+        if (n <= 0) {
+            break;
+        }
+        buf[n] = '\0';
+        console_write(buf);
+    }
+
+    (void)vfs_close(fds, fd);
 }
 
 void kmain(void)
@@ -142,6 +177,42 @@ void kmain(void)
         serial_write("[WARN] Kernel heap allocator unavailable.\n");
     }
 
+    bool vfs_ready = false;
+    bool initramfs_loaded = false;
+    if (heap_ready) {
+        struct vfs_node *root_node = ramfs_create_root();
+        if (root_node != NULL && vfs_init(root_node)) {
+            vfs_node_unref(root_node);
+            vfs_ready = true;
+            serial_write("[OK] VFS and writable RAMFS mounted at /.\n");
+
+            if (module_request.response != NULL &&
+                module_request.response->module_count > 0 &&
+                module_request.response->modules != NULL &&
+                module_request.response->modules[0] != NULL) {
+                const struct limine_file *mod = module_request.response->modules[0];
+                size_t files = 0;
+                size_t dirs = 0;
+                if (tarfs_unpack(mod->address, (size_t)mod->size, &files, &dirs)) {
+                    initramfs_loaded = true;
+                    serial_write("[OK] USTAR initramfs unpacked into RAMFS.\n");
+                }
+            }
+        }
+    }
+    if (!vfs_ready) {
+        serial_write("[WARN] VFS unavailable.\n");
+    } else if (!initramfs_loaded) {
+        serial_write("[WARN] No initramfs module found; starting with empty RAMFS.\n");
+    }
+
+    bool sched_ready = heap_ready && sched_init();
+    if (sched_ready) {
+        serial_write("[OK] Preemptive kernel scheduler initialized.\n");
+    } else {
+        serial_write("[WARN] Kernel scheduler unavailable.\n");
+    }
+
     bool acpi_ready = false;
     if (vmm_ready && rsdp_request.response != NULL &&
         rsdp_request.response->address != NULL) {
@@ -184,19 +255,20 @@ void kmain(void)
         serial_write("[WARN] PS/2 keyboard unavailable; serial input remains enabled.\n");
     }
 
-    serial_enable_irq();
-    serial_write("[OK] COM1 serial IRQ4 enabled.\n");
+    if (serial_is_present()) {
+        serial_enable_irq();
+        serial_write("[OK] COM1 serial IRQ4 enabled.\n");
+    }
 
     __asm__ volatile ("sti" ::: "memory");
     serial_write("[OK] EagleOS shell ready.\n");
 
-    console_write("Welcome to EagleOS v" EAGLEOS_VERSION "!\n");
-    if (apic_ready) {
-        console_write("PMM, VMM, Heap, Spinlocks, ACPI MADT, APIC, and 100 Hz timer are online.\n");
+    if (initramfs_loaded) {
+        print_motd();
     } else {
-        console_write("PMM, VMM, Heap, Spinlocks, and legacy PIC timer are online.\n");
+        console_write("Welcome to EagleOS v" EAGLEOS_VERSION "!\n");
+        console_write("Scheduler, VFS, RAMFS, VMM, Heap, and APIC timer are online.\n");
     }
-    console_write("Phase 2 core infrastructure ready. Run 'selftest' to verify subsystems.\n");
 
     shell_run(keyboard_ready);
 }

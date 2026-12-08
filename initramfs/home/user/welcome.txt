@@ -1,0 +1,2 @@
+Hello, user!
+Your home directory lives in RAMFS until disk storage (VirtIO-blk + ext2) arrives in v0.6.0.
