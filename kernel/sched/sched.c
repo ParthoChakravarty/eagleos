@@ -1421,7 +1421,7 @@ static uint64_t fatal_signal_mask(uint64_t pending, uint64_t ignored, uint64_t b
     /* SIGCHLD and SIGCONT are benign by default; SIGKILL can never be ignored or blocked. */
     uint64_t suppressed = (ignored | blocked) & ~sig_bit(SIGKILL);
     uint64_t active = pending & ~suppressed;
-    active &= ~(sig_bit(SIGCHLD) | sig_bit(SIGCONT));
+    active &= ~(sig_bit(SIGCHLD) | sig_bit(SIGCONT) | sig_bit(SIGWINCH));
     return active;
 }
 
@@ -1443,7 +1443,7 @@ void sched_check_pending_signals(void)
         uint64_t bit = sig_bit(sig);
         if ((active & bit) != 0ULL) {
             cur->pending_signals &= ~bit;
-            if (sig == SIGINT) {
+            if (sig == SIGINT && !console_is_graphics_mode()) {
                 console_write("^C\n");
             }
             sched_exit_current(128 + sig);

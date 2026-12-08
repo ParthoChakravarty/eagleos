@@ -182,7 +182,8 @@ int vfs_umount(const char *path, bool force)
 
     if (strcmp(normalized, "/") == 0 ||
         strcmp(normalized, "/dev") == 0 ||
-        strcmp(normalized, "/dev/shm") == 0) {
+        strcmp(normalized, "/dev/shm") == 0 ||
+        strcmp(normalized, "/proc") == 0) {
         return -EBUSY;
     }
 
@@ -985,6 +986,19 @@ int vfs_openat(
                 vfs_node_unref(node);
                 return rc;
             }
+        }
+    }
+
+    if (node->ops != NULL && node->ops->open != NULL) {
+        struct vfs_node *replacement = NULL;
+        rc = node->ops->open(node, flags, &replacement);
+        if (rc < 0) {
+            vfs_node_unref(node);
+            return rc;
+        }
+        if (replacement != NULL) {
+            vfs_node_unref(node);
+            node = replacement;
         }
     }
 

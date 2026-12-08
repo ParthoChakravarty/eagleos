@@ -187,11 +187,17 @@ open-source software compiles cleanly for EagleOS.
   - Added **`/dev/audio`** character device (`devfs.c`, `EAGLEOS_AUDIO_GET_INFO`, `EAGLEOS_AUDIO_SET_VOL`, `EAGLEOS_AUDIO_DRAIN`, `EAGLEOS_AUDIO_FLUSH`), **`audio`** shell diagnostic command (`SYSCTL_AUDIOINFO`), and **`noaudio`** Limine safe-boot entry.
   - Built **`/bin/play`** (`userland/audio/play.c`: `--chime`, `--beep`, `--vol`, `--mute`/`--unmute`, `--route`, and RIFF/WAVE 8/16-bit mono/stereo resampling player), seeded `/mnt/chime.wav` (`scripts/gen_chime_wav.py`), added an **Audio Output** card + **Test Chime** button to **`Settings.app`** (persisted in `/mnt/etc/desktop.conf`), integrated `.wav` click-to-play into **`Files.app`**, added **`make run-audio`**, and baked in the `run-hub` port/blockdev fixes.
 
-- **v0.17.1 (Current — Verified Intel HDA Audio & USB Auto-Mount Consolidation)**:
+- **v0.17.1 (Verified Intel HDA Audio & USB Auto-Mount Consolidation)**:
   - Fixed HDA RIRB completion latching (`RIRBCTL=0x03`, `RIRBSTS` clear before `CORBWP`) so CORB/RIRB never stalls on QEMU `intel-hda` or Intel PCH.
   - Fixed DAC output amp detection (`WCAPS` bits 3/2 instead of bit 7, fixing `AmpSteps=0 -> 74/87`) and guarded pin `SET_AMP_OUT` by `WCAPS` OutAmp bit 2 so pins without output amps (QEMU Pin `0x03`) never clobber DAC volume while Realtek ALC3246 pins (`0x14`/`0x21`) still unmute properly.
   - Widened idle `LPIB` cushion to 4096 bytes (~21 ms) with lead-in accounting so `hda_drain()` never clips the end of short tones; defaulted `make run-audio` to `QEMU_AUDIO_DRIVER ?= pipewire`.
   - Fixed Pass 2 of `usb_hotplug_mount_boot_storage()` to filter strictly on `fat32_probe_label()` so `/dev/usb0p2` (`ext2`) is never double-mounted at `/usb`.
+
+- **v0.18.0 (Current — Unix98 PTYs, `/proc` Virtual Filesystem, TUI `Terminal.app`, & `/proc` `SysMon.app`)**:
+  - Implemented the **Unix98 Pseudoterminal (`PTY`) subsystem** (`include/eagleos/pty.h`, `kernel/drivers/pty.c`) exposing `/dev/ptmx` and `/dev/pts/0..7` via a new VFS `ops->open()` hook, full line discipline (`ICANON`, `ECHO`, `ISIG`, `ICRNL`, `OPOST|ONLCR`, `VMIN`/`VTIME`), `TIOCGPTN`/`TIOCSPTLCK`/`TIOCSCTTY`/`TIOCGWINSZ`/`TIOCSWINSZ` (`SIGWINCH`), `SYS_ISATTY`/`SYS_LSEEK` PTY routing, and updated `mlibc` `tcgetattr`/`tcsetattr` sysdeps.
+  - Implemented the **`/proc` virtual filesystem** (`include/eagleos/procfs.h`, `kernel/fs/procfs.c`) mounted at `/proc` with live `/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/mounts`, `/proc/filesystems`, `/proc/devices`, `/proc/stat`, `/proc/self`, and `/proc/<pid>/{status,cmdline,stat}`.
+  - Upgraded **`Terminal.app`** (`userland/wm/terminal.c`) from pipes to `/dev/ptmx` + `/dev/pts/N` with live `TIOCSWINSZ`, VT100/ANSI cursor addressing (`H`/`f`/`A`/`B`/`C`/`D`/`G`), erase (`J`/`K`), reverse video (`7m`/`27m`) + background colors, cursor visibility (`?25l`/`?25h`), DSR (`6n`), and raw-mode key handling for `kilo`, `dash`, `lua`, and `sh` job control.
+  - Upgraded **`SysMon.app`** (`userland/wm/sysmon.c`) to read live `/proc/meminfo`, `/proc/cpuinfo`, `/proc/stat`, and `/proc/uptime`; expanded `/bin/abitest` to **20 suites** (Suite #19 PTY + Suite #20 `/proc`); added `.gitignore` and refreshed `README.md`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

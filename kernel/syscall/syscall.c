@@ -3,6 +3,7 @@
 #include <eagleos/devfs.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/hda.h>
+#include <eagleos/pty.h>
 #include <eagleos/i2c_hid.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
@@ -359,6 +360,16 @@ static int64_t sys_pipe(uint64_t user_fds_ptr)
     return 0;
 }
 
+
+static int sys_isatty_fd(int fd)
+{
+    struct vfs_file *f = vfs_fd_get_file(sched_current_fd_table(), fd);
+    if (f == NULL) { return -EBADF; }
+    bool ok = (f->node == console_get_vnode()) || pty_is_node(f->node);
+    vfs_file_put(f);
+    return ok ? 0 : -ENOTTY;
+}
+
 static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
 {
     struct vfs_fd_table *table = sched_current_fd_table();
@@ -432,6 +443,11 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
         }
     }
 
+    /* Unix98 PTY master/slave ioctls */
+    if (pty_is_node(f->node)) {
+        return pty_handle_ioctl(f->node, req, user_arg, copy_from_user, copy_to_user);
+    }
+
     /* Console TTY ioctls */
     if (f->node != console_get_vnode()) { return -ENOTTY; }
 
@@ -442,7 +458,9 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
             if (rc < 0) { return rc; }
             return copy_to_user(user_arg, &t, sizeof(t));
         }
-        case EAGLEOS_TCSETS: {
+        case EAGLEOS_TCSETS:
+        case EAGLEOS_TCSETSW:
+        case EAGLEOS_TCSETSF: {
             struct eagleos_termios t;
             int rc = copy_from_user(&t, user_arg, sizeof(t));
             if (rc < 0) { return rc; }
@@ -546,8 +564,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.17.1", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.17.1 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.18.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.18.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -987,7 +1005,7 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_OPEN:      ret = sys_open(a1, (uint32_t)a2, (uint32_t)a3); break;
         case SYS_CLOSE:     ret = vfs_close(sched_current_fd_table(), (int)a1); break;
         case SYS_LSEEK:
-            if (vfs_is_tty(sched_current_fd_table(), (int)a1, console_get_vnode()) == 0) {
+            if (sys_isatty_fd((int)a1) == 0) {
                 ret = -ESPIPE;
             } else {
                 ret = vfs_lseek(sched_current_fd_table(), (int)a1, (int64_t)a2, (int)a3);
@@ -1057,7 +1075,7 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_GETGID:
         case SYS_GETEGID:       ret = 0; break;
         case SYS_ACCESS:        ret = sys_access(a1, (int)a2); break;
-        case SYS_ISATTY:        ret = vfs_is_tty(sched_current_fd_table(), (int)a1, console_get_vnode()); break;
+        case SYS_ISATTY:        ret = sys_isatty_fd((int)a1); break;
         case SYS_MPROTECT:      ret = process_mprotect(a1, (size_t)a2, (uint32_t)a3); break;
         case SYS_FTRUNCATE:     ret = vfs_ftruncate(sched_current_fd_table(), (int)a1, a2); break;
         case SYS_RENAME: {

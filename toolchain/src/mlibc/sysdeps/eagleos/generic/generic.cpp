@@ -298,6 +298,18 @@ int sys_tcgetattr(int fd, struct termios *attr) {
     if (et.c_lflag & EAGLEOS_ISIG)   attr->c_lflag |= ISIG;
     if (et.c_lflag & EAGLEOS_ICANON) attr->c_lflag |= ICANON;
     if (et.c_lflag & EAGLEOS_ECHO)   attr->c_lflag |= ECHO;
+    if (et.c_cc_vtime_vmin & EAGLEOS_TERMIOS_EXT) {
+        if (et.c_oflag & EAGLEOS_OPOST) attr->c_oflag |= OPOST;
+        if (et.c_oflag & EAGLEOS_ONLCR) attr->c_oflag |= ONLCR;
+        if (et.c_iflag & EAGLEOS_ICRNL) attr->c_iflag |= ICRNL;
+        attr->c_cc[VMIN]  = static_cast<cc_t>(et.c_cc_vtime_vmin & 0xFFU);
+        attr->c_cc[VTIME] = static_cast<cc_t>((et.c_cc_vtime_vmin >> 8) & 0xFFU);
+    } else {
+        attr->c_oflag |= (OPOST | ONLCR);
+        attr->c_iflag |= ICRNL;
+        attr->c_cc[VMIN]  = 1;
+        attr->c_cc[VTIME] = 0;
+    }
     return 0;
 }
 
@@ -306,6 +318,12 @@ int sys_tcsetattr(int fd, int, const struct termios *attr) {
     if (attr->c_lflag & ISIG)   et.c_lflag |= EAGLEOS_ISIG;
     if (attr->c_lflag & ICANON) et.c_lflag |= EAGLEOS_ICANON;
     if (attr->c_lflag & ECHO)   et.c_lflag |= EAGLEOS_ECHO;
+    if (attr->c_oflag & OPOST)  et.c_oflag |= EAGLEOS_OPOST;
+    if (attr->c_oflag & ONLCR)  et.c_oflag |= EAGLEOS_ONLCR;
+    if (attr->c_iflag & ICRNL)  et.c_iflag |= EAGLEOS_ICRNL;
+    et.c_cc_vtime_vmin = EAGLEOS_TERMIOS_EXT |
+                         (static_cast<uint32_t>(attr->c_cc[VMIN]) & 0xFFU) |
+                         ((static_cast<uint32_t>(attr->c_cc[VTIME]) & 0xFFU) << 8);
     int64_t rc = raw_syscall3(SYS_IOCTL, static_cast<uint64_t>(fd),
                               EAGLEOS_TCSETS, reinterpret_cast<uint64_t>(&et));
     return (rc < 0) ? static_cast<int>(-rc) : 0;

@@ -120,6 +120,7 @@
 #define SIGCONT  18
 #define SIGSTOP  19
 #define SIGTSTP  20
+#define SIGWINCH 28
 
 /* sigprocmask how values (matches Linux/mlibc ABI) */
 #define EAGLEOS_SIG_BLOCK   0
@@ -179,20 +180,34 @@ struct eagleos_utsname {
 #define EAGLEOS_W_OK 2
 #define EAGLEOS_R_OK 4
 
-/* TTY / termios ioctls */
-#define EAGLEOS_TCGETS     0x5401U
-#define EAGLEOS_TCSETS     0x5402U
-#define EAGLEOS_TIOCGPGRP  0x540FU
-#define EAGLEOS_TIOCSPGRP  0x5410U
-#define EAGLEOS_TIOCGWINSZ 0x5413U
+/* TTY / PTY / termios ioctls (Linux-compatible numbers) */
+#define EAGLEOS_TCGETS      0x5401U
+#define EAGLEOS_TCSETS      0x5402U
+#define EAGLEOS_TCSETSW     0x5403U
+#define EAGLEOS_TCSETSF     0x5404U
+#define EAGLEOS_TIOCSCTTY   0x540EU
+#define EAGLEOS_TIOCGPGRP   0x540FU
+#define EAGLEOS_TIOCSPGRP   0x5410U
+#define EAGLEOS_TIOCGWINSZ  0x5413U
+#define EAGLEOS_TIOCSWINSZ  0x5414U
+#define EAGLEOS_TIOCGPTN    0x80045430U
+#define EAGLEOS_TIOCSPTLCK  0x40045431U
 
-#define EAGLEOS_ISIG   0x0001U
-#define EAGLEOS_ICANON 0x0002U
-#define EAGLEOS_ECHO   0x0008U
+#define EAGLEOS_ISIG        0x0001U
+#define EAGLEOS_ICANON      0x0002U
+#define EAGLEOS_ECHO        0x0008U
+
+/* Optional c_oflag / c_iflag bits (when EAGLEOS_TERMIOS_EXT bit is set) */
+#define EAGLEOS_OPOST       0x0001U
+#define EAGLEOS_ONLCR       0x0004U
+#define EAGLEOS_ICRNL       0x0100U
+#define EAGLEOS_TERMIOS_EXT (1U << 16)
 
 struct eagleos_termios {
     uint32_t c_lflag;
-    uint32_t reserved[3];
+    uint32_t c_oflag;
+    uint32_t c_iflag;
+    uint32_t c_cc_vtime_vmin; /* [7:0]=VMIN, [15:8]=VTIME (0.1s), [16]=EAGLEOS_TERMIOS_EXT */
 };
 
 struct eagleos_winsize {

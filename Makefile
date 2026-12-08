@@ -41,6 +41,7 @@ SOURCES := \
     kernel/drivers/part.c \
     kernel/drivers/pci.c \
     kernel/drivers/pic.c \
+    kernel/drivers/pty.c \
     kernel/drivers/rtc.c \
     kernel/drivers/serial.c \
     kernel/drivers/touchpad.c \
@@ -62,6 +63,7 @@ SOURCES := \
     kernel/fs/devfs.c \
     kernel/fs/ext2.c \
     kernel/fs/fat32.c \
+    kernel/fs/procfs.c \
     kernel/fs/ramfs.c \
     kernel/fs/shmfs.c \
     kernel/fs/tarfs.c \
@@ -275,7 +277,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.17.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.18.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed

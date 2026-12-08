@@ -95,6 +95,7 @@ struct vfs_ops {
                   struct vfs_node *new_dir, const char *new_name);
     int (*readdir)(struct vfs_node *dir, size_t index, struct vfs_dirent *out);
     int (*poll)(struct vfs_node *node, uint32_t events);
+    int (*open)(struct vfs_node *node, uint32_t flags, struct vfs_node **replace_out);
     void (*release)(struct vfs_node *node);
 };
 
