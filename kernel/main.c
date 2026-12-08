@@ -31,10 +31,12 @@
 #include <eagleos/tarfs.h>
 #include <eagleos/timer.h>
 #include <eagleos/vfs.h>
+#include <eagleos/net.h>
 #include <eagleos/virtio_blk.h>
+#include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.9.0"
+#define EAGLEOS_VERSION "0.10.0-10.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -173,11 +175,15 @@ void kmain(void)
     /* PCI bus enumeration + VirtIO-blk + SATA AHCI + persistent ext2 mount at /mnt */
     pci_init();
     blkdev_init();
+    net_init();
     serial_write("[OK] PCI bus enumerated.\n");
 
     if (memory_ready && heap_ready) {
         if (virtio_blk_init()) {
             serial_write("[OK] VirtIO-blk storage online (/dev/vda).\n");
+        }
+        if (virtio_net_init()) {
+            serial_write("[OK] VirtIO-net interface online (eth0).\n");
         }
         size_t ahci_drives = ahci_init();
         if (ahci_drives > 0U) {
@@ -257,6 +263,8 @@ void kmain(void)
     }
 
     __asm__ volatile ("sti" ::: "memory");
+
+    net_start_rx_thread();
 
     if (vfs_ready && sched_ready) {
         const char *pid1_path = "/bin/eagled";

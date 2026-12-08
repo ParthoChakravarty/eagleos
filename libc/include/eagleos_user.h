@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.9.0 ABI: 0..68) */
+/* Syscall wrappers (v0.10.0 ABI: 0..71) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -47,6 +47,9 @@ int sys_connect(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen);
 int sys_socketpair(int domain, int type, int protocol, int fds[2]);
 int sys_shutdown(int fd, int how);
 int sys_poll(struct eagleos_pollfd *fds, size_t nfds, int timeout_ms);
+int sys_net_info(uint32_t index, struct eagleos_net_info *out);
+int sys_net_config(const struct eagleos_net_config *cfg);
+int sys_net_ping(struct eagleos_ping_req *req);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);

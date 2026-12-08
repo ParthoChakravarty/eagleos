@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.9.0!
-POSIX x86-64 kernel (69 syscalls), dynamic ld.so + mlibc, pthreads/futexes, AF_UNIX/poll, SATA AHCI, and eagled TOML init.
-Try: eaglectl status, abitest, mlibc_dyn, pthread_test, ipc_test, or compile C natively with tcc!
+Welcome to EagleOS v0.10.0-10.1!
+POSIX x86-64 kernel (72 syscalls), VirtIO-net + Ethernet/ARP/IPv4/ICMP, dynamic ld.so + mlibc, SATA AHCI, and eagled TOML init.
+Try: ifconfig, ping 10.0.2.2, eaglectl status, abitest, or compile C natively with tcc!

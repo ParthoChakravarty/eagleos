@@ -5,6 +5,7 @@
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
 #include <eagleos/pipe.h>
+#include <eagleos/net.h>
 #include <eagleos/unix_sock.h>
 #include <eagleos/rtc.h>
 #include <eagleos/sched.h>
@@ -475,8 +476,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.9.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.9.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.10.0-10.1", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.10.0-10.1 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -738,6 +739,37 @@ static int64_t sys_poll(uint64_t user_fds, size_t nfds, int timeout_ms)
     }
 }
 
+
+static int64_t sys_net_info(uint32_t index, uint64_t user_out)
+{
+    if (user_out == 0) { return -EFAULT; }
+    struct eagleos_net_info info;
+    int rc = net_get_info(index, &info);
+    if (rc < 0) { return rc; }
+    return copy_to_user(user_out, &info, sizeof(info));
+}
+
+static int64_t sys_net_config(uint64_t user_cfg)
+{
+    if (user_cfg == 0) { return -EFAULT; }
+    struct eagleos_net_config cfg;
+    int rc = copy_from_user(&cfg, user_cfg, sizeof(cfg));
+    if (rc < 0) { return rc; }
+    cfg.name[sizeof(cfg.name) - 1U] = '\0';
+    return net_apply_config(&cfg);
+}
+
+static int64_t sys_net_ping(uint64_t user_req)
+{
+    if (user_req == 0) { return -EFAULT; }
+    struct eagleos_ping_req req;
+    int rc = copy_from_user(&req, user_req, sizeof(req));
+    if (rc < 0) { return rc; }
+    rc = icmp_ping(&req);
+    if (rc < 0) { return rc; }
+    return copy_to_user(user_req, &req, sizeof(req));
+}
+
 int64_t syscall_dispatch(struct syscall_frame *frame)
 {
     uint64_t num = frame->rax;
@@ -859,6 +891,9 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_SOCKETPAIR:    ret = sys_socketpair((int)a1, (int)a2, (int)a3, a4); break;
         case SYS_SHUTDOWN:      ret = unix_socket_shutdown(sched_current_fd_table(), (int)a1, (int)a2); break;
         case SYS_POLL:          ret = sys_poll(a1, (size_t)a2, (int)a3); break;
+        case SYS_NET_INFO:      ret = sys_net_info((uint32_t)a1, a2); break;
+        case SYS_NET_CONFIG:    ret = sys_net_config(a1); break;
+        case SYS_NET_PING:      ret = sys_net_ping(a1); break;
         default:                ret = -ENOSYS; break;
     }
 

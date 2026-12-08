@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.9.0 mlibc ABI self-tests...");
+    println("Running EagleOS v0.10.0-10.1 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -551,6 +551,27 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] AF_UNIX / SYS_POLL");
     if (!sock_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.9.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 14. Phase 10.1 L2/L3 network syscalls (SYS_NET_INFO + loopback ICMP SYS_NET_PING) */
+    bool net_ok = false;
+    {
+        struct eagleos_ping_req preq;
+        memset(&preq, 0, sizeof(preq));
+        preq.dst_ip = (127U << 24) | 1U;
+        preq.seq = 1U;
+        preq.timeout_ms = 1000U;
+        int prc = sys_net_ping(&preq);
+        bool ping_pass = (prc == 0 && preq.reply_ip == ((127U << 24) | 1U) && preq.reply_bytes == 64U);
+
+        struct eagleos_net_info ninfo;
+        int irc = sys_net_info(0U, &ninfo);
+        bool info_pass = (irc == -ENODEV) || (irc == 0 && ninfo.mtu == 1500U && ninfo.name[0] != '\0');
+        net_ok = ping_pass && info_pass;
+    }
+    println(net_ok ? "  [PASS] Phase 10.1 L2/L3 net (SYS_NET_INFO & loopback ICMP SYS_NET_PING)"
+                   : "  [FAIL] Phase 10.1 L2/L3 net");
+    if (!net_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.10.0-10.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

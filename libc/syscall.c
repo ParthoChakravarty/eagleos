@@ -379,3 +379,18 @@ int sys_poll(struct eagleos_pollfd *fds, size_t nfds, int timeout_ms)
     return (int)syscall3(SYS_POLL, (uint64_t)(uintptr_t)fds,
                          (uint64_t)nfds, (uint64_t)(int64_t)timeout_ms);
 }
+
+int sys_net_info(uint32_t index, struct eagleos_net_info *out)
+{
+    return (int)syscall2(SYS_NET_INFO, (uint64_t)index, (uint64_t)(uintptr_t)out);
+}
+
+int sys_net_config(const struct eagleos_net_config *cfg)
+{
+    return (int)syscall1(SYS_NET_CONFIG, (uint64_t)(uintptr_t)cfg);
+}
+
+int sys_net_ping(struct eagleos_ping_req *req)
+{
+    return (int)syscall1(SYS_NET_PING, (uint64_t)(uintptr_t)req);
+}

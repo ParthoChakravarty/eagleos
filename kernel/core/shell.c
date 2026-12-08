@@ -2,6 +2,7 @@
 #include <eagleos/acpi.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/framebuffer.h>
+#include <eagleos/net.h>
 #include <eagleos/pci.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
@@ -27,7 +28,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.9.0"
+#define VERSION_STRING "0.10.0-10.1"
 
 static void write_u64(uint64_t value)
 {
@@ -591,7 +592,7 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
-    /* 10. v0.9.0 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    /* 10. v0.10.0-10.1 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
     bool abi_ok = false;
     {
         int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
@@ -616,8 +617,8 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.9.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
-                         : "  [FAIL] v0.9.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+    console_write(abi_ok ? "  [PASS] v0.10.0-10.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.10.0-10.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
     console_write("Self-test summary: ");
     console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
@@ -645,6 +646,57 @@ static void diag_halt(void)
     for (;;) { __asm__ volatile ("hlt"); }
 }
 
+
+static void print_ipv4_k(uint32_t ip)
+{
+    write_u64((ip >> 24) & 0xFFU); console_putc('.');
+    write_u64((ip >> 16) & 0xFFU); console_putc('.');
+    write_u64((ip >> 8) & 0xFFU);  console_putc('.');
+    write_u64(ip & 0xFFU);
+}
+
+static void print_mac_k(const uint8_t mac[6])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 6U; i++) {
+        if (i > 0U) { console_putc(':'); }
+        console_putc(hex[(mac[i] >> 4) & 0x0FU]);
+        console_putc(hex[mac[i] & 0x0FU]);
+    }
+}
+
+static void diag_net(void)
+{
+    size_t n = netdev_count();
+    if (n == 0U) {
+        console_write("No network interfaces registered.\n");
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        struct eagleos_net_info info;
+        if (net_get_info((uint32_t)i, &info) != 0) { continue; }
+        console_write(info.name);
+        console_write(": ");
+        console_write((info.flags & EAGLEOS_NET_FLAG_UP) ? "UP" : "DOWN");
+        console_write(" mac="); print_mac_k(info.mac);
+        console_write(" ip="); print_ipv4_k(info.ip);
+        console_write(" gw="); print_ipv4_k(info.gateway);
+        console_write(" rx="); write_u64(info.rx_packets);
+        console_write(" tx="); write_u64(info.tx_packets);
+        console_putc('\n');
+    }
+    struct arp_entry_info arp[16];
+    size_t ac = arp_snapshot(arp, 16U);
+    console_write("ARP cache ("); write_u64(ac); console_write(" entries):\n");
+    for (size_t i = 0; i < ac; i++) {
+        console_write("  ");
+        print_ipv4_k(arp[i].ip);
+        console_write(" -> ");
+        print_mac_k(arp[i].mac);
+        console_putc('\n');
+    }
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -660,6 +712,7 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_ALLOC:    diag_alloc(); return 0;
         case SYSCTL_PCIINFO:  diag_pci(); return 0;
         case SYSCTL_MOUNTS:   diag_mounts(); return 0;
+        case SYSCTL_NETINFO:  diag_net(); return 0;
         default:              return -EINVAL;
     }
 }

@@ -35,6 +35,7 @@ SOURCES := \
     kernel/drivers/rtc.c \
     kernel/drivers/serial.c \
     kernel/drivers/virtio_blk.c \
+    kernel/drivers/virtio_net.c \
     kernel/core/console.c \
     kernel/core/elf.c \
     kernel/core/exception.c \
@@ -50,6 +51,11 @@ SOURCES := \
     kernel/fs/vfs.c \
     kernel/ipc/pipe.c \
     kernel/ipc/unix_sock.c \
+    kernel/net/arp.c \
+    kernel/net/eth.c \
+    kernel/net/icmp.c \
+    kernel/net/ipv4.c \
+    kernel/net/netdev.c \
     kernel/mm/heap.c \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \
@@ -96,6 +102,8 @@ USER_BINS := \
     $(USER_BUILD)/bin/date \
     $(USER_BUILD)/bin/sleep \
     $(USER_BUILD)/bin/forktest \
+    $(USER_BUILD)/bin/ifconfig \
+    $(USER_BUILD)/bin/ping \
     $(USER_BUILD)/bin/abitest \
     $(USER_BUILD)/bin/faulttest
 
@@ -149,6 +157,7 @@ USER_LDFLAGS := \
 QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,zoom-to-fit=on
 QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
+QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off
 
 .PHONY: all kernel userland initramfs disk image iso run run-ahci run-iso run-bios font toolchain ports check clean help
 
@@ -231,7 +240,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.9.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.10.0-10.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -273,7 +282,7 @@ run: image $(DISK_IMG)
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
-	    $(QEMU_DISK_ARGS) \
+	    $(QEMU_DISK_ARGS) $(QEMU_NET_ARGS) \
 	    -serial stdio -monitor vc
 
 run-ahci: image $(DISK_IMG)
@@ -281,18 +290,18 @@ run-ahci: image $(DISK_IMG)
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
-	    $(QEMU_AHCI_ARGS) \
+	    $(QEMU_AHCI_ARGS) $(QEMU_NET_ARGS) \
 	    -serial stdio -monitor vc
 
 run-iso: iso $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
-	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor vc
+	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) $(QEMU_NET_ARGS) -serial stdio -monitor vc
 
 run-bios: iso $(DISK_IMG)
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 $(QEMU_VIDEO_ARGS) -cdrom $(ISO) \
-	    -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor vc
+	    -boot d $(QEMU_DISK_ARGS) $(QEMU_NET_ARGS) -serial stdio -monitor vc
 
 check: $(KERNEL) $(USER_BINS)
 	@echo "Checking kernel ELF (must have zero unresolved symbols and zero SSE/x87)..."

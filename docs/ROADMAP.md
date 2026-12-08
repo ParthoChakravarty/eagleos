@@ -56,13 +56,23 @@ open-source software compiles cleanly for EagleOS.
   - Built declarative TOML PID 1 supervisor `/bin/eagled` (`/etc/eagled.toml`), `/run/eagled.sock` `AF_UNIX` control API, and `/bin/eaglectl` CLI with safe fallback to `/bin/init`.
   - Updated `toolchain/build-toolchain.sh` Step 5 to stage all `mlibc` stub `.so` libraries (`libpthread.so`, `libm.so`, `libdl.so`, `librt.so`, `libutil.so`, `libresolv.so`, `libssp.so`) alongside `ld.so` and `libc.so`.
 
-- **v0.9.0 (Current — Phase 9.5 Complete: Dynamic Ports, Native `tcc` Self-Hosting, & Release Polish)**:
+- **v0.9.0 (Phase 9.5 Complete: Dynamic Ports, Native `tcc` Self-Hosting, & Release Polish)**:
   - Added reproducible dynamic `ports/` recipes (`ports/build-ports.sh`, `make ports`) building dynamic `toybox`, `lua`, `kilo`, `dash`, and Tiny C Compiler (`tcc`) + native C SDK (`/mnt/usr/{include,lib}`) on a 32 MiB persistent `ext2` disk image.
   - Upgraded `/bin/sleep` to POSIX seconds (fixing `eagled.toml` `heartbeat` supervision), raised initial user stack to 256 KiB (`ELF_USER_STACK_PAGES = 64`), fixed `eagled` stack usage (`static parsed[]`), preserved `PF_X` on shared `PT_LOAD` pages in `elf.c`, fixed QEMU AHCI port (`bus=ide.1`), and silenced `crtendS.o` linker notes with `-Wl,-z,noexecstack`.
 
 ---
 
+- **v0.10.0-10.1 (Current — Phase 10.1: `VirtIO-net` & L2/L3 Core)**:
+  - Driver-agnostic `struct netdev` layer (`kernel/net/netdev.c`) with background `netrx` polling thread.
+  - Legacy PCI `VirtIO-net` (`1AF4:1000`) driver (`kernel/drivers/virtio_net.c`) with 10-byte legacy header, 32-slot RX ring, and 16-slot TX ring.
+  - Ethernet II (`eth.c`), 32-entry ARP cache + responder (`arp.c`), IPv4 + RFC 1071 checksums + loopback (`ipv4.c`), and ICMP Echo Request/Reply (`icmp.c`).
+  - Network syscalls (`SYS_NET_INFO`, `SYS_NET_CONFIG`, `SYS_NET_PING`), `/bin/ifconfig`, `/bin/ping`, and expanded 14-suite `/bin/abitest`.
+
 ## Upcoming Milestones
 
-- **v0.10.0 (Networking & Unified Package Manager `pkg`)** — VirtIO-net & Intel e1000e (`8086:15D7`), ARP/IPv4/UDP/TCP/DNS/BSD sockets, and the native `pkg` package manager (`.epkg` format supporting both Unix CLI tools and `.app` GUI bundles).
+- **v0.10.0 (Phases 10.2 – 10.5: `AF_INET`, UDP/DHCP/DNS, TCP/HTTP, `pkg`, & `e1000e`)**:
+  - **10.2:** Shared socket dispatcher (`AF_UNIX` + `AF_INET`), kernel UDP + `poll()`, `/bin/dhcpc` (`eagled` service), DNS resolver (`/etc/resolv.conf`, `/bin/nslookup`).
+  - **10.3:** Kernel TCP (`SOCK_STREAM` handshake, window, retransmit timer, `poll()`) and `/bin/fetch` HTTP/1.1 client.
+  - **10.4:** Native `pkg` package manager (`.pkg` format with strict `PKGINFO` validation for CLI tools & `.app` bundles, `pkg init`, `pkg init --template`, `pkg build`, `pkg install`).
+  - **10.5:** Dedicated Intel `e1000e` driver (`8086:10D3` QEMU -> `8086:15D7` `I219-LM` bare metal) and v0.10.0 release polish.
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

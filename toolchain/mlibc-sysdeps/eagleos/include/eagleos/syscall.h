@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.9.0 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+/* Native EagleOS v0.10.0 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
 #define SYS_EXIT          0ULL
 #define SYS_READ          1ULL
 #define SYS_WRITE         2ULL
@@ -73,6 +73,9 @@
 #define SYS_SOCKETPAIR    66ULL
 #define SYS_SHUTDOWN      67ULL
 #define SYS_POLL          68ULL
+#define SYS_NET_INFO      69ULL
+#define SYS_NET_CONFIG    70ULL
+#define SYS_NET_PING      71ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -87,6 +90,7 @@
 #define SYSCTL_ALLOC    10U
 #define SYSCTL_PCIINFO  11U
 #define SYSCTL_MOUNTS   12U
+#define SYSCTL_NETINFO  13U
 
 /* Standard POSIX signals */
 #define SIGHUP   1
@@ -258,6 +262,52 @@ struct eagleos_dirent {
     uint32_t mode;
     uint64_t size;
     char name[EAGLEOS_NAME_MAX + 1U];
+};
+
+/* Phase 10.1 Network control & ICMP ping ABI */
+#define EAGLEOS_NET_FLAG_UP      0x0001U
+#define EAGLEOS_NET_FLAG_LINK    0x0002U
+
+struct eagleos_net_info {
+    char name[16];
+    uint8_t mac[6];
+    uint16_t mtu;
+    uint32_t flags;
+    uint32_t ip;       /* Host byte order: (a<<24)|(b<<16)|(c<<8)|d */
+    uint32_t netmask;
+    uint32_t gateway;
+    uint64_t tx_packets;
+    uint64_t rx_packets;
+    uint64_t tx_bytes;
+    uint64_t rx_bytes;
+    uint64_t tx_errors;
+    uint64_t rx_errors;
+};
+
+#define EAGLEOS_NET_CFG_IP      0x0001U
+#define EAGLEOS_NET_CFG_MASK    0x0002U
+#define EAGLEOS_NET_CFG_GW      0x0004U
+#define EAGLEOS_NET_CFG_UP      0x0008U
+
+struct eagleos_net_config {
+    char name[16];
+    uint32_t set_mask;
+    uint32_t ip;
+    uint32_t netmask;
+    uint32_t gateway;
+    uint32_t up;
+};
+
+struct eagleos_ping_req {
+    uint32_t dst_ip;      /* In: host byte order */
+    uint16_t seq;         /* In: ICMP sequence number */
+    uint16_t reserved;
+    uint32_t timeout_ms;  /* In: timeout in ms (capped at 10000) */
+    uint32_t reply_ip;    /* Out: responder IPv4 (host byte order) */
+    uint32_t rtt_ms;      /* Out: round-trip time in ms */
+    uint16_t reply_bytes; /* Out: ICMP bytes received */
+    uint8_t reply_ttl;    /* Out: IPv4 TTL of reply */
+    uint8_t pad;
 };
 
 #ifdef EAGLEOS_KERNEL
