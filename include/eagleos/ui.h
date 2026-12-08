@@ -12,20 +12,20 @@
 #define UI_FONT_SANS_PATH "/usr/share/fonts/LiberationSans-Regular.ttf"
 #define UI_FONT_MONO_PATH "/usr/share/fonts/LiberationMono-Regular.ttf"
 
-/* EagleOS Dark Slate Theme Palette (0x00RRGGBB) */
-#define UI_COL_BG           0x0F172AU
-#define UI_COL_SURFACE      0x1E293BU
-#define UI_COL_CARD         0x111827U
-#define UI_COL_BORDER       0x334155U
-#define UI_COL_BORDER_FOCUS 0x38BDF8U
-#define UI_COL_ACCENT       0x0EA5E9U
-#define UI_COL_ACCENT_LIGHT 0x38BDF8U
-#define UI_COL_TEXT         0xF8FAFCU
+/* EagleOS v0.11.1 Refined Dark macOS Theme Palette (0x00RRGGBB) */
+#define UI_COL_BG           0x141923U
+#define UI_COL_SURFACE      0x1E2533U
+#define UI_COL_CARD         0x19202CU
+#define UI_COL_BORDER       0x333D4FU
+#define UI_COL_BORDER_FOCUS 0x4B9CE2U
+#define UI_COL_ACCENT       0x0A84FFU
+#define UI_COL_ACCENT_LIGHT 0x409CFFU
+#define UI_COL_TEXT         0xF5F7FAU
 #define UI_COL_TEXT_DIM     0xCBD5E1U
-#define UI_COL_MUTED        0x94A3B8U
-#define UI_COL_SUCCESS      0x10B981U
-#define UI_COL_WARN         0xF59E0BU
-#define UI_COL_DANGER       0xEF4444U
+#define UI_COL_MUTED        0x8E9BB0U
+#define UI_COL_SUCCESS      0x30D158U
+#define UI_COL_WARN         0xFF9F0AU
+#define UI_COL_DANGER       0xFF453AU
 
 /* Pixel surface supporting optional hardware channel shifts and dirty-rect clipping */
 struct ui_surface {
@@ -68,6 +68,9 @@ struct ui_scrollbox_state {
     int content_h;
     int view_x, view_y, view_w, view_h;
     int saved_cx0, saved_cy0, saved_cx1, saved_cy1;
+    bool dragging;
+    int drag_grab_y;
+    bool hovered_bar;
 };
 
 struct ui_window {
@@ -86,7 +89,7 @@ void ui_surface_init_fb(struct ui_surface *s, uint32_t *pixels, const struct eag
 void ui_surface_set_clip(struct ui_surface *s, int x0, int y0, int x1, int y1);
 void ui_surface_reset_clip(struct ui_surface *s);
 
-/* ---- 2D Drawing Primitives ---- */
+/* ---- 2D Drawing Primitives & Frosted Glass Blur ---- */
 uint32_t ui_pack_rgb(const struct ui_surface *s, uint32_t rgb);
 void ui_put_px(struct ui_surface *s, int x, int y, uint32_t rgb);
 void ui_blend_px(struct ui_surface *s, int x, int y, uint32_t rgb, uint32_t alpha);
@@ -94,10 +97,15 @@ void ui_fill_rect(struct ui_surface *s, int x, int y, int w, int h, uint32_t rgb
 void ui_fill_rect_alpha(struct ui_surface *s, int x, int y, int w, int h, uint32_t rgb, uint32_t alpha);
 void ui_fill_rounded_rect(struct ui_surface *s, int x, int y, int w, int h, int radius, uint32_t rgb);
 void ui_fill_rounded_rect_alpha(struct ui_surface *s, int x, int y, int w, int h, int radius, uint32_t rgb, uint32_t alpha);
+void ui_draw_rounded_outline(struct ui_surface *s, int x, int y, int w, int h, int radius, uint32_t rgb, uint32_t alpha);
 void ui_draw_outline(struct ui_surface *s, int x, int y, int w, int h, uint32_t rgb);
 void ui_draw_hline(struct ui_surface *s, int x, int y, int w, uint32_t rgb);
+void ui_draw_hline_alpha(struct ui_surface *s, int x, int y, int w, uint32_t rgb, uint32_t alpha);
+void ui_blur_rect(struct ui_surface *s, int x, int y, int w, int h, int radius);
 void ui_blit_rgb_buffer(struct ui_surface *dst, int dst_x, int dst_y,
                         const uint32_t *src_rgb, int src_w, int src_h);
+void ui_blit_rgb_rounded_bottom(struct ui_surface *dst, int dst_x, int dst_y,
+                                const uint32_t *src_rgb, int src_w, int src_h, int radius);
 
 /* ---- Runtime TrueType Typography (with built-in 9x18 AA fallback) ---- */
 ui_font_t *ui_font_load(const char *ttf_path, int px_size);

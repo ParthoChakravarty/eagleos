@@ -1,10 +1,10 @@
 /*
- * EagleOS v0.11.0 Files.app (/mnt/Applications/Files.app/files, /bin/files)
- * Interactive GUI File Manager built with /lib/libeagleui.so:
- *   - Quick navigation buttons (Up, /, /mnt, Apps, Trash) + path bar
- *   - Sorted scrollable directory listing (dirs & .app bundles first, then files)
- *   - Live text preview pane + Open/Launch (.app bundles & executables)
- *   - Move to Trash (/mnt/.Trash) & Empty Trash support
+ * EagleOS v0.11.1 Files.app (/mnt/Applications/Files.app/files, /bin/files)
+ * Interactive GUI File Manager:
+ *   - Full keyboard navigation: Up/Down select + auto-scroll, Enter open/launch,
+ *     Backspace parent dir, PageUp/PageDown scroll
+ *   - Responsive layout adapting live to window resize & maximize
+ *   - Draggable scrollbar thumb via libeagleui.so ui_scrollbox
  */
 #include <eagleos/ui.h>
 
@@ -75,7 +75,7 @@ static void load_preview(struct files_app *app)
     join_path(full, sizeof(full), app->cwd, it->name);
 
     if (it->is_app) {
-        snprintf(app->preview, sizeof(app->preview), "EagleOS .app bundle — click Open to launch");
+        snprintf(app->preview, sizeof(app->preview), "EagleOS .app bundle — press Enter or click Open");
         return;
     }
     if (it->is_dir) {
@@ -93,9 +93,8 @@ static void load_preview(struct files_app *app)
     fclose(fp);
     raw[n] = '\0';
 
-    /* Detect ELF binary vs printable text */
     if (n >= 4U && raw[0] == 0x7F && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'F') {
-        snprintf(app->preview, sizeof(app->preview), "ELF64 executable (%llu bytes) — click Open to run",
+        snprintf(app->preview, sizeof(app->preview), "ELF64 executable (%llu bytes) — press Enter to run",
                  (unsigned long long)it->size);
         return;
     }
@@ -108,6 +107,19 @@ static void load_preview(struct files_app *app)
     }
     app->preview[o] = '\0';
     if (o == 0U) { snprintf(app->preview, sizeof(app->preview), "(empty file)"); }
+}
+
+static void ensure_selected_visible(struct files_app *app, int list_h)
+{
+    if (app->selected < 0 || list_h <= ROW_H) { return; }
+    int item_top = app->selected * ROW_H;
+    int item_bot = item_top + ROW_H + 6;
+    if (item_top < app->sb.scroll_y) {
+        app->sb.scroll_y = item_top;
+    } else if (item_bot > app->sb.scroll_y + list_h - 6) {
+        app->sb.scroll_y = item_bot - (list_h - 6);
+    }
+    if (app->sb.scroll_y < 0) { app->sb.scroll_y = 0; }
 }
 
 static void refresh_dir(struct files_app *app)
@@ -126,7 +138,6 @@ static void refresh_dir(struct files_app *app)
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && app->count < MAX_ENTRIES) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) { continue; }
-        /* Hide .Trash when browsing /mnt root unless inside Trash */
         if (strcmp(app->cwd, "/mnt") == 0 && strcmp(ent->d_name, ".Trash") == 0) { continue; }
 
         char full[300];
@@ -146,6 +157,10 @@ static void refresh_dir(struct files_app *app)
 
     if (app->count > 1) {
         qsort(app->items, (size_t)app->count, sizeof(struct fs_item), cmp_items);
+    }
+    if (app->count > 0) {
+        app->selected = 0;
+        load_preview(app);
     }
     snprintf(app->status, sizeof(app->status), "%d item(s) in %.64s", app->count, app->cwd);
 }
@@ -185,10 +200,7 @@ static void launch_app_bundle(struct files_app *app, const char *bundle_dir, int
     char pinfo[320];
     snprintf(pinfo, sizeof(pinfo), "%.240s/PKGINFO", bundle_dir);
     FILE *fp = fopen(pinfo, "r");
-    if (!fp) {
-        navigate_to(app, bundle_dir);
-        return;
-    }
+    if (!fp) { navigate_to(app, bundle_dir); return; }
     char bin[64] = "";
     char line[160];
     while (fgets(line, sizeof(line), fp) != NULL) {
@@ -224,11 +236,9 @@ static void open_selected(struct files_app *app, int wm_sock, int wm_shm)
     char full[300];
     join_path(full, sizeof(full), app->cwd, it->name);
 
-    if (it->is_app) {
-        launch_app_bundle(app, full, wm_sock, wm_shm);
-    } else if (it->is_dir) {
-        navigate_to(app, full);
-    } else if (it->is_exec) {
+    if (it->is_app) { launch_app_bundle(app, full, wm_sock, wm_shm); }
+    else if (it->is_dir) { navigate_to(app, full); }
+    else if (it->is_exec) {
         spawn_binary(full, wm_sock, wm_shm);
         snprintf(app->status, sizeof(app->status), "Launched %.64s", it->name);
     } else {
@@ -243,7 +253,6 @@ static void trash_selected(struct files_app *app)
     char full[300];
     join_path(full, sizeof(full), app->cwd, it->name);
 
-    /* If already in /mnt/.Trash, delete permanently */
     if (strcmp(app->cwd, TRASH_DIR) == 0) {
         int rc = it->is_dir ? rmdir(full) : unlink(full);
         snprintf(app->status, sizeof(app->status),
@@ -252,7 +261,6 @@ static void trash_selected(struct files_app *app)
         return;
     }
 
-    /* On /mnt, move into /mnt/.Trash via rename() */
     if (strncmp(full, "/mnt/", 5) == 0) {
         (void)mkdir(TRASH_DIR, 0755);
         char dst[320];
@@ -264,7 +272,6 @@ static void trash_selected(struct files_app *app)
         }
     }
 
-    /* Fallback on RAMFS: unlink regular files */
     if (!it->is_dir && unlink(full) == 0) {
         snprintf(app->status, sizeof(app->status), "Removed %.48s", it->name);
         refresh_dir(app);
@@ -302,7 +309,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.11.0 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.11.1 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");
@@ -317,23 +324,46 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     struct ui_surface *s = &w->surf;
     ui_fill_rect(s, 0, 0, s->width, s->height, UI_COL_BG);
 
-    /* Top navigation buttons */
+    /* Responsive vertical layout */
+    int list_x = 10, list_y = 70, list_w = s->width - 20;
+    int ay = s->height - 38;
+    int prev_y = ay - 32;
+    int list_h = prev_y - list_y - 6;
+    if (list_h < 60) { list_h = 60; }
+
+    /* Keyboard navigation when focused */
+    if (w->input.focused && w->input.key_pressed) {
+        uint16_t sc = w->input.key_scancode;
+        uint32_t cp = w->input.key_cp;
+        if (sc == 0x148U) { /* Up arrow */
+            if (app->count > 0) {
+                app->selected = (app->selected > 0) ? (app->selected - 1) : 0;
+                load_preview(app);
+                ensure_selected_visible(app, list_h);
+            }
+        } else if (sc == 0x150U) { /* Down arrow */
+            if (app->count > 0) {
+                if (app->selected < 0) { app->selected = 0; }
+                else if (app->selected + 1 < app->count) { app->selected++; }
+                load_preview(app);
+                ensure_selected_visible(app, list_h);
+            }
+        } else if (sc == 0x1CU || cp == '\n') { /* Enter */
+            open_selected(app, w->sock_fd, w->shm_fd);
+        } else if (sc == 0x0EU || cp == '\b') { /* Backspace */
+            navigate_up(app);
+        }
+    }
+
+    /* Top navigation bar */
     int bx = 10, by = 8;
-    if (ui_button(s, sans, &w->input, bx, by, 44, 26, "Up", UI_COL_ACCENT_LIGHT)) {
-        navigate_up(app);
-    }
+    if (ui_button(s, sans, &w->input, bx, by, 44, 26, "Up", UI_COL_ACCENT_LIGHT)) { navigate_up(app); }
     bx += 50;
-    if (ui_button(s, sans, &w->input, bx, by, 40, 26, "/", UI_COL_ACCENT_LIGHT)) {
-        navigate_to(app, "/");
-    }
+    if (ui_button(s, sans, &w->input, bx, by, 40, 26, "/", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/"); }
     bx += 46;
-    if (ui_button(s, sans, &w->input, bx, by, 54, 26, "/mnt", UI_COL_ACCENT_LIGHT)) {
-        navigate_to(app, "/mnt");
-    }
+    if (ui_button(s, sans, &w->input, bx, by, 54, 26, "/mnt", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/mnt"); }
     bx += 60;
-    if (ui_button(s, sans, &w->input, bx, by, 56, 26, "Apps", 0xA855F7U)) {
-        navigate_to(app, "/mnt/Applications");
-    }
+    if (ui_button(s, sans, &w->input, bx, by, 56, 26, "Apps", 0xA855F7U)) { navigate_to(app, "/mnt/Applications"); }
     bx += 62;
     if (ui_button(s, sans, &w->input, bx, by, 60, 26, "Trash", UI_COL_DANGER)) {
         (void)mkdir(TRASH_DIR, 0755);
@@ -341,18 +371,18 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     }
 
     /* Path bar */
-    ui_fill_rounded_rect(s, 10, 40, s->width - 20, 24, 4, UI_COL_SURFACE);
-    ui_draw_outline(s, 10, 40, s->width - 20, 24, UI_COL_BORDER);
+    ui_fill_rounded_rect(s, 10, 40, s->width - 20, 24, 5, UI_COL_SURFACE);
+    ui_draw_rounded_outline(s, 10, 40, s->width - 20, 24, 5, 0xFFFFFFU, 26U);
     ui_draw_text_clipped(s, mono, 18, 44, s->width - 36, app->cwd, UI_COL_ACCENT_LIGHT);
 
-    /* Scrollable directory list */
-    int list_x = 10, list_y = 70, list_w = s->width - 20, list_h = 136;
+    /* Scrollable directory list (with draggable scrollbar + PgUp/PgDn) */
     int content_h = app->count * ROW_H + 8;
     ui_scrollbox_begin(s, &w->input, list_x, list_y, list_w, list_h, content_h, &app->sb);
 
     bool lclick = ((w->input.buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U) &&
                   ((w->input.prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
-    bool in_list = (w->input.mx >= list_x + 2 && w->input.mx < list_x + list_w - 10 &&
+    bool in_list = !app->sb.dragging &&
+                   (w->input.mx >= list_x + 2 && w->input.mx < list_x + list_w - 14 &&
                     w->input.my >= list_y + 2 && w->input.my < list_y + list_h - 2);
 
     for (int i = 0; i < app->count; i++) {
@@ -362,7 +392,6 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
         bool hover = in_list && (w->input.my >= ry && w->input.my < ry + ROW_H);
         if (lclick && hover) {
             if (app->selected == i) {
-                /* Second click on same selected item opens/launches it */
                 open_selected(app, w->sock_fd, w->shm_fd);
                 break;
             }
@@ -371,17 +400,18 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
         }
 
         if (i == app->selected) {
-            ui_fill_rect(s, list_x + 3, ry, list_w - 14, ROW_H - 1, 0x1E3A5FU);
+            ui_fill_rounded_rect(s, list_x + 4, ry, list_w - 18, ROW_H - 1, 4, UI_COL_ACCENT);
         } else if (hover) {
-            ui_fill_rect(s, list_x + 3, ry, list_w - 14, ROW_H - 1, UI_COL_SURFACE);
+            ui_fill_rounded_rect(s, list_x + 4, ry, list_w - 18, ROW_H - 1, 4, UI_COL_SURFACE);
         }
 
         const struct fs_item *it = &app->items[i];
         const char *tag = it->is_app ? "[APP]" : (it->is_dir ? "[DIR]" : (it->is_exec ? "[BIN]" : "     "));
-        uint32_t tag_col = it->is_app ? 0xC084FCU : (it->is_dir ? UI_COL_WARN : (it->is_exec ? UI_COL_SUCCESS : UI_COL_MUTED));
-        ui_draw_text(s, mono, list_x + 8, ry + 4, tag, tag_col);
-        ui_draw_text_clipped(s, sans, list_x + 56, ry + 4, list_w - 140, it->name,
-                             (i == app->selected) ? UI_COL_TEXT : UI_COL_TEXT_DIM);
+        uint32_t tag_col = (i == app->selected) ? 0xFFFFFFU
+                                                : (it->is_app ? 0xC084FCU : (it->is_dir ? UI_COL_WARN : (it->is_exec ? UI_COL_SUCCESS : UI_COL_MUTED)));
+        ui_draw_text(s, mono, list_x + 10, ry + 4, tag, tag_col);
+        ui_draw_text_clipped(s, sans, list_x + 58, ry + 4, list_w - 144, it->name,
+                             (i == app->selected) ? 0xFFFFFFU : UI_COL_TEXT_DIM);
 
         if (!it->is_dir) {
             char sz[24];
@@ -391,31 +421,31 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
                 snprintf(sz, sizeof(sz), "%llu B", (unsigned long long)it->size);
             }
             int sw = ui_text_width(mono, sz);
-            ui_draw_text(s, mono, list_x + list_w - 16 - sw, ry + 4, sz, UI_COL_MUTED);
+            ui_draw_text(s, mono, list_x + list_w - 20 - sw, ry + 4, sz,
+                         (i == app->selected) ? 0xE2E8F0U : UI_COL_MUTED);
         }
     }
     ui_scrollbox_end(s, &app->sb);
 
     /* Preview & status strip */
-    ui_fill_rect(s, 10, 212, s->width - 20, 26, UI_COL_CARD);
-    ui_draw_outline(s, 10, 212, s->width - 20, 26, UI_COL_BORDER);
+    ui_fill_rounded_rect(s, 10, prev_y, s->width - 20, 26, 5, UI_COL_CARD);
+    ui_draw_rounded_outline(s, 10, prev_y, s->width - 20, 26, 5, 0xFFFFFFU, 24U);
     const char *info_line = (app->preview[0] != '\0') ? app->preview : app->status;
-    ui_draw_text_clipped(s, mono, 16, 217, s->width - 32, info_line, UI_COL_TEXT_DIM);
+    ui_draw_text_clipped(s, mono, 16, prev_y + 5, s->width - 32, info_line, UI_COL_TEXT_DIM);
 
     /* Bottom action buttons */
-    int ay = 244;
-    if (ui_button(s, sans, &w->input, 10, ay, 86, 28, "Open", UI_COL_ACCENT_LIGHT)) {
+    if (ui_button(s, sans, &w->input, 10, ay, 82, 28, "Open", UI_COL_ACCENT_LIGHT)) {
         open_selected(app, w->sock_fd, w->shm_fd);
     }
-    if (ui_button(s, sans, &w->input, 104, ay, 114, 28, "Move to Trash", UI_COL_DANGER)) {
+    if (ui_button(s, sans, &w->input, 98, ay, 114, 28, "Move to Trash", UI_COL_DANGER)) {
         trash_selected(app);
     }
     if (strcmp(app->cwd, TRASH_DIR) == 0) {
-        if (ui_button(s, sans, &w->input, 226, ay, 118, 28, "Empty Trash", UI_COL_WARN)) {
+        if (ui_button(s, sans, &w->input, 218, ay, 114, 28, "Empty Trash", UI_COL_WARN)) {
             empty_trash(app);
         }
     } else {
-        if (ui_button(s, sans, &w->input, 226, ay, 118, 28, "+ New Note", UI_COL_SUCCESS)) {
+        if (ui_button(s, sans, &w->input, 218, ay, 114, 28, "+ New Note", UI_COL_SUCCESS)) {
             create_sample_note(app);
         }
     }

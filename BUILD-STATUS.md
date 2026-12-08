@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.11.0 (Final Desktop Release)
+# Build and validation status — EagleOS v0.11.1 (macOS Visual Polish & Window Ergonomics)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, zero unresolved symbols, zero SSE/x87 across 53 objects). Includes bare-metal Intel `I219-LM` (`8086:15D7`), LAPIC PIT fix, Limine `-v`/`noe1000e` menu, `/dev/fb0`, `/dev/shm` zero-copy `MAP_SHARED`, PS/2 IntelliMouse (`IRQ12`), non-blocking `AF_UNIX` (16 KiB ring) + pipes.
-- **Shared GUI Toolkit (`/lib/libeagleui.so`):** Pure-C runtime TrueType rasterizer (`LiberationSans-Regular.ttf` + `LiberationMono-Regular.ttf`), clipped 2D rounded primitives, Dark Slate widget library, and scroll-coalescing window IPC.
-- **Native Desktop Suite:** Dirty-rect **`/bin/eagledm`** + **`Terminal.app`**, **`Files.app`**, **`/bin/sysmon`**, **`/bin/fontview`**, **`/bin/guihello`**, and hybrid GUI/CLI **`HelloApp.app`** — all compiled and linked dynamically against `libeagleui.so` with `-O2 -Wall -Wextra -Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 53 objects, 0 unresolved, 0 SSE/x87).
+- **Shared GUI Toolkit (`/lib/libeagleui.so`):** Analytical AA rounded corners, 2-pass separable frosted-glass blur (`ui_blur_rect`), draggable scrollbars, runtime TrueType rendering, and transparent `WM_MSG_RESIZE` `/dev/shm` remapping.
+- **Desktop & Native Apps:** `eagledm` (frosted Top Panel + Icon Dock + live resize + true maximize/restore), `Terminal.app` (resizable cols/rows + draggable scrollbar + PgUp/PgDn), `Files.app` (full keyboard nav + resizable layout + draggable scrollbar), `sysmon`, `fontview`, `guihello`, and `helloapp` all compiled and linked with `-O2 -Wall -Wextra -Werror`.

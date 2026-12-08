@@ -114,11 +114,17 @@ open-source software compiles cleanly for EagleOS.
   - Bundled `LiberationSans-Regular.ttf` and `LiberationMono-Regular.ttf` in `/usr/share/fonts/` (available even on RAMFS-only bare-metal USB boots) and added optional `ports/freetype.sh`.
   - Refactored `eagledm`, `sysmon`, and `guihello` to link dynamically against `-leagleui` (eliminating per-app font/widget duplication) and added **`/bin/fontview`** (multi-size TrueType & widget showcase).
 
-- **v0.11.0 (Current — Phase 11.4 Complete: `Terminal.app`, `Files.app`, GUI `HelloApp.app`, & Non-Blocking Desktop IPC)**:
+- **v0.11.0 (Phase 11.4: `Terminal.app`, `Files.app`, GUI `HelloApp.app`, & Non-Blocking Desktop IPC)**:
   - Baked in non-blocking `AF_UNIX` (`F_SETFL`/`F_GETFL` `O_NONBLOCK` + 16 KiB `UNIX_RING_CAP`), non-blocking `VFS_TYPE_PIPE` reads, `/bin/sh` EOF exit on closed pipes, `eagledm` non-blocking atomic TX queues (`POLLOUT`), and mouse/scroll burst coalescing in both `eagledm` and `libeagleui.so`.
   - Shipped **`Terminal.app`** (`userland/wm/terminal.c` -> `/mnt/Applications/Terminal.app` + `/bin/terminal`): interactive GUI terminal emulator running `/bin/sh` over pipes with ANSI SGR colors, cursor movement, arrow keys, Tab completion, `Ctrl+C`, and 240-line mouse-wheel scrollback.
   - Shipped **`Files.app`** (`userland/wm/files.c` -> `/mnt/Applications/Files.app` + `/bin/files`): native GUI file manager with quick navigation (`Up`, `/`, `/mnt`, `Apps`, `Trash`), sorted scrollable directory list, live text preview, double-click `.app` bundle launching, and `/mnt/.Trash` Move-to-Trash + Empty Trash.
   - Upgraded **`HelloApp.app`** (`userland/examples/helloapp.c`) into a hybrid native GUI + headless CLI `.app` bundle dynamically linked to `/lib/libeagleui.so`.
+
+- **v0.11.1 (Current — Windowing Ergonomics & macOS Visual Polish)**:
+  - Added `WM_MSG_RESIZE` (`107U`) with zero-copy `/dev/shm/wm_<id>_<gen>` reallocation, live edge/corner window resizing, and true **Maximize / Restore** on the green traffic-light button.
+  - Upgraded `libeagleui.so` with analytical anti-aliased rounded rectangles/outlines, fast 2-pass separable frosted-glass backdrop blur (`ui_blur_rect`), and **draggable scrollbar thumbs** + click-on-track + `PageUp`/`PageDown` support.
+  - Redesigned `eagledm` with a dark mesh wallpaper, frosted-glass Top Panel, 10 px rounded windows with 3-layer shadows and hover traffic lights (`x`, `-`, `+`), and a frosted **Icon Dock** with custom vector squircle app icons, hover tooltips, and active-app indicator dots.
+  - Upgraded **`Terminal.app`** (dynamic columns/rows on resize/maximize, draggable scrollbar, `PageUp`/`PageDown` scrollback) and **`Files.app`** (full `Up`/`Down`/`Enter`/`Backspace`/`PageUp`/`PageDown` keyboard navigation, responsive resize layout, and draggable scrollbar).
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

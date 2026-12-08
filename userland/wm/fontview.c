@@ -24,8 +24,12 @@ static void render_fontview(struct ui_window *w,
     (void)ui_textbox(s, f14, &w->input, 12, 24, s->width - 24, 28, tb);
 
     /* Scrollable multi-size specimen box (scroll with mouse wheel!) */
+    int by = s->height - 38;
+    int py = by - 26;
+    int sb_h = py - 68;
+    if (sb_h < 60) { sb_h = 60; }
     int content_h = 260;
-    ui_scrollbox_begin(s, &w->input, 12, 60, s->width - 24, 152, content_h, sb);
+    ui_scrollbox_begin(s, &w->input, 12, 60, s->width - 24, sb_h, content_h, sb);
     int y = 66 - sb->scroll_y;
     const char *sample = (tb->len > 0U) ? tb->text : "The quick brown fox jumps over 0123456789";
 
@@ -55,9 +59,7 @@ static void render_fontview(struct ui_window *w,
     /* Bottom interactive widget strip */
     char plbl[32];
     snprintf(plbl, sizeof(plbl), "Widget Progress: %d%%", *progress);
-    ui_progressbar(s, f12, 12, 222, s->width - 24, 18, *progress, UI_COL_SUCCESS, plbl);
-
-    int by = 248;
+    ui_progressbar(s, f12, 12, py, s->width - 24, 18, *progress, UI_COL_SUCCESS, plbl);
     if (ui_button(s, f14, &w->input, 12, by, 90, 28, "-10%", UI_COL_WARN)) {
         *progress -= 10;
         if (*progress < 0) { *progress = 0; }

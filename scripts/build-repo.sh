@@ -17,7 +17,7 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 
 INDEX_FILE="${OUT_DIR}/INDEX.toml"
 cat > "${INDEX_FILE}" <<'EOF'
-# EagleOS v0.11.0 Package Repository Index
+# EagleOS v0.11.1 Package Repository Index
 format = "eagleos-repo-v1"
 arch = "x86_64"
 EOF

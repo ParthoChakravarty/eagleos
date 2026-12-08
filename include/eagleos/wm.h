@@ -20,6 +20,7 @@
 #define WM_MSG_FOCUS       104U /* win_id, a=focused (1/0) */
 #define WM_MSG_CLOSE_REQ   105U /* win_id */
 #define WM_MSG_MENU_ACT    106U /* win_id, a=menu_index */
+#define WM_MSG_RESIZE      107U /* win_id, a=new_w, b=new_h, text=new_shm_path */
 #define WM_MSG_ERROR       199U /* a=errno, text=reason */
 
 /* Window style flags */

@@ -1,7 +1,8 @@
 /*
- * EagleOS v0.11.0-11.3 Shared GUI Toolkit (/lib/libeagleui.so)
- * Provides 2D clipped primitives, runtime TrueType rendering + 9x18 AA fallback,
- * reusable Dark Slate widgets, and AF_UNIX + /dev/shm window client IPC.
+ * EagleOS v0.11.1 Shared GUI Toolkit (/lib/libeagleui.so)
+ * Provides AA rounded primitives, fast frosted-glass backdrop blur, runtime
+ * TrueType rendering, draggable scrollbars, Dark macOS widgets, and resizable
+ * AF_UNIX + /dev/shm window client IPC.
  */
 #include <eagleos/font_aa.h>
 #include <eagleos/ui.h>
@@ -9,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,28 +155,43 @@ void ui_fill_rect_alpha(struct ui_surface *s, int x, int y, int w, int h, uint32
     }
 }
 
-static bool point_in_rounded_rect(int px, int py, int x, int y, int w, int h, int r)
+/* Analytical anti-aliased coverage [0..255] for a pixel in a rounded-rect corner */
+static uint32_t rounded_corner_cov(int px, int py, int x, int y, int w, int h, int r)
 {
-    if (r <= 0) { return true; }
+    if (r <= 0) { return 255U; }
     int lx = px - x;
     int ly = py - y;
+    float dx = 0.0f, dy = 0.0f;
+    bool in_corner = false;
+
     if (lx < r && ly < r) {
-        int dx = r - 1 - lx, dy = r - 1 - ly;
-        return (dx * dx + dy * dy) <= (r * r);
+        dx = (float)r - ((float)lx + 0.5f);
+        dy = (float)r - ((float)ly + 0.5f);
+        in_corner = true;
+    } else if (lx >= w - r && ly < r) {
+        dx = ((float)lx + 0.5f) - (float)(w - r);
+        dy = (float)r - ((float)ly + 0.5f);
+        in_corner = true;
+    } else if (lx < r && ly >= h - r) {
+        dx = (float)r - ((float)lx + 0.5f);
+        dy = ((float)ly + 0.5f) - (float)(h - r);
+        in_corner = true;
+    } else if (lx >= w - r && ly >= h - r) {
+        dx = ((float)lx + 0.5f) - (float)(w - r);
+        dy = ((float)ly + 0.5f) - (float)(h - r);
+        in_corner = true;
     }
-    if (lx >= w - r && ly < r) {
-        int dx = lx - (w - r), dy = r - 1 - ly;
-        return (dx * dx + dy * dy) <= (r * r);
-    }
-    if (lx < r && ly >= h - r) {
-        int dx = r - 1 - lx, dy = ly - (h - r);
-        return (dx * dx + dy * dy) <= (r * r);
-    }
-    if (lx >= w - r && ly >= h - r) {
-        int dx = lx - (w - r), dy = ly - (h - r);
-        return (dx * dx + dy * dy) <= (r * r);
-    }
-    return true;
+    if (!in_corner) { return 255U; }
+
+    float dist = sqrtf(dx * dx + dy * dy);
+    float rf = (float)r;
+    if (dist <= rf - 0.5f) { return 255U; }
+    if (dist >= rf + 0.5f) { return 0U; }
+    float cov = (rf + 0.5f - dist);
+    int v = (int)(cov * 255.0f + 0.5f);
+    if (v < 0) { v = 0; }
+    if (v > 255) { v = 255; }
+    return (uint32_t)v;
 }
 
 void ui_fill_rounded_rect(struct ui_surface *s, int x, int y, int w, int h, int radius, uint32_t rgb)
@@ -190,21 +207,22 @@ void ui_fill_rounded_rect_alpha(struct ui_surface *s, int x, int y, int w, int h
     if (radius * 2 > w) { radius = w / 2; }
     if (radius * 2 > h) { radius = h / 2; }
 
-    /* Fast interior band without corner checks */
+    /* Fast interior band without corner math */
     ui_fill_rect_alpha(s, x, y + radius, w, h - 2 * radius, rgb, alpha);
 
     int x0 = (x < s->clip_x0) ? s->clip_x0 : x;
     int x1 = x + w;
     if (x1 > s->clip_x1) { x1 = s->clip_x1; }
 
-    /* Top & bottom corner strips */
+    /* Top & bottom corner strips with AA */
     int ty0 = (y < s->clip_y0) ? s->clip_y0 : y;
     int ty1 = y + radius;
     if (ty1 > s->clip_y1) { ty1 = s->clip_y1; }
     for (int py = ty0; py < ty1; py++) {
         for (int px = x0; px < x1; px++) {
-            if (point_in_rounded_rect(px, py, x, y, w, h, radius)) {
-                ui_blend_px(s, px, py, rgb, alpha);
+            uint32_t cov = rounded_corner_cov(px, py, x, y, w, h, radius);
+            if (cov != 0U) {
+                ui_blend_px(s, px, py, rgb, (cov * alpha + 127U) / 255U);
             }
         }
     }
@@ -215,8 +233,52 @@ void ui_fill_rounded_rect_alpha(struct ui_surface *s, int x, int y, int w, int h
     if (by1 > s->clip_y1) { by1 = s->clip_y1; }
     for (int py = by0; py < by1; py++) {
         for (int px = x0; px < x1; px++) {
-            if (point_in_rounded_rect(px, py, x, y, w, h, radius)) {
-                ui_blend_px(s, px, py, rgb, alpha);
+            uint32_t cov = rounded_corner_cov(px, py, x, y, w, h, radius);
+            if (cov != 0U) {
+                ui_blend_px(s, px, py, rgb, (cov * alpha + 127U) / 255U);
+            }
+        }
+    }
+}
+
+void ui_draw_rounded_outline(struct ui_surface *s, int x, int y, int w, int h,
+                             int radius, uint32_t rgb, uint32_t alpha)
+{
+    if (!s || !s->pixels || w <= 2 || h <= 2 || alpha == 0U) { return; }
+    if (radius <= 0) {
+        ui_fill_rect_alpha(s, x, y, w, 1, rgb, alpha);
+        ui_fill_rect_alpha(s, x, y + h - 1, w, 1, rgb, alpha);
+        ui_fill_rect_alpha(s, x, y + 1, 1, h - 2, rgb, alpha);
+        ui_fill_rect_alpha(s, x + w - 1, y + 1, 1, h - 2, rgb, alpha);
+        return;
+    }
+    if (radius * 2 > w) { radius = w / 2; }
+    if (radius * 2 > h) { radius = h / 2; }
+
+    /* Straight segments */
+    ui_fill_rect_alpha(s, x + radius, y, w - 2 * radius, 1, rgb, alpha);
+    ui_fill_rect_alpha(s, x + radius, y + h - 1, w - 2 * radius, 1, rgb, alpha);
+    ui_fill_rect_alpha(s, x, y + radius, 1, h - 2 * radius, rgb, alpha);
+    ui_fill_rect_alpha(s, x + w - 1, y + radius, 1, h - 2 * radius, rgb, alpha);
+
+    /* Four AA corner arcs (ring between r-1 and r) */
+    int cxs[4] = { x, x + w - radius, x, x + w - radius };
+    int cys[4] = { y, y, y + h - radius, y + h - radius };
+    for (int k = 0; k < 4; k++) {
+        int bx0 = cxs[k], by0 = cys[k];
+        int bx1 = bx0 + radius, by1 = by0 + radius;
+        if (bx0 < s->clip_x0) { bx0 = s->clip_x0; }
+        if (by0 < s->clip_y0) { by0 = s->clip_y0; }
+        if (bx1 > s->clip_x1) { bx1 = s->clip_x1; }
+        if (by1 > s->clip_y1) { by1 = s->clip_y1; }
+        for (int py = by0; py < by1; py++) {
+            for (int px = bx0; px < bx1; px++) {
+                uint32_t out_c = rounded_corner_cov(px, py, x, y, w, h, radius);
+                uint32_t in_c  = rounded_corner_cov(px, py, x + 1, y + 1, w - 2, h - 2, radius - 1);
+                if (out_c > in_c) {
+                    uint32_t ring = out_c - in_c;
+                    ui_blend_px(s, px, py, rgb, (ring * alpha + 127U) / 255U);
+                }
             }
         }
     }
@@ -235,14 +297,100 @@ void ui_draw_hline(struct ui_surface *s, int x, int y, int w, uint32_t rgb)
     ui_fill_rect(s, x, y, w, 1, rgb);
 }
 
+void ui_draw_hline_alpha(struct ui_surface *s, int x, int y, int w, uint32_t rgb, uint32_t alpha)
+{
+    ui_fill_rect_alpha(s, x, y, w, 1, rgb, alpha);
+}
+
+/* Fast separable 2-pass sliding-window box blur for macOS frosted glass */
+void ui_blur_rect(struct ui_surface *s, int x, int y, int w, int h, int radius)
+{
+    if (!s || !s->pixels || w <= 2 || h <= 2 || radius <= 0) { return; }
+    if (radius > 12) { radius = 12; }
+
+    int x0 = (x < s->clip_x0) ? s->clip_x0 : x;
+    int y0 = (y < s->clip_y0) ? s->clip_y0 : y;
+    int x1 = x + w;
+    int y1 = y + h;
+    if (x1 > s->clip_x1) { x1 = s->clip_x1; }
+    if (y1 > s->clip_y1) { y1 = s->clip_y1; }
+    int bw = x1 - x0;
+    int bh = y1 - y0;
+    if (bw <= 1 || bh <= 1) { return; }
+
+    /* Cap temp buffer at ~1.5M pixels to stay lean */
+    if ((size_t)bw * (size_t)bh > 1500000U) { return; }
+    uint32_t *tmp = (uint32_t *)malloc((size_t)bw * (size_t)bh * sizeof(uint32_t));
+    if (!tmp) { return; }
+
+    int win = radius * 2 + 1;
+    uint8_t rs = s->red_shift, gs = s->green_shift, bs = s->blue_shift;
+
+    for (int pass = 0; pass < 2; pass++) {
+        /* Horizontal pass: s -> tmp */
+        for (int row = 0; row < bh; row++) {
+            const uint32_t *src = &s->pixels[(size_t)(y0 + row) * (size_t)s->stride_px + (size_t)x0];
+            uint32_t *dst = &tmp[(size_t)row * (size_t)bw];
+            int sr = 0, sg = 0, sb = 0;
+            for (int k = -radius; k <= radius; k++) {
+                int idx = (k < 0) ? 0 : ((k >= bw) ? (bw - 1) : k);
+                uint32_t p = src[idx];
+                sr += (int)((p >> rs) & 0xFFU);
+                sg += (int)((p >> gs) & 0xFFU);
+                sb += (int)((p >> bs) & 0xFFU);
+            }
+            for (int col = 0; col < bw; col++) {
+                dst[col] = ((uint32_t)(sr / win) << rs) |
+                           ((uint32_t)(sg / win) << gs) |
+                           ((uint32_t)(sb / win) << bs);
+                int rem_i = col - radius;
+                int add_i = col + radius + 1;
+                if (rem_i < 0) { rem_i = 0; }
+                if (add_i >= bw) { add_i = bw - 1; }
+                uint32_t pr = src[rem_i];
+                uint32_t pa = src[add_i];
+                sr += (int)((pa >> rs) & 0xFFU) - (int)((pr >> rs) & 0xFFU);
+                sg += (int)((pa >> gs) & 0xFFU) - (int)((pr >> gs) & 0xFFU);
+                sb += (int)((pa >> bs) & 0xFFU) - (int)((pr >> bs) & 0xFFU);
+            }
+        }
+
+        /* Vertical pass: tmp -> s */
+        for (int col = 0; col < bw; col++) {
+            int sr = 0, sg = 0, sb = 0;
+            for (int k = -radius; k <= radius; k++) {
+                int idx = (k < 0) ? 0 : ((k >= bh) ? (bh - 1) : k);
+                uint32_t p = tmp[(size_t)idx * (size_t)bw + (size_t)col];
+                sr += (int)((p >> rs) & 0xFFU);
+                sg += (int)((p >> gs) & 0xFFU);
+                sb += (int)((p >> bs) & 0xFFU);
+            }
+            for (int row = 0; row < bh; row++) {
+                s->pixels[(size_t)(y0 + row) * (size_t)s->stride_px + (size_t)(x0 + col)] =
+                    ((uint32_t)(sr / win) << rs) |
+                    ((uint32_t)(sg / win) << gs) |
+                    ((uint32_t)(sb / win) << bs);
+                int rem_i = row - radius;
+                int add_i = row + radius + 1;
+                if (rem_i < 0) { rem_i = 0; }
+                if (add_i >= bh) { add_i = bh - 1; }
+                uint32_t pr = tmp[(size_t)rem_i * (size_t)bw + (size_t)col];
+                uint32_t pa = tmp[(size_t)add_i * (size_t)bw + (size_t)col];
+                sr += (int)((pa >> rs) & 0xFFU) - (int)((pr >> rs) & 0xFFU);
+                sg += (int)((pa >> gs) & 0xFFU) - (int)((pr >> gs) & 0xFFU);
+                sb += (int)((pa >> bs) & 0xFFU) - (int)((pr >> bs) & 0xFFU);
+            }
+        }
+    }
+
+    free(tmp);
+}
+
 void ui_blit_rgb_buffer(struct ui_surface *dst, int dst_x, int dst_y,
                         const uint32_t *src_rgb, int src_w, int src_h)
 {
     if (!dst || !dst->pixels || !src_rgb || src_w <= 0 || src_h <= 0) { return; }
-    int x0 = dst_x;
-    int y0 = dst_y;
-    int x1 = dst_x + src_w;
-    int y1 = dst_y + src_h;
+    int x0 = dst_x, y0 = dst_y, x1 = dst_x + src_w, y1 = dst_y + src_h;
     if (x0 < dst->clip_x0) { x0 = dst->clip_x0; }
     if (y0 < dst->clip_y0) { y0 = dst->clip_y0; }
     if (x1 > dst->clip_x1) { x1 = dst->clip_x1; }
@@ -260,8 +408,41 @@ void ui_blit_rgb_buffer(struct ui_surface *dst, int dst_x, int dst_y,
         if (identity) {
             memcpy(dst_line, src_line, (size_t)copy_w * sizeof(uint32_t));
         } else {
-            for (int c = 0; c < copy_w; c++) {
-                dst_line[c] = ui_pack_rgb(dst, src_line[c]);
+            for (int c = 0; c < copy_w; c++) { dst_line[c] = ui_pack_rgb(dst, src_line[c]); }
+        }
+    }
+}
+
+void ui_blit_rgb_rounded_bottom(struct ui_surface *dst, int dst_x, int dst_y,
+                                const uint32_t *src_rgb, int src_w, int src_h, int radius)
+{
+    if (!dst || !dst->pixels || !src_rgb || src_w <= 0 || src_h <= 0) { return; }
+    if (radius <= 0 || src_h <= radius) {
+        ui_blit_rgb_buffer(dst, dst_x, dst_y, src_rgb, src_w, src_h);
+        return;
+    }
+
+    /* Fast full-width blit for top (src_h - radius) rows */
+    ui_blit_rgb_buffer(dst, dst_x, dst_y, src_rgb, src_w, src_h - radius);
+
+    /* AA bottom rounded corners */
+    int x0 = dst_x, x1 = dst_x + src_w;
+    int y0 = dst_y + src_h - radius, y1 = dst_y + src_h;
+    if (x0 < dst->clip_x0) { x0 = dst->clip_x0; }
+    if (y0 < dst->clip_y0) { y0 = dst->clip_y0; }
+    if (x1 > dst->clip_x1) { x1 = dst->clip_x1; }
+    if (y1 > dst->clip_y1) { y1 = dst->clip_y1; }
+
+    for (int py = y0; py < y1; py++) {
+        int sy = py - dst_y;
+        const uint32_t *src_line = &src_rgb[(size_t)sy * (size_t)src_w];
+        for (int px = x0; px < x1; px++) {
+            int sx = px - dst_x;
+            uint32_t cov = rounded_corner_cov(px, py, dst_x, dst_y - radius, src_w, src_h + radius, radius);
+            if (cov == 255U) {
+                ui_put_px(dst, px, py, src_line[sx]);
+            } else if (cov != 0U) {
+                ui_blend_px(dst, px, py, src_line[sx], cov);
             }
         }
     }
@@ -416,13 +597,12 @@ int ui_draw_text_clipped(struct ui_surface *s, ui_font_t *font, int x, int y,
 /* ---- Shared Widgets ---- */
 void ui_card(struct ui_surface *s, ui_font_t *font, int x, int y, int w, int h, const char *title)
 {
-    ui_fill_rounded_rect(s, x, y, w, h, 6, UI_COL_CARD);
-    ui_draw_outline(s, x, y, w, h, UI_COL_BORDER);
+    ui_fill_rounded_rect(s, x, y, w, h, 8, UI_COL_CARD);
+    ui_draw_rounded_outline(s, x, y, w, h, 8, 0xFFFFFFU, 26U);
     if (title && title[0] != '\0') {
-        ui_fill_rect(s, x + 1, y + 1, w - 2, 26, UI_COL_SURFACE);
-        ui_draw_hline(s, x + 1, y + 27, w - 2, UI_COL_BORDER);
+        ui_draw_hline_alpha(s, x + 8, y + 26, w - 16, 0xFFFFFFU, 22U);
         int ty = y + (26 - ui_font_line_height(font)) / 2;
-        ui_draw_text_clipped(s, font, x + 10, ty, w - 20, title, UI_COL_ACCENT_LIGHT);
+        ui_draw_text_clipped(s, font, x + 12, ty, w - 24, title, UI_COL_ACCENT_LIGHT);
     }
 }
 
@@ -431,15 +611,14 @@ bool ui_button(struct ui_surface *s, ui_font_t *font, const struct ui_input_stat
 {
     bool hover = in && (in->mx >= x && in->mx < x + w && in->my >= y && in->my < y + h);
     bool ldown = in && ((in->buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U);
-    bool lprev = in && ((in->prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U);
-    bool clicked = hover && ldown && !lprev;
+    bool lprev = in && ((in->prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
+    bool clicked = hover && ldown && lprev;
 
-    uint32_t bg = (hover && ldown) ? accent_rgb : (hover ? 0x263449U : UI_COL_SURFACE);
-    uint32_t border = hover ? accent_rgb : UI_COL_BORDER;
+    uint32_t bg = (hover && ldown) ? accent_rgb : (hover ? 0x2B3547U : UI_COL_SURFACE);
     uint32_t txt_col = (hover && ldown) ? 0x0B1120U : UI_COL_TEXT;
 
-    ui_fill_rounded_rect(s, x, y, w, h, 5, bg);
-    ui_draw_outline(s, x, y, w, h, border);
+    ui_fill_rounded_rect(s, x, y, w, h, 6, bg);
+    ui_draw_rounded_outline(s, x, y, w, h, 6, hover ? accent_rgb : 0xFFFFFFU, hover ? 170U : 30U);
     if (label && label[0] != '\0') {
         int tw = ui_text_width(font, label);
         int lh = ui_font_line_height(font);
@@ -456,12 +635,14 @@ void ui_progressbar(struct ui_surface *s, ui_font_t *font, int x, int y, int w, 
 {
     if (percent < 0) { percent = 0; }
     if (percent > 100) { percent = 100; }
-    ui_fill_rounded_rect(s, x, y, w, h, 4, UI_COL_SURFACE);
+    ui_fill_rounded_rect(s, x, y, w, h, 5, UI_COL_SURFACE);
     int fw = ((w - 2) * percent) / 100;
-    if (fw > 0) {
+    if (fw > 4) {
+        ui_fill_rounded_rect(s, x + 1, y + 1, fw, h - 2, 4, accent_rgb);
+    } else if (fw > 0) {
         ui_fill_rect(s, x + 1, y + 1, fw, h - 2, accent_rgb);
     }
-    ui_draw_outline(s, x, y, w, h, UI_COL_BORDER);
+    ui_draw_rounded_outline(s, x, y, w, h, 5, 0xFFFFFFU, 28U);
     if (label && label[0] != '\0' && font) {
         int tw = ui_text_width(font, label);
         int lh = ui_font_line_height(font);
@@ -495,16 +676,42 @@ bool ui_textbox(struct ui_surface *s, ui_font_t *font, const struct ui_input_sta
         }
     }
 
-    ui_fill_rounded_rect(s, x, y, w, h, 4, UI_COL_SURFACE);
-    ui_draw_outline(s, x, y, w, h, (tb->active && (!in || in->focused)) ? UI_COL_BORDER_FOCUS : UI_COL_BORDER);
+    bool active_focus = tb->active && (!in || in->focused);
+    ui_fill_rounded_rect(s, x, y, w, h, 6, UI_COL_SURFACE);
+    ui_draw_rounded_outline(s, x, y, w, h, 6,
+                            active_focus ? UI_COL_BORDER_FOCUS : 0xFFFFFFU,
+                            active_focus ? 220U : 30U);
 
     int lh = ui_font_line_height(font);
     int ty = y + (h - lh) / 2;
     int drawn_w = ui_draw_text_clipped(s, font, x + 8, ty, w - 18, tb->text, UI_COL_TEXT);
-    if (tb->active && (!in || in->focused)) {
+    if (active_focus) {
         ui_fill_rect(s, x + 8 + drawn_w + 1, y + 6, 2, h - 12, UI_COL_ACCENT_LIGHT);
     }
     return changed;
+}
+
+static void scrollbox_thumb_geom(const struct ui_scrollbox_state *sb,
+                                 int *track_x, int *track_y, int *track_h,
+                                 int *thumb_y, int *thumb_h)
+{
+    *track_x = sb->view_x + sb->view_w - 11;
+    *track_y = sb->view_y + 3;
+    *track_h = sb->view_h - 6;
+    if (*track_h < 12) { *track_h = 12; }
+
+    int max_scroll = (sb->content_h > *track_h) ? (sb->content_h - *track_h) : 0;
+    if (max_scroll <= 0) {
+        *thumb_h = *track_h;
+        *thumb_y = *track_y;
+        return;
+    }
+    int th = (*track_h * (*track_h)) / sb->content_h;
+    if (th < 22) { th = 22; }
+    if (th > *track_h) { th = *track_h; }
+    int ty = *track_y + ((*track_h - th) * sb->scroll_y) / max_scroll;
+    *thumb_h = th;
+    *thumb_y = ty;
 }
 
 void ui_scrollbox_begin(struct ui_surface *s, const struct ui_input_state *in,
@@ -516,23 +723,77 @@ void ui_scrollbox_begin(struct ui_surface *s, const struct ui_input_state *in,
     sb->view_w = w;
     sb->view_h = h;
     sb->content_h = content_h;
+    sb->hovered_bar = false;
 
-    if (in && in->wheel_dz != 0 &&
-        in->mx >= x && in->mx < x + w && in->my >= y && in->my < y + h) {
-        sb->scroll_y -= (int)in->wheel_dz * 24;
-    }
-    int max_scroll = (content_h > h - 4) ? (content_h - (h - 4)) : 0;
+    int max_scroll = (content_h > h - 6) ? (content_h - (h - 6)) : 0;
     if (sb->scroll_y < 0) { sb->scroll_y = 0; }
     if (sb->scroll_y > max_scroll) { sb->scroll_y = max_scroll; }
 
-    ui_fill_rect(s, x, y, w, h, UI_COL_CARD);
-    ui_draw_outline(s, x, y, w, h, UI_COL_BORDER);
+    if (in) {
+        int tx, ty, th_track, thumb_y, thumb_h;
+        scrollbox_thumb_geom(sb, &tx, &ty, &th_track, &thumb_y, &thumb_h);
+
+        bool ldown = (in->buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U;
+        bool lpress = ldown && ((in->prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
+
+        bool on_bar = (in->mx >= tx - 3 && in->mx < x + w && in->my >= ty && in->my < ty + th_track);
+        sb->hovered_bar = on_bar || sb->dragging;
+
+        if (!ldown) { sb->dragging = false; }
+
+        if (max_scroll > 0) {
+            if (lpress && on_bar) {
+                if (in->my >= thumb_y && in->my < thumb_y + thumb_h) {
+                    sb->dragging = true;
+                    sb->drag_grab_y = in->my - thumb_y;
+                } else {
+                    /* Click on track: jump thumb center toward pointer & start dragging */
+                    int range = th_track - thumb_h;
+                    if (range > 0) {
+                        int new_ty = in->my - thumb_h / 2 - ty;
+                        if (new_ty < 0) { new_ty = 0; }
+                        if (new_ty > range) { new_ty = range; }
+                        sb->scroll_y = (new_ty * max_scroll) / range;
+                    }
+                    sb->dragging = true;
+                    sb->drag_grab_y = thumb_h / 2;
+                }
+            } else if (sb->dragging && ldown) {
+                int range = th_track - thumb_h;
+                if (range > 0) {
+                    int new_ty = (in->my - sb->drag_grab_y) - ty;
+                    if (new_ty < 0) { new_ty = 0; }
+                    if (new_ty > range) { new_ty = range; }
+                    sb->scroll_y = (new_ty * max_scroll) / range;
+                }
+            }
+
+            if (in->wheel_dz != 0 &&
+                in->mx >= x && in->mx < x + w && in->my >= y && in->my < y + h) {
+                sb->scroll_y -= (int)in->wheel_dz * 24;
+            }
+
+            if (in->focused && in->key_pressed) {
+                if (in->key_scancode == 0x149U) { /* PageUp */
+                    sb->scroll_y -= (h - 24 > 24) ? (h - 24) : 24;
+                } else if (in->key_scancode == 0x151U) { /* PageDown */
+                    sb->scroll_y += (h - 24 > 24) ? (h - 24) : 24;
+                }
+            }
+        }
+    }
+
+    if (sb->scroll_y < 0) { sb->scroll_y = 0; }
+    if (sb->scroll_y > max_scroll) { sb->scroll_y = max_scroll; }
+
+    ui_fill_rounded_rect(s, x, y, w, h, 6, UI_COL_CARD);
+    ui_draw_rounded_outline(s, x, y, w, h, 6, 0xFFFFFFU, 26U);
 
     sb->saved_cx0 = s->clip_x0;
     sb->saved_cy0 = s->clip_y0;
     sb->saved_cx1 = s->clip_x1;
     sb->saved_cy1 = s->clip_y1;
-    ui_surface_set_clip(s, x + 2, y + 2, x + w - 10, y + h - 2);
+    ui_surface_set_clip(s, x + 2, y + 2, x + w - 13, y + h - 2);
 }
 
 void ui_scrollbox_end(struct ui_surface *s, struct ui_scrollbox_state *sb)
@@ -540,18 +801,14 @@ void ui_scrollbox_end(struct ui_surface *s, struct ui_scrollbox_state *sb)
     if (!s || !sb) { return; }
     ui_surface_set_clip(s, sb->saved_cx0, sb->saved_cy0, sb->saved_cx1, sb->saved_cy1);
 
-    /* Draw vertical scrollbar track & proportional thumb */
-    int track_x = sb->view_x + sb->view_w - 8;
-    int track_y = sb->view_y + 2;
-    int track_h = sb->view_h - 4;
-    ui_fill_rect(s, track_x, track_y, 6, track_h, UI_COL_SURFACE);
+    int tx, ty, th_track, thumb_y, thumb_h;
+    scrollbox_thumb_geom(sb, &tx, &ty, &th_track, &thumb_y, &thumb_h);
+    ui_fill_rounded_rect(s, tx, ty, 8, th_track, 4, 0x161D29U);
 
-    if (sb->content_h > track_h && track_h > 12) {
-        int thumb_h = (track_h * track_h) / sb->content_h;
-        if (thumb_h < 18) { thumb_h = 18; }
-        int max_scroll = sb->content_h - track_h;
-        int thumb_y = track_y + ((track_h - thumb_h) * sb->scroll_y) / (max_scroll > 0 ? max_scroll : 1);
-        ui_fill_rect(s, track_x + 1, thumb_y, 4, thumb_h, UI_COL_ACCENT_LIGHT);
+    if (sb->content_h > th_track && th_track > 12) {
+        uint32_t col = sb->dragging ? UI_COL_ACCENT_LIGHT
+                                    : (sb->hovered_bar ? 0x7A8BA6U : 0x52617AU);
+        ui_fill_rounded_rect(s, tx + 1, thumb_y, 6, thumb_h, 3, col);
     }
 }
 
@@ -598,6 +855,34 @@ static bool recv_all(int fd, void *buf, size_t len)
     return true;
 }
 
+static bool remap_window_shm(struct ui_window *w, int new_w, int new_h, const char *new_path)
+{
+    if (!w || new_w <= 0 || new_h <= 0 || !new_path || new_path[0] == '\0') { return false; }
+    int sfd = open(new_path, O_RDWR);
+    if (sfd < 0) { return false; }
+
+    size_t sz = (size_t)new_w * (size_t)new_h * sizeof(uint32_t);
+    size_t aligned = (sz + 4095U) & ~4095U;
+    void *mem = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (mem == MAP_FAILED || mem == NULL) {
+        close(sfd);
+        return false;
+    }
+
+    if (w->surf.pixels != NULL && w->shm_size > 0U) {
+        munmap(w->surf.pixels, w->shm_size);
+    }
+    if (w->shm_fd >= 0) {
+        close(w->shm_fd);
+    }
+
+    w->shm_fd = sfd;
+    w->shm_size = aligned;
+    snprintf(w->shm_path, sizeof(w->shm_path), "%.95s", new_path);
+    ui_surface_init_rgb(&w->surf, (uint32_t *)mem, new_w, new_h, new_w);
+    return true;
+}
+
 bool ui_win_create(struct ui_window *w, const char *title, int width, int height, int x, int y)
 {
     if (!w || width <= 0 || height <= 0) { return false; }
@@ -632,29 +917,13 @@ bool ui_win_create(struct ui_window *w, const char *title, int width, int height
     struct eagle_wm_msg rep;
     if (!recv_all(fd, &rep, sizeof(rep)) ||
         rep.magic != EAGLE_WM_MAGIC || rep.type != WM_MSG_CREATED ||
-        rep.a <= 0 || rep.b <= 0 || rep.text[0] == '\0') {
-        close(fd);
-        return false;
-    }
-
-    int sfd = open(rep.text, O_RDWR);
-    if (sfd < 0) { close(fd); return false; }
-
-    size_t sz = (size_t)rep.a * (size_t)rep.b * sizeof(uint32_t);
-    size_t aligned = (sz + 4095U) & ~4095U;
-    void *mem = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
-    if (mem == MAP_FAILED || mem == NULL) {
-        close(sfd);
+        !remap_window_shm(w, rep.a, rep.b, rep.text)) {
         close(fd);
         return false;
     }
 
     w->sock_fd = fd;
-    w->shm_fd = sfd;
     w->id = rep.win_id;
-    w->shm_size = aligned;
-    snprintf(w->shm_path, sizeof(w->shm_path), "%.95s", rep.text);
-    ui_surface_init_rgb(&w->surf, (uint32_t *)mem, rep.a, rep.b, rep.a);
     w->input.focused = true;
     return true;
 }
@@ -732,6 +1001,29 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
     if (!recv_all(w->sock_fd, out, sizeof(*out))) { return -1; }
     if (out->magic != EAGLE_WM_MAGIC) { return -1; }
 
+    if (out->type == WM_MSG_RESIZE) {
+        /* Drain any newer queued WM_MSG_RESIZE so rapid drags only remap once */
+        for (int burst = 0; burst < 16; burst++) {
+            struct pollfd np = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
+            if (poll(&np, 1, 0) <= 0 || (np.revents & POLLIN) == 0) { break; }
+            struct eagle_wm_msg peek;
+            if (!recv_all(w->sock_fd, &peek, sizeof(peek)) || peek.magic != EAGLE_WM_MAGIC) {
+                break;
+            }
+            if (peek.type == WM_MSG_RESIZE) {
+                *out = peek;
+            } else {
+                (void)remap_window_shm(w, out->a, out->b, out->text);
+                *out = peek;
+                break;
+            }
+        }
+        if (out->type == WM_MSG_RESIZE) {
+            (void)remap_window_shm(w, out->a, out->b, out->text);
+            return 1;
+        }
+    }
+
     if (out->type == WM_MSG_FOCUS) {
         w->input.focused = (out->a != 0);
     } else if (out->type == WM_MSG_MOUSE) {
@@ -756,6 +1048,7 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
             } else {
                 *out = peek;
                 if (peek.type == WM_MSG_FOCUS) { w->input.focused = (peek.a != 0); }
+                else if (peek.type == WM_MSG_RESIZE) { (void)remap_window_shm(w, peek.a, peek.b, peek.text); }
                 else if (peek.type == WM_MSG_MOUSE) {
                     w->input.mx = peek.a;
                     w->input.my = peek.b;

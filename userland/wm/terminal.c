@@ -1,10 +1,9 @@
 /*
- * EagleOS v0.11.0 Terminal.app (/mnt/Applications/Terminal.app/terminal, /bin/terminal)
- * Interactive GUI terminal emulator running /bin/sh over bidirectional pipes:
- *   - Multiplexes /run/eagle-wm.sock and shell stdout/stderr via poll() + O_NONBLOCK
- *   - Renders in LiberationMono-Regular.ttf (13px) via /lib/libeagleui.so
- *   - Supports ANSI SGR colors, cursor movement (\b, \r, \x1b[C/D, \x1b[K, \x1b[2J),
- *     Tab completion, Up/Down history arrows, Ctrl+C, and mouse-wheel scrollback.
+ * EagleOS v0.11.1 Terminal.app (/mnt/Applications/Terminal.app/terminal, /bin/terminal)
+ * Interactive GUI terminal emulator:
+ *   - Dynamic columns/rows adapting live to window resize & maximize
+ *   - Draggable scrollbar thumb + click-on-track + PageUp/PageDown + mouse-wheel scrollback
+ *   - ANSI SGR colors, cursor navigation, Tab completion, Up/Down history, Ctrl+C
  */
 #include <eagleos/ui.h>
 
@@ -20,12 +19,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define TERM_MAX_ROWS   240
-#define TERM_MAX_COLS   96
-#define TERM_VIS_ROWS   17
-#define TERM_VIS_COLS   48
-#define TERM_PAD_X      8
-#define TERM_PAD_Y      6
+#define TERM_MAX_ROWS   300
+#define TERM_MAX_COLS   220
+#define TERM_PAD_X      10
+#define TERM_PAD_Y      8
+#define TERM_SB_W       10
 
 struct term_cell {
     char ch;
@@ -45,10 +43,15 @@ enum ansi_state {
 
 struct terminal {
     struct term_line lines[TERM_MAX_ROWS];
-    int total_lines; /* number of active lines [1..TERM_MAX_ROWS] */
-    int cur_row;     /* 0-based index into lines[] */
-    int cur_col;     /* 0-based column */
-    int scroll_back; /* 0 = pinned to bottom, >0 = lines scrolled up */
+    int total_lines;
+    int cur_row;
+    int cur_col;
+    int vis_cols;
+    int vis_rows;
+    int scroll_back;
+
+    bool sb_dragging;
+    int sb_grab_y;
 
     uint32_t cur_fg;
     bool bold;
@@ -59,14 +62,14 @@ struct terminal {
     bool csi_has_digit;
 
     pid_t shell_pid;
-    int in_fd;       /* write to child shell stdin */
-    int out_fd;      /* read from child shell stdout/stderr (O_NONBLOCK) */
+    int in_fd;
+    int out_fd;
 };
 
 static uint32_t ansi_color(int code, bool bright)
 {
     static const uint32_t norm[8] = {
-        0x1E293BU, 0xF87171U, 0x4ADE80U, 0xFBBF24U,
+        0x1E293BU, 0xFF6B6BU, 0x4ADE80U, 0xFBBF24U,
         0x60A5FAU, 0xC084FCU, 0x22D3EEU, 0xE2E8F0U
     };
     static const uint32_t hi[8] = {
@@ -158,7 +161,8 @@ static void term_apply_csi(struct terminal *t, char final_ch)
     } else if (final_ch == 'C') {
         int n = (p0 > 0) ? p0 : 1;
         t->cur_col += n;
-        if (t->cur_col >= TERM_VIS_COLS) { t->cur_col = TERM_VIS_COLS - 1; }
+        int lim = (t->vis_cols > 1) ? (t->vis_cols - 1) : 1;
+        if (t->cur_col > lim) { t->cur_col = lim; }
     }
 }
 
@@ -201,15 +205,17 @@ static void term_feed_char(struct terminal *t, char ch)
         return;
     }
     if (ch == '\t') {
+        int lim = (t->vis_cols > 0) ? t->vis_cols : 48;
         int next_tab = (t->cur_col + 4) & ~3;
-        while (t->cur_col < next_tab && t->cur_col < TERM_VIS_COLS) {
+        while (t->cur_col < next_tab && t->cur_col < lim) {
             term_feed_char(t, ' ');
         }
         return;
     }
     if ((uint8_t)ch < 0x20U || (uint8_t)ch == 0x7FU) { return; }
 
-    if (t->cur_col >= TERM_VIS_COLS) {
+    int max_c = (t->vis_cols > 0 && t->vis_cols <= TERM_MAX_COLS) ? t->vis_cols : 48;
+    if (t->cur_col >= max_c) {
         term_newline(t);
     }
     struct term_line *ln = &t->lines[t->cur_row];
@@ -290,50 +296,98 @@ static void term_render(struct ui_window *w, struct terminal *t, ui_font_t *mono
 {
     ui_win_begin_frame(w);
     struct ui_surface *s = &w->surf;
-    ui_fill_rect(s, 0, 0, s->width, s->height, 0x0B1120U);
+    ui_fill_rect(s, 0, 0, s->width, s->height, 0x0E131DU);
 
     int cell_w = ui_text_width(mono, "M");
     if (cell_w < 6) { cell_w = 8; }
     int line_h = ui_font_line_height(mono);
     if (line_h < 14) { line_h = 16; }
 
+    int vis_cols = (s->width - TERM_PAD_X * 2 - TERM_SB_W - 2) / cell_w;
+    if (vis_cols < 16) { vis_cols = 16; }
+    if (vis_cols > TERM_MAX_COLS) { vis_cols = TERM_MAX_COLS; }
+    t->vis_cols = vis_cols;
+
     int vis_rows = (s->height - TERM_PAD_Y * 2) / line_h;
-    if (vis_rows < 1) { vis_rows = 1; }
-    if (vis_rows > TERM_VIS_ROWS) { vis_rows = TERM_VIS_ROWS; }
+    if (vis_rows < 4) { vis_rows = 4; }
+    if (vis_rows > TERM_MAX_ROWS) { vis_rows = TERM_MAX_ROWS; }
+    t->vis_rows = vis_rows;
 
     int max_scroll = (t->total_lines > vis_rows) ? (t->total_lines - vis_rows) : 0;
+
+    /* Draggable scrollbar thumb + click-on-track interaction */
+    int track_x = s->width - TERM_SB_W - 2;
+    int track_y = 6;
+    int track_h = s->height - 12;
+    if (track_h < 16) { track_h = 16; }
+    int thumb_h = (max_scroll > 0) ? ((track_h * vis_rows) / t->total_lines) : track_h;
+    if (thumb_h < 22) { thumb_h = 22; }
+    if (thumb_h > track_h) { thumb_h = track_h; }
+
+    bool ldown = (w->input.buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U;
+    bool lpress = ldown && ((w->input.prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
+    if (!ldown) { t->sb_dragging = false; }
+
+    if (max_scroll > 0) {
+        int range = track_h - thumb_h;
+        int cur_pos = max_scroll - t->scroll_back;
+        int cur_ty = track_y + ((range > 0) ? ((range * cur_pos) / max_scroll) : 0);
+
+        bool on_bar = (w->input.mx >= track_x - 4 && w->input.mx < s->width &&
+                       w->input.my >= track_y && w->input.my < track_y + track_h);
+        if (lpress && on_bar) {
+            if (w->input.my >= cur_ty && w->input.my < cur_ty + thumb_h) {
+                t->sb_dragging = true;
+                t->sb_grab_y = w->input.my - cur_ty;
+            } else if (range > 0) {
+                int new_ty = w->input.my - thumb_h / 2 - track_y;
+                if (new_ty < 0) { new_ty = 0; }
+                if (new_ty > range) { new_ty = range; }
+                int new_pos = (new_ty * max_scroll) / range;
+                t->scroll_back = max_scroll - new_pos;
+                t->sb_dragging = true;
+                t->sb_grab_y = thumb_h / 2;
+            }
+        } else if (t->sb_dragging && ldown && range > 0) {
+            int new_ty = (w->input.my - t->sb_grab_y) - track_y;
+            if (new_ty < 0) { new_ty = 0; }
+            if (new_ty > range) { new_ty = range; }
+            int new_pos = (new_ty * max_scroll) / range;
+            t->scroll_back = max_scroll - new_pos;
+        }
+    }
+
     if (t->scroll_back < 0) { t->scroll_back = 0; }
     if (t->scroll_back > max_scroll) { t->scroll_back = max_scroll; }
 
     int top_row = (t->total_lines > vis_rows) ? (t->total_lines - vis_rows - t->scroll_back) : 0;
     if (top_row < 0) { top_row = 0; }
 
-    /* Draw visible rows in runs of matching color for fast TTF rendering */
     char run_buf[TERM_MAX_COLS + 1];
     for (int vr = 0; vr < vis_rows; vr++) {
         int r = top_row + vr;
         if (r >= t->total_lines) { break; }
         int py = TERM_PAD_Y + vr * line_h;
         const struct term_line *ln = &t->lines[r];
+        int row_lim = (ln->len < vis_cols) ? ln->len : vis_cols;
 
         int c = 0;
-        while (c < ln->len) {
+        while (c < row_lim) {
             if (ln->cells[c].ch == ' ') { c++; continue; }
             uint32_t fg = ln->cells[c].fg;
             int start_c = c;
             int n = 0;
-            while (c < ln->len && ln->cells[c].fg == fg && n < TERM_MAX_COLS) {
+            while (c < row_lim && ln->cells[c].fg == fg && n < TERM_MAX_COLS) {
                 run_buf[n++] = ln->cells[c++].ch;
             }
             run_buf[n] = '\0';
             ui_draw_text(s, mono, TERM_PAD_X + start_c * cell_w, py, run_buf, fg);
         }
 
-        /* Draw cursor block on active line when not scrolled back */
-        if (r == t->cur_row && t->scroll_back == 0) {
+        if (r == t->cur_row && t->scroll_back == 0 && t->cur_col < vis_cols) {
             int cx = TERM_PAD_X + t->cur_col * cell_w;
             if (w->input.focused) {
-                ui_fill_rect(s, cx, py + 1, cell_w, line_h - 2, UI_COL_ACCENT_LIGHT);
+                ui_fill_rounded_rect(s, cx, py + 1, cell_w, line_h - 2, 2, UI_COL_ACCENT_LIGHT);
                 if (t->cur_col < ln->len && ln->cells[t->cur_col].ch != ' ') {
                     char cstr[2] = { ln->cells[t->cur_col].ch, '\0' };
                     ui_draw_text(s, mono, cx, py, cstr, 0x0B1120U);
@@ -344,16 +398,15 @@ static void term_render(struct ui_window *w, struct terminal *t, ui_font_t *mono
         }
     }
 
-    /* Subtle scrollback indicator bar on right edge */
+    /* macOS rounded scrollbar pill */
+    ui_fill_rounded_rect(s, track_x, track_y, 8, track_h, 4, 0x161D29U);
     if (max_scroll > 0) {
-        int track_x = s->width - 6;
-        int track_h = s->height - 8;
-        ui_fill_rect(s, track_x, 4, 4, track_h, 0x1E293BU);
-        int thumb_h = (track_h * vis_rows) / t->total_lines;
-        if (thumb_h < 18) { thumb_h = 18; }
         int pos = max_scroll - t->scroll_back;
-        int thumb_y = 4 + ((track_h - thumb_h) * pos) / max_scroll;
-        ui_fill_rect(s, track_x, thumb_y, 4, thumb_h, UI_COL_ACCENT_LIGHT);
+        int thumb_y = track_y + ((track_h - thumb_h) * pos) / max_scroll;
+        bool hover = (w->input.mx >= track_x - 4 && w->input.mx < s->width);
+        uint32_t col = t->sb_dragging ? UI_COL_ACCENT_LIGHT
+                                      : (hover ? 0x7A8BA6U : 0x52617AU);
+        ui_fill_rounded_rect(s, track_x + 1, thumb_y, 6, thumb_h, 3, col);
     }
 
     ui_win_end_frame(w);
@@ -364,7 +417,7 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);
 
     struct ui_window w;
-    if (!ui_win_create(&w, "Terminal", 408, 286, 16, 42)) {
+    if (!ui_win_create(&w, "Terminal", 420, 290, 20, 42)) {
         fprintf(stderr, "terminal: cannot connect to %s (start eagledm first)\n", EAGLE_WM_SOCK_PATH);
         return 1;
     }
@@ -376,6 +429,8 @@ int main(void)
     term->in_fd = -1;
     term->out_fd = -1;
     term->shell_pid = -1;
+    term->vis_cols = 48;
+    term->vis_rows = 16;
     term_reset_buffer(term);
 
     if (!term_start_shell(term, w.sock_fd, w.shm_fd)) {
@@ -411,7 +466,6 @@ int main(void)
             break;
         }
 
-        /* 1. Drain child shell output (non-blocking burst) */
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             char buf[512];
             for (int burst = 0; burst < 16; burst++) {
@@ -425,12 +479,11 @@ int main(void)
                     dirty = true;
                     break;
                 } else {
-                    break; /* EAGAIN */
+                    break;
                 }
             }
         }
 
-        /* 2. Drain compositor events */
         if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
             struct eagle_wm_msg ev;
             int rc = ui_win_poll(&w, &ev, 0);
@@ -438,7 +491,7 @@ int main(void)
             if (rc > 0) {
                 if (ev.type == WM_MSG_CLOSE_REQ) {
                     running = false;
-                } else if (ev.type == WM_MSG_FOCUS) {
+                } else if (ev.type == WM_MSG_FOCUS || ev.type == WM_MSG_RESIZE) {
                     dirty = true;
                 } else if (ev.type == WM_MSG_MENU_ACT) {
                     if (ev.a == 0) {
@@ -452,27 +505,34 @@ int main(void)
                     } else if (ev.a == 2) {
                         running = false;
                     }
-                } else if (ev.type == WM_MSG_MOUSE && w.input.wheel_dz != 0) {
-                    term->scroll_back += (int)w.input.wheel_dz * 3;
+                } else if (ev.type == WM_MSG_MOUSE) {
+                    if (w.input.wheel_dz != 0) {
+                        term->scroll_back += (int)w.input.wheel_dz * 3;
+                    }
                     dirty = true;
                 } else if (ev.type == WM_MSG_KEY && w.input.key_pressed) {
                     uint16_t sc = w.input.key_scancode;
                     uint32_t cp = w.input.key_cp;
-                    if (sc == 0x148U) { term_send_bytes(term, "\x1b[A", 3U); }
-                    else if (sc == 0x150U) { term_send_bytes(term, "\x1b[B", 3U); }
-                    else if (sc == 0x14DU) { term_send_bytes(term, "\x1b[C", 3U); }
-                    else if (sc == 0x14BU) { term_send_bytes(term, "\x1b[D", 3U); }
-                    else if (sc == 0x147U) { term_send_bytes(term, "\x1b[H", 3U); }
-                    else if (sc == 0x14FU) { term_send_bytes(term, "\x1b[F", 3U); }
-                    else if (sc == 0x153U) { term_send_bytes(term, "\x1b[3~", 4U); }
+                    if (sc == 0x149U) { /* PageUp: scroll back 8 lines */
+                        term->scroll_back += 8;
+                    } else if (sc == 0x151U) { /* PageDown: scroll forward 8 lines */
+                        term->scroll_back -= 8;
+                    } else if (sc == 0x148U) { term_send_bytes(term, "\x1b[A", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x150U)   { term_send_bytes(term, "\x1b[B", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x14DU)   { term_send_bytes(term, "\x1b[C", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x14BU)   { term_send_bytes(term, "\x1b[D", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x147U)   { term_send_bytes(term, "\x1b[H", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x14FU)   { term_send_bytes(term, "\x1b[F", 3U); term->scroll_back = 0; }
+                    else if (sc == 0x153U)   { term_send_bytes(term, "\x1b[3~", 4U); term->scroll_back = 0; }
                     else if (cp == 0x03U) {
                         char c = 0x03;
                         term_send_bytes(term, &c, 1U);
+                        term->scroll_back = 0;
                     } else if (cp > 0U && cp < 0x80U) {
                         char c = (char)cp;
                         term_send_bytes(term, &c, 1U);
+                        term->scroll_back = 0;
                     }
-                    term->scroll_back = 0;
                     dirty = true;
                 }
             }
