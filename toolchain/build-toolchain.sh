@@ -285,6 +285,12 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/diskfs/bin/tcp_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/tcp_test"
 
+    echo "Compiling dynamic /bin/pkg -> initramfs/bin/pkg..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/pkg/pkg.c" \
+        -o "${REPO_ROOT}/initramfs/bin/pkg"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/pkg"
+
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"
     echo "  Compiler:     ${PREFIX}/bin/${TARGET}-gcc"

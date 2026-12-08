@@ -162,7 +162,7 @@ QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=ra
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
 QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off
 
-.PHONY: all kernel userland initramfs disk image iso run run-ahci run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso repo run run-ahci run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -172,6 +172,7 @@ help:
 	@echo "  font      Regenerate anti-aliased console_font.h (auto-detects Fira Code on Fedora)"
 	@echo "  toolchain Build x86_64-eagleos Binutils + GCC + static/shared mlibc + eagled"
 	@echo "  ports     Cross-compile dynamic ports (toybox, dash, lua, kilo, tcc + C SDK)"
+	@echo "  repo      Build local HTTP .pkg repository at build/repo/ (scripts/build-repo.sh)"
 	@echo "  disk      Create a persistent 32 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
@@ -186,6 +187,9 @@ toolchain:
 
 ports:
 	./ports/build-ports.sh
+
+repo:
+	./scripts/build-repo.sh
 
 kernel: $(KERNEL)
 userland: $(USER_BINS)
@@ -241,9 +245,9 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	@echo "USTAR initramfs ready: $@"
 
 $(DISK_IMG): | $(BUILD)
-	@mkdir -p $(BUILD)/disk-seed
+	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.10.0-10.3!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.10.0-10.4!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed

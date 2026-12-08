@@ -75,11 +75,17 @@ open-source software compiles cleanly for EagleOS.
   - User-space `/bin/dhcpc` (managed by `eagled` PID 1, replacing hardcoded `eth0` IPs and generating `/etc/resolv.conf`), `/bin/nslookup`, `/mnt/bin/udp_test`, and 15-suite `/bin/abitest`.
   - Fixed PID 1 assignment (spawn `eagled` before `netrx` kernel thread) and guarded `SIG_DFL`/`SIG_IGN` in `syscall.h`.
 
-- **v0.10.0-10.3 (Current — Phase 10.3: Kernel TCP & HTTP/1.1 `/bin/fetch`)**:
+- **v0.10.0-10.3 (Phase 10.3: Kernel TCP & HTTP/1.1 `/bin/fetch`)**:
   - Full `AF_INET` `SOCK_STREAM` TCP engine (`kernel/net/tcp.c`): RFC 793 state machine, pseudo-header checksums, 1460-byte MSS option, 32 KiB RX / 16 KiB TX rings, flow-control window updates, exponential backoff retransmit timer, `TIME_WAIT`/orphan reaping, `RST` (`ECONNREFUSED`/`ECONNRESET`), and `SYS_POLL` integration.
   - Lock-free TX design (no spinlocks held across `ipv4_send()`) ensuring deadlock-free synchronous loopback TCP alongside QEMU SLIRP WAN transfers.
   - Dynamic `/bin/fetch` HTTP/1.1 client (`Content-Length`, `Transfer-Encoding: chunked`, `Connection: close`, 301/302 redirects, `-o` file save).
   - Added `/mnt/bin/tcp_test` (>4x MSS stream verification) and 16-suite `/bin/abitest`, plus zero-warning cleanup of `generic.cpp` and `nslookup.c`.
+
+- **v0.10.0-10.4 (Current — Phase 10.4: Native `pkg` Package Manager & `.pkg` Format)**:
+  - Implemented `/bin/pkg` (`userland/pkg/pkg.c`) supporting `.pkg` (uncompressed USTAR with mandatory entry #1 `PKGINFO`, strict `format`/`os`/`arch` validation, and fail-closed rejection of macOS `xar!`, FreeBSD Zstd/XZ, and path traversal).
+  - Unified backend for CLI tools (`/mnt/bin` + `/mnt/var/lib/pkg/installed/`) and self-contained `.app` bundles (`/mnt/Applications/<Name>.app/PKGINFO` as live source of truth with zero stale-DB drift on manual deletion).
+  - Full consumer workflow (`pkg update`, `pkg search`, `pkg info`, `pkg list`, `pkg verify`, `pkg install` with recursive dependencies, `pkg remove`, `pkg run`) plus developer workflow (`pkg init` guided wizard, `pkg init --template` blank valid TOML, and native `pkg build` with ELF64/x86-64 verification).
+  - Added `/etc/pkg.conf`, sample `HelloApp.app` (`userland/examples/helloapp.c`), and `scripts/build-repo.sh` (`make repo`) packaging real ports into `build/repo/`.
 
 ## Upcoming Milestones
 

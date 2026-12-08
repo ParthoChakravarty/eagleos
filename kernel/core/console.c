@@ -385,7 +385,7 @@ bool console_init(void)
     fg_color = DEFAULT_FG_COLOR;
     bg_color = DEFAULT_BG_COLOR;
     bold_attr = false;
-    tty_termios.c_lflag = EAGLEOS_ISIG;
+    tty_termios.c_lflag = EAGLEOS_ISIG | EAGLEOS_ICANON | EAGLEOS_ECHO;
     tty_fg_pid = 0;
 
     if (!framebuffer_is_initialized()) { return false; }
@@ -478,17 +478,37 @@ int64_t console_read(char *buf, size_t count)
 
         char ch = '\0';
         if (console_try_getc(&ch)) {
-            if ((tty_termios.c_lflag & EAGLEOS_ECHO) != 0U) {
-                console_putc(ch);
-            }
-            buf[read_bytes++] = ch;
             if ((tty_termios.c_lflag & EAGLEOS_ICANON) != 0U) {
+                if (ch == '\r') { ch = '\n'; }
+                if (ch == 0x04 && read_bytes == 0U) {
+                    return 0; /* Ctrl+D EOF on empty line */
+                }
+                if (ch == '\b' || ch == 0x7F) {
+                    if (read_bytes > 0U) {
+                        read_bytes--;
+                        if ((tty_termios.c_lflag & EAGLEOS_ECHO) != 0U) {
+                            console_write("\b \b");
+                        }
+                    }
+                    continue;
+                }
+                if ((tty_termios.c_lflag & EAGLEOS_ECHO) != 0U) {
+                    console_putc(ch);
+                }
+                buf[read_bytes++] = ch;
                 if (ch == '\n') {
                     return (int64_t)read_bytes;
                 }
                 continue;
             }
+            if ((tty_termios.c_lflag & EAGLEOS_ECHO) != 0U) {
+                console_putc(ch);
+            }
+            buf[read_bytes++] = ch;
             while (read_bytes < count && console_try_getc(&ch)) {
+                if ((tty_termios.c_lflag & EAGLEOS_ECHO) != 0U) {
+                    console_putc(ch);
+                }
                 buf[read_bytes++] = ch;
             }
             return (int64_t)read_bytes;

@@ -41,12 +41,15 @@ static const char *const shell_builtins[] = {
     NULL
 };
 
-static void set_tty_fg(int pid, bool enable_isig)
+static void set_tty_fg(int pid, bool cooked_mode)
 {
     struct eagleos_termios t;
     if (sys_ioctl(0, EAGLEOS_TCGETS, &t) == 0) {
-        if (enable_isig) { t.c_lflag |= EAGLEOS_ISIG; }
-        else { t.c_lflag &= ~EAGLEOS_ISIG; }
+        if (cooked_mode) {
+            t.c_lflag |= (EAGLEOS_ISIG | EAGLEOS_ICANON | EAGLEOS_ECHO);
+        } else {
+            t.c_lflag &= ~(EAGLEOS_ISIG | EAGLEOS_ICANON | EAGLEOS_ECHO);
+        }
         (void)sys_ioctl(0, EAGLEOS_TCSETS, &t);
     }
     (void)sys_ioctl(0, EAGLEOS_TIOCSPGRP, &pid);

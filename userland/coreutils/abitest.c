@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.10.0-10.3 mlibc ABI self-tests...");
+    println("Running EagleOS v0.10.0-10.4 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -669,6 +669,6 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 10.3 AF_INET TCP");
     if (!tcp_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.10.0-10.3 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    println(failures == 0 ? "All v0.10.0-10.4 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

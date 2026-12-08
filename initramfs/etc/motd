@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.10.0-10.3!
-POSIX x86-64 kernel (78 syscalls), VirtIO-net + ARP/IPv4/UDP/TCP + DHCP/DNS + HTTP fetch, dynamic ld.so + mlibc, SATA AHCI, and eagled PID 1.
-Try: fetch http://example.com/, tcp_test, udp_test, nslookup example.com, ifconfig, abitest!
+Welcome to EagleOS v0.10.0-10.4!
+POSIX x86-64 kernel (78 syscalls), VirtIO-net + TCP/IP + DHCP/DNS + HTTP fetch, and native pkg (.pkg) package manager!
+Try: pkg update, pkg search, pkg install helloapp, pkg init --template, pkg build, abitest!
