@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.17.0 macOS-Style Compositor (/bin/eagledm)
+ * EagleOS v0.17.1 macOS-Style Compositor (/bin/eagledm)
  * Features:
  *   - Multi-rect dirty compositing + pre-rendered mesh-gradient wallpaper
  *   - 8-way live window resizing (all 4 edges + all 4 corners) with dedicated resize cursors

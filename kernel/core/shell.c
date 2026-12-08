@@ -33,7 +33,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.17.0"
+#define VERSION_STRING "0.17.1"
 
 static void out_write_n(const char *s, size_t len)
 {

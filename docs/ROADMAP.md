@@ -182,10 +182,16 @@ open-source software compiles cleanly for EagleOS.
   - Extended **`kernel/drivers/xhci.c`** with Route String + Transaction Translator (TT) addressing, `xhci_configure_hub_slot()`, `xhci_disable_slot()` with full INT-IN/Bulk pipe cleanup, and `TRB_TYPE_PORT_CHG_EV` Root Hub port-change tracking.
   - Implemented **`kernel/drivers/usb_hub.c`** (USB 2.0 `0x29` & SuperSpeed `0x2A` Hub descriptor parsing, port power/reset, recursive downstream enumeration up to depth 3, and runtime downstream hot-plug polling) and **`kernel/drivers/usb_hotplug.c`** (unified `usb-svc` service thread for live plug/unplug of USB Hubs, Keyboards, Mice, and ext2/FAT32 USB drives, plus **`make run-hub`** QEMU test target).
 
-- **v0.17.0 (Current — Intel HDA Audio, Realtek ALC3246 Support, `/dev/audio`, & `play` WAV/Synth)**:
+- **v0.17.0 (Intel HDA Audio, Realtek ALC3246 Support, `/dev/audio`, & `play` WAV/Synth)**:
   - Implemented the **Intel High Definition Audio (`HDA`) driver** (`include/eagleos/hda.h`, `kernel/drivers/hda.c`) with Intel `TCSEL` DMA snoop setup (`8086:9D71`), 256-entry CORB/RIRB command transport, dynamic analog codec graph walker tailored for both QEMU `hda-duplex` and **Realtek ALC3246 (`0x10EC0256`)** (Speaker Pin `0x14` + DAC `0x02`, Headphone Pin `0x21` + DAC `0x03`, EAPD `0x70C`, automatic headphone jack presence sense `0xF09`), and a 64 KiB cyclic 16-entry BDL output stream (`48 kHz`, 16-bit S16LE, stereo) with background anti-buzz silence zeroing.
   - Added **`/dev/audio`** character device (`devfs.c`, `EAGLEOS_AUDIO_GET_INFO`, `EAGLEOS_AUDIO_SET_VOL`, `EAGLEOS_AUDIO_DRAIN`, `EAGLEOS_AUDIO_FLUSH`), **`audio`** shell diagnostic command (`SYSCTL_AUDIOINFO`), and **`noaudio`** Limine safe-boot entry.
   - Built **`/bin/play`** (`userland/audio/play.c`: `--chime`, `--beep`, `--vol`, `--mute`/`--unmute`, `--route`, and RIFF/WAVE 8/16-bit mono/stereo resampling player), seeded `/mnt/chime.wav` (`scripts/gen_chime_wav.py`), added an **Audio Output** card + **Test Chime** button to **`Settings.app`** (persisted in `/mnt/etc/desktop.conf`), integrated `.wav` click-to-play into **`Files.app`**, added **`make run-audio`**, and baked in the `run-hub` port/blockdev fixes.
+
+- **v0.17.1 (Current — Verified Intel HDA Audio & USB Auto-Mount Consolidation)**:
+  - Fixed HDA RIRB completion latching (`RIRBCTL=0x03`, `RIRBSTS` clear before `CORBWP`) so CORB/RIRB never stalls on QEMU `intel-hda` or Intel PCH.
+  - Fixed DAC output amp detection (`WCAPS` bits 3/2 instead of bit 7, fixing `AmpSteps=0 -> 74/87`) and guarded pin `SET_AMP_OUT` by `WCAPS` OutAmp bit 2 so pins without output amps (QEMU Pin `0x03`) never clobber DAC volume while Realtek ALC3246 pins (`0x14`/`0x21`) still unmute properly.
+  - Widened idle `LPIB` cushion to 4096 bytes (~21 ms) with lead-in accounting so `hda_drain()` never clips the end of short tones; defaulted `make run-audio` to `QEMU_AUDIO_DRIVER ?= pipewire`.
+  - Fixed Pass 2 of `usb_hotplug_mount_boot_storage()` to filter strictly on `fat32_probe_label()` so `/dev/usb0p2` (`ext2`) is never double-mounted at `/usb`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

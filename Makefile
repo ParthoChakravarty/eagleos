@@ -175,6 +175,7 @@ USER_LDFLAGS := \
     -Wl,-m,elf_x86_64 \
     -Wl,-T,userland/user.ld
 
+QEMU_AUDIO_DRIVER ?= pipewire
 QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,zoom-to-fit=on
 QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
@@ -274,7 +275,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.17.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.17.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -384,7 +385,7 @@ run-audio: usb-img
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    $(QEMU_E1000E_ARGS) \
-	    -audiodev pipewire,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
+	    -audiodev $(QEMU_AUDIO_DRIVER),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
 	    -device qemu-xhci,id=xhci,p2=8,p3=8 \
 	    -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
 	    -drive if=none,id=bootusb,file=$(abspath $(USB_BOOT_IMG)),format=raw \

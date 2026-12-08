@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.17.0 (Intel HDA Audio & Realtek ALC3246)
+# Build and validation status — EagleOS v0.17.1 (Verified Intel HDA Audio & USB Fixes)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 65 objects, 0 unresolved, 0 SSE/x87). Includes Intel HDA driver (`hda.c`, CORB/RIRB, ALC3246 + QEMU graph walker, 64 KiB cyclic BDL ring, HP jack sense), `/dev/audio` ioctls, and `SYSCTL_AUDIOINFO`.
-- **Unit Tests:** Verified `hda_volume_to_amp_step()` mapping (0..100% -> 0..0x57 ALC3246 steps) and `/bin/play` RIFF/WAVE header parsing against generated `diskfs/chime.wav`.
-- **Userland & Desktop:** `libeagle.a`, all 17 native binaries (`audio` in `sh`), `/bin/play`, `libeagleui.so`, and all 10 dynamically linked GUI apps (including `Settings.app` Audio card & `Files.app` `.wav` playback) passed `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 65 objects, 0 unresolved, 0 SSE/x87). Includes all verified HDA fixes (`RIRBCTL=0x03`, `WCAPS` bits 3/2 amp detection, OutAmp-guarded pin unmute, 4096B `LPIB` cushion) and the USB boot-storage FAT32 filter fix.
+- **Audio & Unit Tests:** Verified audible playback in QEMU (PipeWire `hda-duplex`, CLI `play` + `eagledm`), ALC3246 `0x57` amp-step mapping, `diskfs/chime.wav` RIFF/WAVE framing, and `vfs_umount`/`blkdev_unregister` lifecycle.
+- **Userland & Desktop:** `libeagle.a`, all 17 native binaries (`sh` with `audio`, `lsblk`, `umount`, `eject`), `/bin/play`, `libeagleui.so`, and all 10 dynamically linked GUI apps compiled cleanly with `-Werror`.

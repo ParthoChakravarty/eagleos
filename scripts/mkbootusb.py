@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EagleOS v0.17.0 Rootless USB Image Builder
+EagleOS v0.17.1 Rootless USB Image Builder
   --boot-usb <mkfs.ext2> <esp_dir> <diskfs_dir> <out.img>
       Builds an 80 MiB GPT UEFI bootable single-stick USB image:
         Partition 1 (40 MiB, GPT EFI System Partition): FAT32 (EAGLE_ESP) from <esp_dir>
@@ -263,7 +263,7 @@ def build_gpt_boot_usb(mkfs_ext2: str, esp_dir: str, diskfs_dir: str, out_img: s
             shutil.copytree(diskfs_dir, seed, dirs_exist_ok=True)
         with open(os.path.join(seed, "welcome_ext2.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "Hello from EagleOS v0.17.0 single-stick persistent USB storage!\n"
+                "Hello from EagleOS v0.17.1 single-stick persistent USB storage!\n"
                 "Partition 2 (GPT ext2) auto-mounts at /mnt and survives reboots.\n"
             )
 
@@ -353,7 +353,7 @@ def build_fat32_test_stick(out_img: str):
         os.makedirs(os.path.join(tmp, "docs"), exist_ok=True)
         with open(os.path.join(tmp, "welcome_fat32.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "Hello from EagleOS v0.17.0 read/write FAT32 driver!\n"
+                "Hello from EagleOS v0.17.1 read/write FAT32 driver!\n"
                 "Both 8.3 short names and VFAT Long File Names work here.\n"
             )
         with open(os.path.join(tmp, "Long Filename Example.txt"), "w", encoding="utf-8") as f:
