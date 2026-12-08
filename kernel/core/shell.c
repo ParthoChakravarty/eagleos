@@ -31,29 +31,54 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.12.2"
+#define VERSION_STRING "0.12.3"
+
+static void out_write_n(const char *s, size_t len)
+{
+    if (s == NULL || len == 0U) { return; }
+    if (sched_current_is_user()) {
+        struct vfs_fd_table *tbl = sched_current_fd_table();
+        if (tbl != NULL && vfs_write(tbl, 1, s, len) >= 0) {
+            return;
+        }
+    }
+    console_write_n(s, len);
+}
+
+static void out_write(const char *s)
+{
+    if (s == NULL) { return; }
+    out_write_n(s, strlen(s));
+}
+
+static void out_putc(char c)
+{
+    out_write_n(&c, 1U);
+}
 
 static void write_u64(uint64_t value)
 {
-    char digits[24];
+    char rev[24];
+    char buf[24];
     size_t used = 0;
-    if (value == 0) { console_putc('0'); return; }
-    while (value != 0 && used < sizeof(digits)) {
-        digits[used++] = (char)('0' + (value % 10));
+    if (value == 0) { out_write_n("0", 1U); return; }
+    while (value != 0 && used < sizeof(rev)) {
+        rev[used++] = (char)('0' + (value % 10));
         value /= 10;
     }
-    while (used > 0) { console_putc(digits[--used]); }
+    for (size_t i = 0U; i < used; i++) { buf[i] = rev[used - 1U - i]; }
+    out_write_n(buf, used);
 }
 
 static void write_hex64(uint64_t value)
 {
     static const char hex[] = "0123456789ABCDEF";
-    console_write("0x");
+    out_write("0x");
     bool started = false;
     for (int shift = 60; shift >= 0; shift -= 4) {
         uint8_t nibble = (uint8_t)((value >> shift) & 0xFU);
         if (nibble != 0 || started || shift == 0) {
-            console_putc(hex[nibble]);
+            out_putc(hex[nibble]);
             started = true;
         }
     }
@@ -63,19 +88,19 @@ static void write_kib_or_mib(uint64_t bytes)
 {
     if (bytes >= 1024ULL * 1024ULL) {
         write_u64(bytes / (1024ULL * 1024ULL));
-        console_write(" MiB");
+        out_write(" MiB");
     } else {
         write_u64(bytes / 1024ULL);
-        console_write(" KiB");
+        out_write(" KiB");
     }
 }
 
 static void write_mib_pages(uint64_t pages)
 {
     write_u64((pages * PMM_PAGE_SIZE) / (1024ULL * 1024ULL));
-    console_write(" MiB (");
+    out_write(" MiB (");
     write_u64(pages);
-    console_write(" pages)");
+    out_write(" pages)");
 }
 
 static void store_u32_le(char *destination, uint32_t value)
@@ -102,7 +127,7 @@ static void diag_cpu(void)
     store_u32_le(&vendor[4], d);
     store_u32_le(&vendor[8], c);
     vendor[12] = '\0';
-    console_write("CPU vendor: "); console_write(vendor); console_putc('\n');
+    out_write("CPU vendor: "); out_write(vendor); out_putc('\n');
 
     uint32_t max_extended;
     cpuid(0x80000000U, 0, &max_extended, &b, &c, &d);
@@ -117,22 +142,22 @@ static void diag_cpu(void)
             store_u32_le(&brand[i * 16 + 12], d2);
         }
         brand[48] = '\0';
-        console_write("CPU model:  "); console_write(brand); console_putc('\n');
+        out_write("CPU model:  "); out_write(brand); out_putc('\n');
     }
 
     cpuid(1, 0, &a, &b, &c, &d);
-    console_write("Family/model data: EAX=0x");
+    out_write("Family/model data: EAX=0x");
     static const char hex[] = "0123456789ABCDEF";
     for (int shift = 28; shift >= 0; shift -= 4) {
-        console_putc(hex[(a >> shift) & 0xF]);
+        out_putc(hex[(a >> shift) & 0xF]);
     }
-    console_putc('\n');
+    out_putc('\n');
 }
 
 static void diag_memory(void)
 {
     if (!pmm_is_initialized()) {
-        console_write("Physical memory manager is unavailable.\n");
+        out_write("Physical memory manager is unavailable.\n");
         return;
     }
 
@@ -140,100 +165,100 @@ static void diag_memory(void)
     uint64_t free = pmm_free_pages();
     uint64_t used = total - free;
 
-    console_write("Framebuffer:    "); console_write(framebuffer_has_backbuffer() ? "RAM shadow backbuffer (0 VRAM reads)\n" : "direct VRAM\n");
-    console_write("PMM page size:  "); write_u64(PMM_PAGE_SIZE);
-    console_write(" bytes (O(1) refcounts)\nUsable RAM:     "); write_mib_pages(total);
-    console_write("\nCurrently free: "); write_mib_pages(free);
-    console_write("\nAllocated now:  "); write_u64(used);
-    console_write(" pages ("); write_u64((used * PMM_PAGE_SIZE) / 1024ULL);
-    console_write(" KiB)\n");
+    out_write("Framebuffer:    "); out_write(framebuffer_has_backbuffer() ? "RAM shadow backbuffer (0 VRAM reads)\n" : "direct VRAM\n");
+    out_write("PMM page size:  "); write_u64(PMM_PAGE_SIZE);
+    out_write(" bytes (O(1) refcounts)\nUsable RAM:     "); write_mib_pages(total);
+    out_write("\nCurrently free: "); write_mib_pages(free);
+    out_write("\nAllocated now:  "); write_u64(used);
+    out_write(" pages ("); write_u64((used * PMM_PAGE_SIZE) / 1024ULL);
+    out_write(" KiB)\n");
 
     struct pmm_memmap_summary map;
     if (pmm_get_memmap_summary(&map)) {
-        console_write("Limine map ("); write_u64(map.region_count);
-        console_write(" regions): usable="); write_kib_or_mib(map.usable_bytes);
-        console_write(", boot="); write_kib_or_mib(map.bootloader_reclaimable_bytes);
-        console_write(", acpi="); write_kib_or_mib(map.acpi_reclaimable_bytes + map.acpi_nvs_bytes);
-        console_write(", kernel="); write_kib_or_mib(map.kernel_and_modules_bytes);
-        console_write(", fb="); write_kib_or_mib(map.framebuffer_bytes);
-        console_write(", rsvd="); write_kib_or_mib(map.reserved_bytes);
-        console_putc('\n');
+        out_write("Limine map ("); write_u64(map.region_count);
+        out_write(" regions): usable="); write_kib_or_mib(map.usable_bytes);
+        out_write(", boot="); write_kib_or_mib(map.bootloader_reclaimable_bytes);
+        out_write(", acpi="); write_kib_or_mib(map.acpi_reclaimable_bytes + map.acpi_nvs_bytes);
+        out_write(", kernel="); write_kib_or_mib(map.kernel_and_modules_bytes);
+        out_write(", fb="); write_kib_or_mib(map.framebuffer_bytes);
+        out_write(", rsvd="); write_kib_or_mib(map.reserved_bytes);
+        out_putc('\n');
     }
 
     struct heap_stats hs;
     if (heap_get_stats(&hs)) {
-        console_write("Kernel heap:    mapped="); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
-        console_write(" KiB, used="); write_u64((uint64_t)hs.used_bytes);
-        console_write(" B, free="); write_u64((uint64_t)hs.free_bytes);
-        console_write(" B ("); write_u64((uint64_t)hs.active_allocations);
-        console_write(" active)\n");
+        out_write("Kernel heap:    mapped="); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
+        out_write(" KiB, used="); write_u64((uint64_t)hs.used_bytes);
+        out_write(" B, free="); write_u64((uint64_t)hs.free_bytes);
+        out_write(" B ("); write_u64((uint64_t)hs.active_allocations);
+        out_write(" active)\n");
     }
 }
 
 static void diag_heap(void)
 {
     struct heap_stats hs;
-    if (!heap_get_stats(&hs)) { console_write("Kernel heap is unavailable.\n"); return; }
+    if (!heap_get_stats(&hs)) { out_write("Kernel heap is unavailable.\n"); return; }
 
-    console_write("Heap base:    "); write_hex64(vmm_heap_base());
-    console_write("\nMapped size:  "); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
-    console_write(" KiB ("); write_u64((uint64_t)hs.mapped_bytes);
-    console_write(" bytes)\nUsed payload: "); write_u64((uint64_t)hs.used_bytes);
-    console_write(" bytes\nFree payload: "); write_u64((uint64_t)hs.free_bytes);
-    console_write(" bytes\nBlocks:       "); write_u64((uint64_t)hs.block_count);
-    console_write(" ("); write_u64((uint64_t)hs.active_allocations);
-    console_write(" active)\nIntegrity:    ");
-    console_write(heap_validate() ? "OK\n" : "FAILED\n");
+    out_write("Heap base:    "); write_hex64(vmm_heap_base());
+    out_write("\nMapped size:  "); write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
+    out_write(" KiB ("); write_u64((uint64_t)hs.mapped_bytes);
+    out_write(" bytes)\nUsed payload: "); write_u64((uint64_t)hs.used_bytes);
+    out_write(" bytes\nFree payload: "); write_u64((uint64_t)hs.free_bytes);
+    out_write(" bytes\nBlocks:       "); write_u64((uint64_t)hs.block_count);
+    out_write(" ("); write_u64((uint64_t)hs.active_allocations);
+    out_write(" active)\nIntegrity:    ");
+    out_write(heap_validate() ? "OK\n" : "FAILED\n");
 }
 
 static void diag_ps(void)
 {
-    if (!sched_is_initialized()) { console_write("Scheduler is unavailable.\n"); return; }
+    if (!sched_is_initialized()) { out_write("Scheduler is unavailable.\n"); return; }
     sched_reap_zombies();
 
     struct kthread_info list[SCHED_MAX_THREADS];
     size_t count = sched_snapshot(list, SCHED_MAX_THREADS);
 
-    console_write("PID  PPID  RING  STATE     TICKS    SWITCHES  NAME\n");
+    out_write("PID  PPID  RING  STATE     TICKS    SWITCHES  NAME\n");
     for (size_t i = 0; i < count; i++) {
         write_u64(list[i].tid);
-        console_write(list[i].tid < 10U ? "    " : "   ");
+        out_write(list[i].tid < 10U ? "    " : "   ");
         write_u64(list[i].ppid);
-        console_write(list[i].ppid < 10U ? "     " : "    ");
-        console_write(list[i].is_user ? "R3    " : "R0    ");
+        out_write(list[i].ppid < 10U ? "     " : "    ");
+        out_write(list[i].is_user ? "R3    " : "R0    ");
         const char *st = kthread_state_name(list[i].state);
-        console_write(st);
+        out_write(st);
         size_t pad = (strlen(st) < 10U) ? (10U - strlen(st)) : 1U;
-        while (pad-- > 0) { console_putc(' '); }
+        while (pad-- > 0) { out_putc(' '); }
         write_u64(list[i].ticks);
-        console_write("        ");
+        out_write("        ");
         write_u64(list[i].switches);
-        console_write("         ");
-        console_write(list[i].name);
-        console_putc('\n');
+        out_write("         ");
+        out_write(list[i].name);
+        out_putc('\n');
     }
 }
 
 static void diag_apic(void)
 {
-    console_write("Interrupt controller: ");
-    console_write(irq_is_apic_mode() ? "APIC (LAPIC + IOAPIC, 8259 PIC masked)\n"
+    out_write("Interrupt controller: ");
+    out_write(irq_is_apic_mode() ? "APIC (LAPIC + IOAPIC, 8259 PIC masked)\n"
                                      : "Legacy 8259 PIC fallback\n");
 
     if (lapic_is_initialized()) {
-        console_write("Local APIC: ");
-        if (lapic_is_x2apic()) { console_write("x2APIC (MSR)"); }
-        else { console_write("xAPIC MMIO "); write_hex64(lapic_get_phys_base()); }
-        console_write(", BSP ID="); write_u64(lapic_get_id()); console_putc('\n');
+        out_write("Local APIC: ");
+        if (lapic_is_x2apic()) { out_write("x2APIC (MSR)"); }
+        else { out_write("xAPIC MMIO "); write_hex64(lapic_get_phys_base()); }
+        out_write(", BSP ID="); write_u64(lapic_get_id()); out_putc('\n');
         if (timer_using_apic()) {
-            console_write("LAPIC timer: "); write_u64(lapic_get_ticks_per_10ms());
-            console_write(" ticks per 10 ms (div 16)\n");
+            out_write("LAPIC timer: "); write_u64(lapic_get_ticks_per_10ms());
+            out_write(" ticks per 10 ms (div 16)\n");
         }
     }
 
     const struct acpi_apic_info *info = acpi_get_apic_info();
     if (info != NULL) {
-        console_write("ACPI MADT CPUs: "); write_u64(info->cpu_count); console_putc('\n');
+        out_write("ACPI MADT CPUs: "); write_u64(info->cpu_count); out_putc('\n');
     }
 
     if (ioapic_is_initialized()) {
@@ -241,10 +266,10 @@ static void diag_apic(void)
         for (size_t i = 0; i < count; i++) {
             uint8_t id = 0; uint64_t phys = 0; uint32_t gsi_base = 0; uint32_t pins = 0;
             if (ioapic_get_details(i, &id, &phys, &gsi_base, &pins)) {
-                console_write("IOAPIC #"); write_u64(id);
-                console_write(": "); write_hex64(phys);
-                console_write(" (GSI "); write_u64(gsi_base);
-                console_write("-"); write_u64(gsi_base + pins - 1U); console_write(")\n");
+                out_write("IOAPIC #"); write_u64(id);
+                out_write(": "); write_hex64(phys);
+                out_write(" (GSI "); write_u64(gsi_base);
+                out_write("-"); write_u64(gsi_base + pins - 1U); out_write(")\n");
             }
         }
     }
@@ -254,41 +279,41 @@ static void write_hex_pad(uint64_t value, int digits)
 {
     static const char hex[] = "0123456789ABCDEF";
     for (int i = digits - 1; i >= 0; i--) {
-        console_putc(hex[(value >> (i * 4)) & 0xFU]);
+        out_putc(hex[(value >> (i * 4)) & 0xFU]);
     }
 }
 
 static void diag_pci(void)
 {
     size_t count = pci_device_count();
-    console_write("PCI bus scan: "); write_u64(count); console_write(" device(s)\n");
-    console_write("BDF       VENDOR:DEV  CLASS  DESCRIPTION\n");
+    out_write("PCI bus scan: "); write_u64(count); out_write(" device(s)\n");
+    out_write("BDF       VENDOR:DEV  CLASS  DESCRIPTION\n");
     for (size_t i = 0; i < count; i++) {
         const struct pci_device *d = pci_get_device(i);
         if (d == NULL) { continue; }
-        write_hex_pad(d->bus, 2); console_putc(':');
-        write_hex_pad(d->slot, 2); console_putc('.');
-        write_hex_pad(d->func, 1); console_write("  ");
-        write_hex_pad(d->vendor_id, 4); console_putc(':');
-        write_hex_pad(d->device_id, 4); console_write("   ");
-        write_hex_pad(d->class_code, 2); console_putc(':');
-        write_hex_pad(d->subclass, 2); console_write("  ");
-        console_write(pci_class_name(d->class_code, d->subclass));
+        write_hex_pad(d->bus, 2); out_putc(':');
+        write_hex_pad(d->slot, 2); out_putc('.');
+        write_hex_pad(d->func, 1); out_write("  ");
+        write_hex_pad(d->vendor_id, 4); out_putc(':');
+        write_hex_pad(d->device_id, 4); out_write("   ");
+        write_hex_pad(d->class_code, 2); out_putc(':');
+        write_hex_pad(d->subclass, 2); out_write("  ");
+        out_write(pci_class_name(d->class_code, d->subclass));
         if (d->vendor_id == 0x1AF4U && d->device_id == 0x1001U) {
-            console_write(" (VirtIO-blk)");
+            out_write(" (VirtIO-blk)");
         }
-        console_putc('\n');
+        out_putc('\n');
     }
 
     size_t bcount = blkdev_count();
     if (bcount > 0U) {
-        console_write("\nBlock devices:\n");
+        out_write("\nBlock devices:\n");
         for (size_t i = 0; i < bcount; i++) {
             struct blkdev *b = blkdev_get(i);
             if (b == NULL) { continue; }
-            console_write("  /dev/"); console_write(b->name);
-            console_write(": "); write_u64((b->sector_count * b->sector_size) / (1024ULL * 1024ULL));
-            console_write(" MiB ("); write_u64(b->sector_count); console_write(" sectors)\n");
+            out_write("  /dev/"); out_write(b->name);
+            out_write(": "); write_u64((b->sector_count * b->sector_size) / (1024ULL * 1024ULL));
+            out_write(" MiB ("); write_u64(b->sector_count); out_write(" sectors)\n");
         }
     }
 }
@@ -296,41 +321,41 @@ static void diag_pci(void)
 static void diag_mounts(void)
 {
     size_t count = vfs_mount_count();
-    console_write("MOUNTPOINT       TYPE     DEVICE\n");
+    out_write("MOUNTPOINT       TYPE     DEVICE\n");
     for (size_t i = 0; i < count; i++) {
         struct vfs_mount_info info;
         if (!vfs_get_mount_info(i, &info)) { continue; }
-        console_write(info.path);
+        out_write(info.path);
         size_t plen = strlen(info.path);
         size_t pad = (plen < 17U) ? (17U - plen) : 1U;
-        while (pad-- > 0U) { console_putc(' '); }
-        console_write(info.fs_type);
+        while (pad-- > 0U) { out_putc(' '); }
+        out_write(info.fs_type);
         size_t tlen = strlen(info.fs_type);
         size_t tpad = (tlen < 9U) ? (9U - tlen) : 1U;
-        while (tpad-- > 0U) { console_putc(' '); }
-        console_write(info.device);
-        console_putc('\n');
+        while (tpad-- > 0U) { out_putc(' '); }
+        out_write(info.device);
+        out_putc('\n');
     }
 }
 
 static void diag_version(void)
 {
-    console_write("EagleOS v" VERSION_STRING " (x86_64");
+    out_write("EagleOS v" VERSION_STRING " (x86_64");
 #ifdef EAGLEOS_DEBUG
-    console_write(", debug");
+    out_write(", debug");
 #else
-    console_write(", release");
+    out_write(", release");
 #endif
-    console_write(")\n");
+    out_write(")\n");
 }
 
 static void diag_alloc(void)
 {
     void *page = pmm_alloc_page();
-    if (page == NULL) { console_write("Allocation failed: no free physical pages.\n"); return; }
+    if (page == NULL) { out_write("Allocation failed: no free physical pages.\n"); return; }
     bool f1 = pmm_free_page(page);
     bool f2 = !pmm_free_page(page);
-    console_write((f1 && f2) ? "Allocated, zeroed, freed (O(1) refcount), and rejected double-free. OK\n"
+    out_write((f1 && f2) ? "Allocated, zeroed, freed (O(1) refcount), and rejected double-free. OK\n"
                              : "Page allocator check failed.\n");
 }
 
@@ -361,14 +386,14 @@ static void test_sleeper_worker(void *arg)
 
 static void diag_selftest(void)
 {
-    console_write("Running EagleOS v" VERSION_STRING " self-tests...\n");
+    out_write("Running EagleOS v" VERSION_STRING " self-tests...\n");
 
     spinlock_t test_lock = SPINLOCK_INIT;
     uint64_t irq_flags = spinlock_irq_save(&test_lock);
     bool locked_ok = spinlock_is_locked(&test_lock) && !spinlock_try_acquire(&test_lock);
     spinlock_irq_restore(&test_lock, irq_flags);
     bool unlocked_ok = !spinlock_is_locked(&test_lock);
-    console_write((locked_ok && unlocked_ok) ? "  [PASS] Spinlock acquire/try_acquire/release\n"
+    out_write((locked_ok && unlocked_ok) ? "  [PASS] Spinlock acquire/try_acquire/release\n"
                                              : "  [FAIL] Spinlock acquire/try_acquire/release\n");
 
     bool pmm_ok = false;
@@ -377,7 +402,7 @@ static void diag_selftest(void)
     if (p != NULL) {
         pmm_ok = pmm_free_page(p) && !pmm_free_page(p) && (pmm_free_pages() == pmm_before);
     }
-    console_write(pmm_ok ? "  [PASS] PMM O(1) refcount alloc/ref/free/double-free guard\n"
+    out_write(pmm_ok ? "  [PASS] PMM O(1) refcount alloc/ref/free/double-free guard\n"
                          : "  [FAIL] PMM O(1) refcount alloc/ref/free/double-free guard\n");
 
     struct heap_stats before_hs, after_hs;
@@ -407,7 +432,7 @@ static void diag_selftest(void)
             heap_ok = false;
         }
     }
-    console_write(heap_ok ? "  [PASS] Kernel heap alloc/calloc/realloc/expand/coalesce\n"
+    out_write(heap_ok ? "  [PASS] Kernel heap alloc/calloc/realloc/expand/coalesce\n"
                           : "  [FAIL] Kernel heap alloc/calloc/realloc/expand/coalesce\n");
 
     uint64_t free_before = pmm_free_pages();
@@ -447,7 +472,7 @@ static void diag_selftest(void)
             (void)vmm_destroy_address_space(&test_space, true);
         }
     }
-    console_write(vmm_ok ? "  [PASS] VMM address space & user-range guard (0 leaked pages)\n"
+    out_write(vmm_ok ? "  [PASS] VMM address space & user-range guard (0 leaked pages)\n"
                          : "  [FAIL] VMM address space & user-range guard (0 leaked pages)\n");
 
     bool sched_ok = false;
@@ -468,7 +493,7 @@ static void diag_selftest(void)
                        heap_validate();
         }
     }
-    console_write(sched_ok ? "  [PASS] Preemptive scheduler create/preempt/sleep/join\n"
+    out_write(sched_ok ? "  [PASS] Preemptive scheduler create/preempt/sleep/join\n"
                            : "  [FAIL] Preemptive scheduler create/preempt/sleep/join\n");
 
     bool vfs_ok = false;
@@ -502,7 +527,7 @@ static void diag_selftest(void)
                  (hs_v1.active_allocations == hs_v0.active_allocations) &&
                  heap_validate();
     }
-    console_write(vfs_ok ? "  [PASS] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n"
+    out_write(vfs_ok ? "  [PASS] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n"
                          : "  [FAIL] VFS/RAMFS/initramfs POSIX open/dup/lseek/unlink/rmdir\n");
 
     /* 7. VMM CoW clone + write-fault split + Pipe test */
@@ -534,7 +559,7 @@ static void diag_selftest(void)
             (void)vmm_destroy_address_space(&src_sp, true);
         }
     }
-    console_write(cow_ok ? "  [PASS] VMM Copy-on-Write clone/split/reclaim (0 leaked pages)\n"
+    out_write(cow_ok ? "  [PASS] VMM Copy-on-Write clone/split/reclaim (0 leaked pages)\n"
                          : "  [FAIL] VMM Copy-on-Write clone/split/reclaim (0 leaked pages)\n");
 
     bool pipe_ok = false;
@@ -552,7 +577,7 @@ static void diag_selftest(void)
             pipe_ok = (pw == 7) && (pr == 7) && (eof == 0) && (strcmp(pbuf, "PipeOK!") == 0);
         }
     }
-    console_write(pipe_ok ? "  [PASS] Kernel IPC pipe read/write/EOF\n"
+    out_write(pipe_ok ? "  [PASS] Kernel IPC pipe read/write/EOF\n"
                           : "  [FAIL] Kernel IPC pipe read/write/EOF\n");
 
     /* 9. /dev + POSIX hardlink test */
@@ -592,7 +617,7 @@ static void diag_selftest(void)
         }
         dev_link_ok = dev_ok && ln_ok;
     }
-    console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
+    out_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
     /* 10. v0.12.2 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
@@ -620,11 +645,11 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.12.2 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+    out_write(abi_ok ? "  [PASS] v0.12.2 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
                          : "  [FAIL] v0.12.2 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
-    console_write("Self-test summary: ");
-    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
+    out_write("Self-test summary: ");
+    out_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
                       ? "ALL PASSED\n" : "FAILED\n");
 }
 
@@ -714,80 +739,80 @@ static void diag_net(void)
 static void diag_i2c(void)
 {
     size_t n = i2c_bus_count();
-    console_write("Intel LPSS DesignWare I2C controllers: ");
+    out_write("Intel LPSS DesignWare I2C controllers: ");
     write_u64(n);
-    console_putc('\n');
+    out_putc('\n');
 
     for (size_t i = 0U; i < n; i++) {
         struct i2c_bus_info bi;
         if (!i2c_get_bus_info(i, &bi)) { continue; }
-        console_write("  i2c-"); write_u64(bi.bus_index);
-        console_write("  PCI ");
-        write_hex_pad(bi.pci_bus, 2); console_putc(':');
-        write_hex_pad(bi.pci_slot, 2); console_putc('.');
+        out_write("  i2c-"); write_u64(bi.bus_index);
+        out_write("  PCI ");
+        write_hex_pad(bi.pci_bus, 2); out_putc(':');
+        write_hex_pad(bi.pci_slot, 2); out_putc('.');
         write_u64(bi.pci_func);
-        console_write("  ");
-        write_hex_pad(bi.vendor_id, 4); console_putc(':');
+        out_write("  ");
+        write_hex_pad(bi.vendor_id, 4); out_putc(':');
         write_hex_pad(bi.device_id, 4);
-        console_write("  BAR0=0x"); write_hex_pad(bi.bar0_phys, 8);
-        console_write("  COMP=0x"); write_hex_pad(bi.comp_type, 8);
-        console_putc('\n');
+        out_write("  BAR0=0x"); write_hex_pad(bi.bar0_phys, 8);
+        out_write("  COMP=0x"); write_hex_pad(bi.comp_type, 8);
+        out_putc('\n');
     }
 
     struct acpi_i2c_hint hints[ACPI_MAX_I2C_HINTS];
     size_t nh = acpi_get_i2c_hid_hints(hints, ACPI_MAX_I2C_HINTS);
     if (nh > 0U) {
-        console_write("ACPI DSDT/SSDT I2C-HID hints: ");
+        out_write("ACPI DSDT/SSDT I2C-HID hints: ");
         write_u64(nh);
-        console_putc('\n');
+        out_putc('\n');
         for (size_t i = 0U; i < nh && i < ACPI_MAX_I2C_HINTS; i++) {
-            console_write("  hint["); write_u64(i); console_write("]: ");
-            console_write(hints[i].device_id);
-            console_write(" bus=");
-            if (hints[i].bus_hint == 0xFFU) { console_write("any"); }
+            out_write("  hint["); write_u64(i); out_write("]: ");
+            out_write(hints[i].device_id);
+            out_write(" bus=");
+            if (hints[i].bus_hint == 0xFFU) { out_write("any"); }
             else { write_u64(hints[i].bus_hint); }
-            console_write(" addr=0x"); write_hex_pad(hints[i].addr, 2);
-            console_putc('\n');
+            out_write(" addr=0x"); write_hex_pad(hints[i].addr, 2);
+            out_putc('\n');
         }
     }
 
     struct i2c_hid_status st;
     if (i2c_hid_get_status(&st)) {
-        console_write("I2C-HID Touchpad: ONLINE on i2c-");
+        out_write("I2C-HID Touchpad: ONLINE on i2c-");
         write_u64(st.bus_idx);
-        console_write(" addr=0x"); write_hex_pad(st.addr7, 2);
-        console_write(" reg=0x"); write_hex_pad(st.hid_desc_reg, 4);
-        console_write(" VID:PID=");
-        write_hex_pad(st.vendor_id, 4); console_putc(':');
+        out_write(" addr=0x"); write_hex_pad(st.addr7, 2);
+        out_write(" reg=0x"); write_hex_pad(st.hid_desc_reg, 4);
+        out_write(" VID:PID=");
+        write_hex_pad(st.vendor_id, 4); out_putc(':');
         write_hex_pad(st.product_id, 4);
-        console_write("\n  mode=");
-        console_write(st.ptp_mode_active ? "Precision Touchpad (multi-touch)" : "Mouse compat");
-        console_write("  rdesc="); write_u64(st.report_desc_len);
-        console_write("B  max_in="); write_u64(st.max_input_len);
-        console_write("B\n  reports_rx="); write_u64(st.reports_rx);
-        console_write(" (ptp="); write_u64(st.ptp_reports);
-        console_write(" mouse="); write_u64(st.mouse_reports);
-        console_write(")  scroll="); write_u64(st.scroll_events);
-        console_write("  events="); write_u64(st.events_emitted);
-        console_write("  ps2_muted=");
-        console_write(mouse_is_ps2_suppressed() ? "yes\n" : "no\n");
-        console_write("  irq=GSI "); write_u64(st.irq_gsi);
-        console_write(st.irq_level_trig ? " (level, " : " (edge, ");
-        console_write(st.irq_active_low ? "active-low)" : "active-high)");
-        console_write("  irqs_rx="); write_u64(st.irqs_rx);
-        console_write("  xfer_errors="); write_u64(st.xfer_errors);
-        console_putc('\n');
+        out_write("\n  mode=");
+        out_write(st.ptp_mode_active ? "Precision Touchpad (multi-touch)" : "Mouse compat");
+        out_write("  rdesc="); write_u64(st.report_desc_len);
+        out_write("B  max_in="); write_u64(st.max_input_len);
+        out_write("B\n  reports_rx="); write_u64(st.reports_rx);
+        out_write(" (ptp="); write_u64(st.ptp_reports);
+        out_write(" mouse="); write_u64(st.mouse_reports);
+        out_write(")  scroll="); write_u64(st.scroll_events);
+        out_write("  events="); write_u64(st.events_emitted);
+        out_write("  ps2_muted=");
+        out_write(mouse_is_ps2_suppressed() ? "yes\n" : "no\n");
+        out_write("  irq=GSI "); write_u64(st.irq_gsi);
+        out_write(st.irq_level_trig ? " (level, " : " (edge, ");
+        out_write(st.irq_active_low ? "active-low)" : "active-high)");
+        out_write("  irqs_rx="); write_u64(st.irqs_rx);
+        out_write("  xfer_errors="); write_u64(st.xfer_errors);
+        out_putc('\n');
         for (uint8_t r = 0U; r < st.ring_count && r < 4U; r++) {
-            console_write("  pkt["); write_u64(r); console_write("]:");
+            out_write("  pkt["); write_u64(r); out_write("]:");
             size_t show = (st.ring_lens[r] < 14U) ? st.ring_lens[r] : 14U;
             for (size_t k = 0U; k < show; k++) {
-                console_putc(' ');
+                out_putc(' ');
                 write_hex_pad(st.ring_pkts[r][k], 2);
             }
-            console_putc('\n');
+            out_putc('\n');
         }
     } else {
-        console_write("I2C-HID Touchpad: not detected (using PS/2 mouse)\n");
+        out_write("I2C-HID Touchpad: not detected (using PS/2 mouse)\n");
     }
 }
 

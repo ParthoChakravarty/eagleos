@@ -307,7 +307,7 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.12.2 compositor & native desktop apps against -leagleui..."
+    echo "Compiling EagleOS v0.12.3 compositor & native desktop apps against -leagleui..."
     for wm_app in eagledm terminal files sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
@@ -317,38 +317,33 @@ build_mlibc_and_verify() {
         "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/${wm_app}"
     done
 
-    echo "Staging native Terminal.app & Files.app bundles into diskfs/Applications/..."
-    mkdir -p "${REPO_ROOT}/diskfs/Applications/Terminal.app" "${REPO_ROOT}/diskfs/Applications/Files.app"
-    cp -f "${REPO_ROOT}/initramfs/bin/terminal" "${REPO_ROOT}/diskfs/Applications/Terminal.app/terminal"
-    cp -f "${REPO_ROOT}/initramfs/bin/files"    "${REPO_ROOT}/diskfs/Applications/Files.app/files"
-    cat > "${REPO_ROOT}/diskfs/Applications/Terminal.app/PKGINFO" <<'EOF'
+    echo "Staging native .app bundles (Terminal, Files, SysMon, FontView) into initramfs/Applications & diskfs/Applications..."
+    stage_app_bundle() {
+        local app_dir="$1" name="$2" bundle="$3" bin="$4" desc="$5"
+        mkdir -p "${app_dir}/${bundle}"
+        cp -f "${REPO_ROOT}/initramfs/bin/${bin}" "${app_dir}/${bundle}/${bin}"
+        chmod 0755 "${app_dir}/${bundle}/${bin}"
+        cat > "${app_dir}/${bundle}/PKGINFO" <<EOF
 format = "eagleos-pkg-v1"
 [package]
-name = "terminal"
-version = "0.12.2"
+name = "${name}"
+version = "0.12.3"
 type = "app"
-bundle = "Terminal.app"
-description = "EagleOS native GUI Terminal emulator"
+bundle = "${bundle}"
+description = "${desc}"
 arch = "x86_64"
 [entry]
-binary = "terminal"
+binary = "${bin}"
 [dependencies]
 requires = []
 EOF
-    cat > "${REPO_ROOT}/diskfs/Applications/Files.app/PKGINFO" <<'EOF'
-format = "eagleos-pkg-v1"
-[package]
-name = "files"
-version = "0.12.2"
-type = "app"
-bundle = "Files.app"
-description = "EagleOS native GUI File Manager"
-arch = "x86_64"
-[entry]
-binary = "files"
-[dependencies]
-requires = []
-EOF
+    }
+    for target_apps in "${REPO_ROOT}/initramfs/Applications" "${REPO_ROOT}/diskfs/Applications"; do
+        stage_app_bundle "${target_apps}" "terminal" "Terminal.app" "terminal" "EagleOS native GUI Terminal emulator"
+        stage_app_bundle "${target_apps}" "files"    "Files.app"    "files"    "EagleOS native GUI File Manager"
+        stage_app_bundle "${target_apps}" "sysmon"   "SysMon.app"   "sysmon"   "EagleOS System Telemetry Monitor"
+        stage_app_bundle "${target_apps}" "fontview" "FontView.app" "fontview" "EagleOS TrueType & Widget Showcase"
+    done
 
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"

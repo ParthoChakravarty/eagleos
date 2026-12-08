@@ -1,10 +1,10 @@
 /*
- * EagleOS v0.11.1 Files.app (/mnt/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.12.3 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
- *   - Full keyboard navigation: Up/Down select + auto-scroll, Enter open/launch,
- *     Backspace parent dir, PageUp/PageDown scroll
- *   - Responsive layout adapting live to window resize & maximize
- *   - Draggable scrollbar thumb via libeagleui.so ui_scrollbox
+ *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
+ *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
+ *   - Automatic /mnt/Applications -> /Applications fallback for bare-metal USB boots
+ *   - Full keyboard navigation (Up/Down/Enter/Backspace/PageUp/PageDown) + resize support
  */
 #include <eagleos/ui.h>
 
@@ -20,9 +20,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MAX_ENTRIES 128
-#define ROW_H       24
-#define TRASH_DIR   "/mnt/.Trash"
+#define MAX_ENTRIES     128
+#define ROW_H           24
+#define RAMFS_TRASH_DIR "/.Trash"
+#define MNT_TRASH_DIR   "/mnt/.Trash"
 
 struct fs_item {
     char name[64];
@@ -57,6 +58,69 @@ static void join_path(char *out, size_t cap, const char *dir, const char *name)
     }
 }
 
+static bool is_trash_dir(const char *path)
+{
+    return strcmp(path, RAMFS_TRASH_DIR) == 0 || strcmp(path, MNT_TRASH_DIR) == 0;
+}
+
+static bool is_protected_path(const char *full)
+{
+    static const char *const prot[] = {
+        "/bin", "/lib", "/dev", "/etc", "/usr", "/mnt", "/run",
+        "/Applications", "/.Trash", "/mnt/.Trash", "/mnt/Applications"
+    };
+    for (size_t i = 0U; i < sizeof(prot) / sizeof(prot[0]); i++) {
+        if (strcmp(full, prot[i]) == 0) { return true; }
+    }
+    return false;
+}
+
+static int count_visible_in_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) { return 0; }
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') { continue; }
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static const char *resolve_apps_dir(void)
+{
+    if (count_visible_in_dir("/mnt/Applications") > 0) {
+        return "/mnt/Applications";
+    }
+    if (access("/Applications", R_OK) == 0) {
+        return "/Applications";
+    }
+    return "/mnt/Applications";
+}
+
+static const char *choose_trash_to_open(const char *cwd)
+{
+    int n_ram = count_visible_in_dir(RAMFS_TRASH_DIR);
+    int n_mnt = count_visible_in_dir(MNT_TRASH_DIR);
+
+    if (strncmp(cwd, "/mnt", 4) == 0) {
+        if (n_mnt > 0 || n_ram == 0) {
+            if (access("/mnt", W_OK) == 0) {
+                (void)mkdir(MNT_TRASH_DIR, 0755);
+                if (access(MNT_TRASH_DIR, R_OK) == 0) { return MNT_TRASH_DIR; }
+            }
+        }
+    } else {
+        if (n_ram == 0 && n_mnt > 0) {
+            return MNT_TRASH_DIR;
+        }
+    }
+    (void)mkdir(RAMFS_TRASH_DIR, 0755);
+    return RAMFS_TRASH_DIR;
+}
+
 static int cmp_items(const void *a, const void *b)
 {
     const struct fs_item *ia = (const struct fs_item *)a;
@@ -73,6 +137,25 @@ static void load_preview(struct files_app *app)
 
     char full[300];
     join_path(full, sizeof(full), app->cwd, it->name);
+
+    if (is_trash_dir(app->cwd)) {
+        char meta[340];
+        snprintf(meta, sizeof(meta), "%.64s/.orig_%.63s", app->cwd, it->name);
+        FILE *mfp = fopen(meta, "r");
+        if (mfp) {
+            char orig[200] = "";
+            if (fgets(orig, (int)sizeof(orig), mfp) != NULL) {
+                size_t l = strlen(orig);
+                while (l > 0U && (orig[l - 1U] == '\n' || orig[l - 1U] == '\r')) { orig[--l] = '\0'; }
+                snprintf(app->preview, sizeof(app->preview), "From: %.180s (click Restore)", orig);
+                fclose(mfp);
+                return;
+            }
+            fclose(mfp);
+        }
+        snprintf(app->preview, sizeof(app->preview), "In Trash — click Restore or Delete");
+        return;
+    }
 
     if (it->is_app) {
         snprintf(app->preview, sizeof(app->preview), "EagleOS .app bundle — press Enter or click Open");
@@ -138,7 +221,9 @@ static void refresh_dir(struct files_app *app)
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && app->count < MAX_ENTRIES) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) { continue; }
-        if (strcmp(app->cwd, "/mnt") == 0 && strcmp(ent->d_name, ".Trash") == 0) { continue; }
+        /* Hide .Trash folders and Trash metadata sidecars (.orig_*) */
+        if (strcmp(ent->d_name, ".Trash") == 0) { continue; }
+        if (strncmp(ent->d_name, ".orig_", 6) == 0) { continue; }
 
         char full[300];
         join_path(full, sizeof(full), app->cwd, ent->d_name);
@@ -232,6 +317,10 @@ static void launch_app_bundle(struct files_app *app, const char *bundle_dir, int
 static void open_selected(struct files_app *app, int wm_sock, int wm_shm)
 {
     if (app->selected < 0 || app->selected >= app->count) { return; }
+    if (is_trash_dir(app->cwd)) {
+        load_preview(app);
+        return;
+    }
     const struct fs_item *it = &app->items[app->selected];
     char full[300];
     join_path(full, sizeof(full), app->cwd, it->name);
@@ -246,48 +335,113 @@ static void open_selected(struct files_app *app, int wm_sock, int wm_shm)
     }
 }
 
-static void trash_selected(struct files_app *app)
+static void move_to_trash(struct files_app *app)
 {
     if (app->selected < 0 || app->selected >= app->count) { return; }
     const struct fs_item *it = &app->items[app->selected];
     char full[300];
     join_path(full, sizeof(full), app->cwd, it->name);
 
-    if (strcmp(app->cwd, TRASH_DIR) == 0) {
-        int rc = it->is_dir ? rmdir(full) : unlink(full);
-        snprintf(app->status, sizeof(app->status),
-                 rc == 0 ? "Deleted %.48s" : "Cannot delete %.48s", it->name);
-        refresh_dir(app);
+    if (is_protected_path(full)) {
+        snprintf(app->status, sizeof(app->status), "Protected system folder: %.48s", it->name);
+        app->preview[0] = '\0';
         return;
     }
 
-    if (strncmp(full, "/mnt/", 5) == 0) {
-        (void)mkdir(TRASH_DIR, 0755);
-        char dst[320];
-        snprintf(dst, sizeof(dst), "%s/%.63s", TRASH_DIR, it->name);
-        if (rename(full, dst) == 0) {
-            snprintf(app->status, sizeof(app->status), "Moved %.48s to Trash", it->name);
-            refresh_dir(app);
-            return;
+    const char *tdir = (strncmp(full, "/mnt/", 5) == 0) ? MNT_TRASH_DIR : RAMFS_TRASH_DIR;
+    (void)mkdir(tdir, 0755);
+
+    char dst[320];
+    snprintf(dst, sizeof(dst), "%.64s/%.63s", tdir, it->name);
+    if (rename(full, dst) == 0) {
+        char meta[340];
+        snprintf(meta, sizeof(meta), "%.64s/.orig_%.63s", tdir, it->name);
+        FILE *mfp = fopen(meta, "w");
+        if (mfp) {
+            fprintf(mfp, "%s\n", app->cwd);
+            fclose(mfp);
         }
+        char saved[64];
+        snprintf(saved, sizeof(saved), "%.63s", it->name);
+        refresh_dir(app);
+        snprintf(app->status, sizeof(app->status), "Moved %.40s to %.24s", saved, tdir);
+        app->preview[0] = '\0';
+    } else {
+        snprintf(app->status, sizeof(app->status), "Cannot move %.48s to Trash", it->name);
+        app->preview[0] = '\0';
+    }
+}
+
+static void restore_from_trash(struct files_app *app)
+{
+    if (!is_trash_dir(app->cwd) || app->selected < 0 || app->selected >= app->count) { return; }
+    const struct fs_item *it = &app->items[app->selected];
+    char src[320];
+    join_path(src, sizeof(src), app->cwd, it->name);
+
+    char orig_dir[256];
+    snprintf(orig_dir, sizeof(orig_dir), "%s",
+             (strcmp(app->cwd, MNT_TRASH_DIR) == 0) ? "/mnt" : "/");
+
+    char meta[340];
+    snprintf(meta, sizeof(meta), "%.64s/.orig_%.63s", app->cwd, it->name);
+    FILE *mfp = fopen(meta, "r");
+    if (mfp) {
+        char line[256];
+        if (fgets(line, (int)sizeof(line), mfp) != NULL) {
+            size_t l = strlen(line);
+            while (l > 0U && (line[l - 1U] == '\n' || line[l - 1U] == '\r')) { line[--l] = '\0'; }
+            if (line[0] == '/') { snprintf(orig_dir, sizeof(orig_dir), "%.255s", line); }
+        }
+        fclose(mfp);
     }
 
-    if (!it->is_dir && unlink(full) == 0) {
-        snprintf(app->status, sizeof(app->status), "Removed %.48s", it->name);
+    char dst[340];
+    join_path(dst, sizeof(dst), orig_dir, it->name);
+    if (rename(src, dst) == 0) {
+        (void)unlink(meta);
+        char saved[64];
+        snprintf(saved, sizeof(saved), "%.63s", it->name);
         refresh_dir(app);
+        snprintf(app->status, sizeof(app->status), "Restored %.32s -> %.32s", saved, orig_dir);
+        app->preview[0] = '\0';
     } else {
-        snprintf(app->status, sizeof(app->status), "Trash failed for %.48s", it->name);
+        snprintf(app->status, sizeof(app->status), "Restore failed for %.48s", it->name);
+        app->preview[0] = '\0';
     }
+}
+
+static void delete_from_trash(struct files_app *app)
+{
+    if (!is_trash_dir(app->cwd) || app->selected < 0 || app->selected >= app->count) { return; }
+    const struct fs_item *it = &app->items[app->selected];
+    char full[320];
+    join_path(full, sizeof(full), app->cwd, it->name);
+    char meta[340];
+    snprintf(meta, sizeof(meta), "%.64s/.orig_%.63s", app->cwd, it->name);
+
+    int rc = it->is_dir ? rmdir(full) : unlink(full);
+    char saved[64];
+    snprintf(saved, sizeof(saved), "%.63s", it->name);
+    if (rc == 0) {
+        (void)unlink(meta);
+        refresh_dir(app);
+        snprintf(app->status, sizeof(app->status), "Permanently deleted %.48s", saved);
+    } else {
+        snprintf(app->status, sizeof(app->status), "Cannot delete %.48s", saved);
+    }
+    app->preview[0] = '\0';
 }
 
 static void empty_trash(struct files_app *app)
 {
-    DIR *d = opendir(TRASH_DIR);
+    if (!is_trash_dir(app->cwd)) { return; }
+    DIR *d = opendir(app->cwd);
     if (!d) { return; }
-    char names[64][64];
+    char names[128][64];
     int n = 0;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && n < 64) {
+    while ((ent = readdir(d)) != NULL && n < 128) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) { continue; }
         snprintf(names[n++], 64U, "%.63s", ent->d_name);
     }
@@ -296,11 +450,15 @@ static void empty_trash(struct files_app *app)
     int deleted = 0;
     for (int i = 0; i < n; i++) {
         char p[320];
-        snprintf(p, sizeof(p), "%s/%.63s", TRASH_DIR, names[i]);
-        if (unlink(p) == 0 || rmdir(p) == 0) { deleted++; }
+        join_path(p, sizeof(p), app->cwd, names[i]);
+        bool is_meta = (strncmp(names[i], ".orig_", 6) == 0);
+        if (unlink(p) == 0 || rmdir(p) == 0) {
+            if (!is_meta) { deleted++; }
+        }
     }
-    snprintf(app->status, sizeof(app->status), "Emptied Trash (%d item(s))", deleted);
     refresh_dir(app);
+    snprintf(app->status, sizeof(app->status), "Emptied Trash (%d item(s))", deleted);
+    app->preview[0] = '\0';
 }
 
 static void create_sample_note(struct files_app *app)
@@ -309,12 +467,14 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.11.1 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.12.3 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");
+        app->preview[0] = '\0';
     } else {
         snprintf(app->status, sizeof(app->status), "Cannot create note.txt here");
+        app->preview[0] = '\0';
     }
 }
 
@@ -324,38 +484,35 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     struct ui_surface *s = &w->surf;
     ui_fill_rect(s, 0, 0, s->width, s->height, UI_COL_BG);
 
-    /* Responsive vertical layout */
     int list_x = 10, list_y = 70, list_w = s->width - 20;
     int ay = s->height - 38;
     int prev_y = ay - 32;
     int list_h = prev_y - list_y - 6;
     if (list_h < 60) { list_h = 60; }
 
-    /* Keyboard navigation when focused */
     if (w->input.focused && w->input.key_pressed) {
         uint16_t sc = w->input.key_scancode;
         uint32_t cp = w->input.key_cp;
-        if (sc == 0x148U) { /* Up arrow */
+        if (sc == 0x148U) {
             if (app->count > 0) {
                 app->selected = (app->selected > 0) ? (app->selected - 1) : 0;
                 load_preview(app);
                 ensure_selected_visible(app, list_h);
             }
-        } else if (sc == 0x150U) { /* Down arrow */
+        } else if (sc == 0x150U) {
             if (app->count > 0) {
                 if (app->selected < 0) { app->selected = 0; }
                 else if (app->selected + 1 < app->count) { app->selected++; }
                 load_preview(app);
                 ensure_selected_visible(app, list_h);
             }
-        } else if (sc == 0x1CU || cp == '\n') { /* Enter */
+        } else if (sc == 0x1CU || cp == '\n') {
             open_selected(app, w->sock_fd, w->shm_fd);
-        } else if (sc == 0x0EU || cp == '\b') { /* Backspace */
+        } else if (sc == 0x0EU || cp == '\b') {
             navigate_up(app);
         }
     }
 
-    /* Top navigation bar */
     int bx = 10, by = 8;
     if (ui_button(s, sans, &w->input, bx, by, 44, 26, "Up", UI_COL_ACCENT_LIGHT)) { navigate_up(app); }
     bx += 50;
@@ -363,19 +520,16 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     bx += 46;
     if (ui_button(s, sans, &w->input, bx, by, 54, 26, "/mnt", UI_COL_ACCENT_LIGHT)) { navigate_to(app, "/mnt"); }
     bx += 60;
-    if (ui_button(s, sans, &w->input, bx, by, 56, 26, "Apps", 0xA855F7U)) { navigate_to(app, "/mnt/Applications"); }
+    if (ui_button(s, sans, &w->input, bx, by, 56, 26, "Apps", 0xA855F7U)) { navigate_to(app, resolve_apps_dir()); }
     bx += 62;
     if (ui_button(s, sans, &w->input, bx, by, 60, 26, "Trash", UI_COL_DANGER)) {
-        (void)mkdir(TRASH_DIR, 0755);
-        navigate_to(app, TRASH_DIR);
+        navigate_to(app, choose_trash_to_open(app->cwd));
     }
 
-    /* Path bar */
     ui_fill_rounded_rect(s, 10, 40, s->width - 20, 24, 5, UI_COL_SURFACE);
     ui_draw_rounded_outline(s, 10, 40, s->width - 20, 24, 5, 0xFFFFFFU, 26U);
     ui_draw_text_clipped(s, mono, 18, 44, s->width - 36, app->cwd, UI_COL_ACCENT_LIGHT);
 
-    /* Scrollable directory list (with draggable scrollbar + PgUp/PgDn) */
     int content_h = app->count * ROW_H + 8;
     ui_scrollbox_begin(s, &w->input, list_x, list_y, list_w, list_h, content_h, &app->sb);
 
@@ -427,24 +581,28 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
     }
     ui_scrollbox_end(s, &app->sb);
 
-    /* Preview & status strip */
     ui_fill_rounded_rect(s, 10, prev_y, s->width - 20, 26, 5, UI_COL_CARD);
     ui_draw_rounded_outline(s, 10, prev_y, s->width - 20, 26, 5, 0xFFFFFFU, 24U);
     const char *info_line = (app->preview[0] != '\0') ? app->preview : app->status;
     ui_draw_text_clipped(s, mono, 16, prev_y + 5, s->width - 32, info_line, UI_COL_TEXT_DIM);
 
-    /* Bottom action buttons */
-    if (ui_button(s, sans, &w->input, 10, ay, 82, 28, "Open", UI_COL_ACCENT_LIGHT)) {
-        open_selected(app, w->sock_fd, w->shm_fd);
-    }
-    if (ui_button(s, sans, &w->input, 98, ay, 114, 28, "Move to Trash", UI_COL_DANGER)) {
-        trash_selected(app);
-    }
-    if (strcmp(app->cwd, TRASH_DIR) == 0) {
-        if (ui_button(s, sans, &w->input, 218, ay, 114, 28, "Empty Trash", UI_COL_WARN)) {
+    if (is_trash_dir(app->cwd)) {
+        if (ui_button(s, sans, &w->input, 10, ay, 86, 28, "Restore", UI_COL_SUCCESS)) {
+            restore_from_trash(app);
+        }
+        if (ui_button(s, sans, &w->input, 104, ay, 92, 28, "Delete", UI_COL_DANGER)) {
+            delete_from_trash(app);
+        }
+        if (ui_button(s, sans, &w->input, 204, ay, 118, 28, "Empty Trash", UI_COL_WARN)) {
             empty_trash(app);
         }
     } else {
+        if (ui_button(s, sans, &w->input, 10, ay, 82, 28, "Open", UI_COL_ACCENT_LIGHT)) {
+            open_selected(app, w->sock_fd, w->shm_fd);
+        }
+        if (ui_button(s, sans, &w->input, 98, ay, 114, 28, "Move to Trash", UI_COL_DANGER)) {
+            move_to_trash(app);
+        }
         if (ui_button(s, sans, &w->input, 218, ay, 114, 28, "+ New Note", UI_COL_SUCCESS)) {
             create_sample_note(app);
         }
@@ -468,8 +626,9 @@ int main(int argc, char **argv)
     struct files_app *app = (struct files_app *)calloc(1U, sizeof(*app));
     if (!app) { ui_font_free(mono); ui_font_free(sans); ui_win_destroy(&w); return 1; }
 
+    /* Default to /mnt if populated (persistent ext2), otherwise / (live USB RAMFS) */
     const char *start_dir = (argc >= 2 && argv[1][0] == '/') ? argv[1]
-                            : ((access("/mnt", R_OK) == 0) ? "/mnt" : "/");
+                            : ((count_visible_in_dir("/mnt") > 0) ? "/mnt" : "/");
     navigate_to(app, start_dir);
     render_files(&w, app, sans, mono);
 
@@ -484,7 +643,7 @@ int main(int argc, char **argv)
         if (ev.type == WM_MSG_MENU_ACT) {
             if (ev.a == 0) { refresh_dir(app); }
             else if (ev.a == 1) { create_sample_note(app); }
-            else if (ev.a == 2) { (void)mkdir(TRASH_DIR, 0755); navigate_to(app, TRASH_DIR); }
+            else if (ev.a == 2) { navigate_to(app, choose_trash_to_open(app->cwd)); }
             else if (ev.a == 3) { break; }
             render_files(&w, app, sans, mono);
             continue;

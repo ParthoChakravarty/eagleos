@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.12.2 (Interrupt-Driven IOAPIC I2C-HID)
+# Build and validation status — EagleOS v0.12.3 (Desktop Ergonomics & Intellihide Dock)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 57 objects, 0 unresolved, 0 SSE/x87). Includes IOAPIC generic GSI routing/masking (up to 120 pins), IDT vector 48 (`IRQ_I2C_HID_VECTOR`), ACPI `0x89` interrupt scanner, and zero-polling threaded I2C-HID driver.
-- **Touchpad Unit Tests:** Verified `hid_parser.c` + `touchpad.c` against the exact 339-byte `DELL081A:00` descriptor (6/6 tests PASSED).
-- **Desktop & Shell:** Multi-rect `eagledm` (perimeter shadows), `sh` (`i2c` builtin), `Terminal.app`, `Files.app`, `libeagleui.so`, and all native/dynamic apps passed `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 57 objects, 0 unresolved, 0 SSE/x87). Includes `sysctl` `fd 1` stdout routing for Ring 3 processes and refined velocity-accelerated I2C-HID touchpad gestures.
+- **Unit Tests:** Verified `hid_parser.c` + `touchpad.c` + `libeagleui.so` against the exact 339-byte `DELL081A:00` descriptor (tap-no-drift, double-tap-and-drag, velocity acceleration, 2-finger scroll, and `ui_win_poll()` button-edge preservation).
+- **Desktop & Native Apps:** `eagledm` (fixed traffic lights, 8-way resize + resize cursors, Ubuntu-style Intellihide Dock), `Files.app` (real RAMFS & ext2 Trash + Restore + `/Applications` fallback), `Terminal.app`, `SysMon.app`, `FontView.app`, and `libeagleui.so` all compiled cleanly with `-Werror`.

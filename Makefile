@@ -250,6 +250,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	cp -a initramfs/. $(INITRAMFS_ROOT)/
 	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
 	chmod 0755 $(INITRAMFS_ROOT)/bin/*
+	@find $(INITRAMFS_ROOT)/Applications -type f ! -name PKGINFO -exec chmod 0755 {} + 2>/dev/null || true
 	@if ls $(INITRAMFS_ROOT)/lib/*.so >/dev/null 2>&1; then chmod 0755 $(INITRAMFS_ROOT)/lib/*.so; fi
 	$(TAR) --format=ustar -cf $@ -C $(INITRAMFS_ROOT) .
 	@echo "USTAR initramfs ready: $@"
@@ -257,7 +258,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.12.2!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.12.3!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed

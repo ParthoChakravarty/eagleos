@@ -137,10 +137,17 @@ open-source software compiles cleanly for EagleOS.
   - Upgraded `i2c_hid.c` + `touchpad.c`: 60–150 ms reset-sentinel drain, automatic PTP mode re-assertion on fallback `0x01` reports, stale-packet deduplication, 2-frame touchdown settle (eliminates tap jump), 80 ms post-scroll cooldown, `Scan Time` (`0x0D:0x56`) serial-frame pairing, and live raw-packet telemetry in `i2c`.
   - Upgraded `eagledm.c` to an 8-slot multi-rect dirty list with Dock hover-slot caching, and eliminated full-window TrueType repaints on idle mouse hover in `Terminal.app` and `Files.app`.
 
-- **v0.12.2 (Current — True IOAPIC Interrupt-Driven I2C-HID Precision Touchpad)**:
+- **v0.12.2 (True IOAPIC Interrupt-Driven I2C-HID Precision Touchpad)**:
   - Replaced 100 Hz I2C-HID polling with true **hardware IOAPIC level-triggered threaded IRQs** (`ioapic_route_gsi`, `ioapic_set_gsi_mask`, IDT vector `48`, ACPI Extended Interrupt `0x89` scanner + Sunrise Point-LP `DELL081A:00` GSI `51` support, and dedicated `sched_wait_i2c_hid`/`sched_wake_i2c_hid`).
   - Top-half `i2c_hid_handle_irq()` masks GSI 51 (`IRQF_ONESHOT`) before LAPIC EOI and wakes the bottom-half thread instantly; bottom-half reads the exact 30-byte report and unmasks GSI 51—eliminating unsolicited I2C reads that stalled ALPS `044E:120A`.
   - Baked in the `sh.c` `i2c` builtin fix, fast perimeter-only `eagledm` window shadows, and 1-frame touchdown settle.
+
+- **v0.12.3 (Current — Desktop Ergonomics, Intellihide Dock, 8-Way Resize, Real RAMFS Trash, & `sysctl` Stdout)**:
+  - Staged `/Applications/` (`Terminal.app`, `Files.app`, `SysMon.app`, `FontView.app`) inside `initramfs` alongside `diskfs/Applications/`, with automatic `/mnt/Applications` -> `/Applications` fallback in `Files.app` and `eagledm`.
+  - Routed `kernel_sysctl()` diagnostics (`mem`, `cpu`, `ps`, `heap`, `apic`, `pci`, `i2c`, `mount`, `selftest`) to the caller's `stdout` (`fd 1`) via `vfs_write()`, so every system diagnostic prints directly inside `Terminal.app` and works with pipes.
+  - Upgraded **`Files.app`** with real per-mount Trash (`/.Trash` on RAMFS and `/mnt/.Trash` on ext2), `.orig_<name>` origin tracking, **Restore** / **Delete** / **Empty Trash** actions, and system directory protection.
+  - Upgraded **`eagledm`** with unified glitch-free traffic-light hover hit-testing, **8-way live window resizing** (all 4 edges + all 4 corners) with dedicated 16×16 resize cursor sprites (`↔`, `↕`, `↖↘`, `↗↙`), full-height Maximize, and an **Ubuntu-style Intellihide Dock** that hides when windows maximize or overlap and reveals when touching the bottom edge.
+  - Refined **`kernel/drivers/touchpad.c`** with a fixed-point velocity acceleration curve (`1.0×` -> `2.25×`), 16-unit touchdown anchor deadzone, tap-to-click, double-tap-and-drag, and `ui_win_poll()` button-edge preservation in `libeagleui.so`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

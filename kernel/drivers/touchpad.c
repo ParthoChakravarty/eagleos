@@ -1,8 +1,9 @@
 /*
- * EagleOS v0.12.2 Precision Touchpad Multi-Touch Gesture Engine
- * - Touchdown motion anchor/deadzone (prevents cursor drift on tap)
+ * EagleOS v0.12.3 Precision Touchpad Multi-Touch Gesture Engine
+ * - Velocity-based fixed-point pointer acceleration (1.0x precision -> 2.25x fast flick)
+ * - Touchdown anchor deadzone (prevents cursor drift on tap without feeling sticky)
  * - 1-finger tap-to-click (Left) & 2-finger tap (Right)
- * - Double-tap-and-drag (holds Left button on 2nd touchdown within 280 ms)
+ * - Double-tap-and-drag (holds Left button on 2nd touchdown within 300 ms)
  * - Smooth 2-finger vertical scroll with post-scroll cooldown
  */
 #include <eagleos/i2c_hid.h>
@@ -14,17 +15,16 @@
 #include <stdint.h>
 
 #define TP_MAX_TRACKED        8U
-#define TP_MOVE_DEADZONE      22
-#define TP_DRAG_DEADZONE      8
-#define TP_TAP_MAX_MS         240ULL
-#define TP_TAP_MAX_DISP       36
-#define TP_DOUBLE_TAP_MS      280ULL
-#define TP_DOUBLE_TAP_RADIUS  120
+#define TP_MOVE_DEADZONE      16     /* ~1.3 mm anchor deadzone absorbs tap roll */
+#define TP_DRAG_DEADZONE      6      /* crisp deadzone while dragging */
+#define TP_TAP_MAX_MS         240ULL /* max duration of a single tap */
+#define TP_TAP_MAX_DISP       34     /* ~2.8 mm max displacement from anchor */
+#define TP_DOUBLE_TAP_MS      300ULL /* window after tap #1 to engage tap-and-drag */
+#define TP_DOUBLE_TAP_RADIUS  130    /* max pad distance between tap #1 and tap #2 */
 #define TP_SCROLL_COOLDOWN    80ULL
 #define TP_SCROLL_STEP        14
-#define TP_CURSOR_NUM         5
-#define TP_CURSOR_DEN         4
-#define TP_MAX_STEP_JUMP      140
+#define TP_ACCEL_DEN          4
+#define TP_MAX_STEP_JUMP      160
 
 struct tp_finger {
     bool active;
@@ -114,6 +114,20 @@ void touchpad_init(const struct hid_touchpad_layout *layout, tp_emit_fn_t emit_c
 }
 
 static int32_t iabs32(int32_t v) { return (v < 0) ? -v : v; }
+
+/* Smooth velocity-based fixed-point gain (numerator over TP_ACCEL_DEN=4):
+ *   mag <= 4  -> 4/4 (1.00x fine pixel precision)
+ *   mag <= 12 -> 5/4 (1.25x normal tracking)
+ *   mag <= 24 -> 7/4 (1.75x brisk sweep)
+ *   mag >  24 -> 9/4 (2.25x full-screen flick) */
+static int32_t pointer_accel_num(int32_t raw_dx, int32_t raw_dy)
+{
+    int32_t mag = iabs32(raw_dx) + iabs32(raw_dy);
+    if (mag <= 4)  { return 4; }
+    if (mag <= 12) { return 5; }
+    if (mag <= 24) { return 7; }
+    return 9;
+}
 
 static struct tp_finger *find_or_alloc_finger(uint8_t cid)
 {
@@ -254,7 +268,7 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
                                     ? TP_DRAG_DEADZONE : TP_MOVE_DEADZONE;
             if (!cursor_unlocked) {
                 if (disp >= dz_thresh ||
-                    (now_ms >= tap_start_ms && (now_ms - tap_start_ms) >= 160ULL)) {
+                    (now_ms >= tap_start_ms && (now_ms - tap_start_ms) >= 150ULL)) {
                     cursor_unlocked = true;
                     f->prev_x = f->x;
                     f->prev_y = f->y;
@@ -265,12 +279,13 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
                 int32_t raw_dx = f->x - f->prev_x;
                 int32_t raw_dy = f->y - f->prev_y;
                 if (iabs32(raw_dx) <= TP_MAX_STEP_JUMP && iabs32(raw_dy) <= TP_MAX_STEP_JUMP) {
-                    acc_dx += raw_dx * TP_CURSOR_NUM;
-                    acc_dy += raw_dy * TP_CURSOR_NUM;
-                    emit_dx = (int16_t)(acc_dx / TP_CURSOR_DEN);
-                    emit_dy = (int16_t)(acc_dy / TP_CURSOR_DEN);
-                    acc_dx -= (int32_t)emit_dx * TP_CURSOR_DEN;
-                    acc_dy -= (int32_t)emit_dy * TP_CURSOR_DEN;
+                    int32_t gain = pointer_accel_num(raw_dx, raw_dy);
+                    acc_dx += raw_dx * gain;
+                    acc_dy += raw_dy * gain;
+                    emit_dx = (int16_t)(acc_dx / TP_ACCEL_DEN);
+                    emit_dy = (int16_t)(acc_dy / TP_ACCEL_DEN);
+                    acc_dx -= (int32_t)emit_dx * TP_ACCEL_DEN;
+                    acc_dy -= (int32_t)emit_dy * TP_ACCEL_DEN;
                 }
             }
         }
