@@ -2,6 +2,7 @@
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
 #include <eagleos/framebuffer.h>
+#include <eagleos/hda.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/mouse.h>
 #include <eagleos/sched.h>
@@ -188,6 +189,39 @@ static struct vfs_node dev_kbd0_node = {
     .ops = &dev_kbd0_ops
 };
 
+
+/* ---- /dev/audio ---- */
+static int64_t dev_audio_write(struct vfs_node *node, uint64_t off, const void *buf, size_t count)
+{
+    (void)node; (void)off;
+    return hda_write_pcm(buf, count, false);
+}
+
+static int dev_audio_poll(struct vfs_node *node, uint32_t events)
+{
+    (void)node;
+    int rev = 0;
+    if ((events & EAGLEOS_POLLOUT) != 0U && hda_can_write()) {
+        rev |= EAGLEOS_POLLOUT;
+    }
+    return rev;
+}
+
+static const struct vfs_ops dev_audio_ops = {
+    .write = dev_audio_write,
+    .poll  = dev_audio_poll
+};
+
+static struct vfs_node dev_audio_node = {
+    .ino = 0xFFFFFFF6ULL,
+    .type = VFS_TYPE_CHARDEV,
+    .mode = 0666U,
+    .size = 0,
+    .nlink = 1U,
+    .refcount = 1U,
+    .ops = &dev_audio_ops
+};
+
 /* ---- /dev/input directory ---- */
 static struct vfs_node devfs_root_node;
 
@@ -321,6 +355,11 @@ static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node 
         *out = &dev_zero_node;
         return 0;
     }
+    if (strcmp(name, "audio") == 0) {
+        vfs_node_ref(&dev_audio_node);
+        *out = &dev_audio_node;
+        return 0;
+    }
     if (strcmp(name, "fb0") == 0) {
         dev_fb0_node.size = framebuffer_get_size_bytes();
         vfs_node_ref(&dev_fb0_node);
@@ -377,6 +416,10 @@ static int devfs_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *
             out->ino = dev_shm_dir_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0777U; out->size = 0;
             strlcpy(out->name, "shm", sizeof(out->name));
             return 0;
+        case 8:
+            out->ino = dev_audio_node.ino; out->type = VFS_TYPE_CHARDEV; out->mode = 0666U; out->size = 0;
+            strlcpy(out->name, "audio", sizeof(out->name));
+            return 0;
         default:
             return -ENOENT;
     }
@@ -406,4 +449,9 @@ struct vfs_node *devfs_create_root(void)
 bool devfs_is_mouse_node(const struct vfs_node *node)
 {
     return node == &dev_mouse0_node;
+}
+
+bool devfs_is_audio_node(const struct vfs_node *node)
+{
+    return node == &dev_audio_node;
 }

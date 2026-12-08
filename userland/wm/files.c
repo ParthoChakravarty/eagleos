@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.16.0 Files.app (/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.17.0 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
  *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
  *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
@@ -353,6 +353,10 @@ static void open_selected(struct files_app *app, int wm_sock, int wm_shm)
     else if (it->is_exec) {
         spawn_binary(full, wm_sock, wm_shm);
         snprintf(app->status, sizeof(app->status), "Launched %.64s", it->name);
+    } else if ((ends_with(it->name, ".wav") || ends_with(it->name, ".WAV")) &&
+               access("/bin/play", X_OK) == 0) {
+        spawn_binary_arg("/bin/play", full, wm_sock, wm_shm);
+        snprintf(app->status, sizeof(app->status), "Playing %.56s", it->name);
     } else {
         const char *notes_bin = resolve_notes_bin();
         if (access(notes_bin, X_OK) == 0) {
@@ -496,7 +500,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.16.0 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.17.0 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");

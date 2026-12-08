@@ -21,6 +21,7 @@
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
 #include <eagleos/part.h>
+#include <eagleos/hda.h>
 #include <eagleos/usb.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
@@ -43,7 +44,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.16.0"
+#define EAGLEOS_VERSION "0.17.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -90,6 +91,7 @@ static bool boot_verbose = false;
 static bool boot_disable_e1000e = false;
 static bool boot_disable_i2chid = false;
 static bool boot_disable_xhci = false;
+static bool boot_disable_audio = false;
 
 static bool cmdline_has_token(const char *cmd, const char *tok)
 {
@@ -198,6 +200,7 @@ void kmain(void)
         boot_disable_e1000e = cmdline_has_token(cl, "noe1000e");
         boot_disable_i2chid = cmdline_has_token(cl, "noi2chid");
         boot_disable_xhci = cmdline_has_token(cl, "noxhci");
+        boot_disable_audio = cmdline_has_token(cl, "noaudio");
     }
     if (boot_verbose) {
         boot_log("[OK] Verbose boot enabled (-v).\n");
@@ -384,6 +387,17 @@ void kmain(void)
         }
     }
 
+    bool hda_ready = false;
+    if (boot_disable_audio) {
+        boot_log("[INFO] Intel HDA audio probe skipped (noaudio).\n");
+    } else if (memory_ready && heap_ready) {
+        boot_log("[..] Probing Intel HDA audio controller...\n");
+        if (hda_init(boot_verbose)) {
+            hda_ready = true;
+            boot_log("[OK] Intel HDA audio online (/dev/audio, 48 kHz 16-bit stereo).\n");
+        }
+    }
+
     if (serial_is_present()) {
         serial_enable_irq();
         boot_log("[OK] COM1 serial IRQ4 enabled.\n");
@@ -404,6 +418,7 @@ void kmain(void)
             net_start_rx_thread();
             if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
             if (xhci_ready) { (void)usb_hotplug_start_thread(boot_verbose); }
+            if (hda_ready)  { (void)hda_start_thread(); }
             boot_log("[OK] Launched Ring 3 ");
             boot_log(pid1_path);
             boot_log(".\n");

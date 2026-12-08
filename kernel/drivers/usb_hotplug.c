@@ -132,6 +132,7 @@ void usb_hotplug_mount_boot_storage(size_t pre_usb_blk, bool *mounted_mnt_ext2, 
     for (size_t i = pre_usb_blk; i < blkdev_count(); i++) {
         struct blkdev *bdev = blkdev_get(i);
         if (bdev == NULL) { continue; }
+        if (!fat32_probe_label(bdev, NULL, 0U)) { continue; }
         const char *mp = pick_free_usb_mountpoint(false);
         if (mp == NULL) { break; }
         if (try_mount_blkdev(bdev, mp, true, verbose)) {

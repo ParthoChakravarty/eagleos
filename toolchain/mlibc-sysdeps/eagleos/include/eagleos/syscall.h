@@ -104,6 +104,7 @@
 #define SYSCTL_I2CINFO  15U
 #define SYSCTL_USBINFO  16U
 #define SYSCTL_LSBLK    17U
+#define SYSCTL_AUDIOINFO 18U
 
 /* Standard POSIX signals */
 #define SIGHUP   1
@@ -391,6 +392,42 @@ struct eagleos_touchpad_cfg {
     uint8_t tap_to_click;    /* 0 = Off, 1 = On (default) */
     uint8_t double_tap_drag; /* 0 = Off, 1 = On (default) */
     uint8_t natural_scroll;  /* 0 = Standard (default), 1 = Natural/Inverted */
+};
+
+
+/* Intel HDA Audio ioctls on /dev/audio */
+#define EAGLEOS_AUDIO_GET_INFO 0x4101U
+#define EAGLEOS_AUDIO_SET_VOL  0x4102U
+#define EAGLEOS_AUDIO_DRAIN    0x4103U
+#define EAGLEOS_AUDIO_FLUSH    0x4104U
+
+#define EAGLEOS_AUDIO_ROUTE_AUTO     0U
+#define EAGLEOS_AUDIO_ROUTE_SPEAKER  1U
+#define EAGLEOS_AUDIO_ROUTE_HP       2U
+#define EAGLEOS_AUDIO_ROUTE_BOTH     3U
+
+struct eagleos_audio_info {
+    uint8_t  online;
+    uint8_t  volume;         /* 0..100 */
+    uint8_t  muted;          /* 0 or 1 */
+    uint8_t  route_mode;     /* EAGLEOS_AUDIO_ROUTE_* */
+    uint8_t  hp_plugged;     /* 1 if headphone jack presence detected */
+    uint8_t  codec_addr;
+    uint8_t  spk_pin;
+    uint8_t  hp_pin;
+    uint32_t sample_rate;    /* 48000 */
+    uint16_t channels;       /* 2 */
+    uint16_t bits_per_sample;/* 16 */
+    uint32_t codec_vendor;   /* e.g., 0x10EC0256 (Realtek ALC3246) */
+    uint32_t pci_id;         /* (vendor << 16) | device */
+    uint64_t bytes_written;
+};
+
+struct eagleos_audio_vol {
+    uint8_t volume;          /* 0..100 */
+    uint8_t muted;           /* 0 or 1 */
+    uint8_t route_mode;      /* 0=Auto, 1=Speaker, 2=HP, 3=Both, 0xFF=keep */
+    uint8_t reserved;
 };
 
 #define EAGLEOS_KEY_STATE_RELEASE 0U

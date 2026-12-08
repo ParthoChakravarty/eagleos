@@ -291,6 +291,13 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/initramfs/bin/pkg"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/pkg"
 
+    echo "Compiling dynamic /bin/play (WAV & synth audio player) -> initramfs/bin/play..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
+        -I"${REPO_ROOT}/include" \
+        "${REPO_ROOT}/userland/audio/play.c" -lm \
+        -o "${REPO_ROOT}/initramfs/bin/play"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/play"
+
     echo "Installing EagleOS public GUI/IPC headers into sysroot & building /lib/libeagleui.so..."
     mkdir -p "${SYSROOT}/usr/include/eagleos" "${SYSROOT}/usr/lib" "${REPO_ROOT}/initramfs/lib"
     cp -f "${REPO_ROOT}/include/eagleos/syscall.h" "${SYSROOT}/usr/include/eagleos/syscall.h"
@@ -307,7 +314,7 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.16.0 compositor & native desktop apps against -leagleui..."
+    echo "Compiling EagleOS v0.17.0 compositor & native desktop apps against -leagleui..."
     for wm_app in eagledm terminal files notes settings sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
@@ -327,7 +334,7 @@ build_mlibc_and_verify() {
 format = "eagleos-pkg-v1"
 [package]
 name = "${name}"
-version = "0.16.0"
+version = "0.17.0"
 type = "app"
 bundle = "${bundle}"
 description = "${desc}"

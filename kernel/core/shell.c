@@ -6,6 +6,7 @@
 #include <eagleos/pci.h>
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
+#include <eagleos/hda.h>
 #include <eagleos/usb.h>
 #include <eagleos/mouse.h>
 #include <eagleos/console.h>
@@ -32,7 +33,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.16.0"
+#define VERSION_STRING "0.17.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -991,6 +992,54 @@ static void diag_lsblk(void)
     }
 }
 
+
+static void diag_audio(void)
+{
+    struct hda_diag_info d;
+    if (!hda_get_diag(&d)) {
+        out_write("Intel HDA Audio: not detected (or disabled via noaudio)\n");
+        return;
+    }
+
+    static const char *const route_names[4] = { "Auto", "Speakers", "Headphones", "Both" };
+    const char *rname = (d.pub.route_mode < 4U) ? route_names[d.pub.route_mode] : "Auto";
+
+    out_write("Intel HDA Controller: PCI ");
+    write_hex_pad(d.pci_bus, 2); out_putc(':');
+    write_hex_pad(d.pci_slot, 2); out_putc('.');
+    write_u64(d.pci_func);
+    out_write("  ");
+    write_hex_pad(d.pub.pci_id >> 16, 4); out_putc(':');
+    write_hex_pad(d.pub.pci_id & 0xFFFFU, 4);
+    out_write("  BAR0="); write_hex64(d.bar0_phys);
+    out_write("  ISS="); write_u64(d.iss);
+    out_write(" OSS="); write_u64(d.oss);
+    out_putc('\n');
+
+    out_write("  Codec #"); write_u64(d.pub.codec_addr);
+    out_write(": VID="); write_hex64(d.pub.codec_vendor);
+    out_write("  AFG=0x"); write_hex_pad(d.afg_nid, 2);
+    out_write("  Spk=0x"); write_hex_pad(d.pub.spk_pin, 2);
+    out_write("(DAC 0x"); write_hex_pad(d.spk_dac, 2); out_write(")");
+    out_write("  HP=0x"); write_hex_pad(d.pub.hp_pin, 2);
+    out_write("(DAC 0x"); write_hex_pad(d.hp_dac, 2); out_write(")\n");
+
+    out_write("  Format: 48000 Hz 16-bit Stereo (/dev/audio)  AmpSteps=");
+    write_u64(d.dac_nsteps);
+    out_write("  Vol="); write_u64(d.pub.volume); out_write("%");
+    if (d.pub.muted) { out_write(" [MUTED]"); }
+    out_write("  Route="); out_write(rname);
+    if (d.pub.hp_pin != 0U) {
+        out_write("  HPJack="); out_write(d.pub.hp_plugged ? "plugged" : "unplugged");
+    }
+    out_putc('\n');
+
+    out_write("  Stream: LPIB="); write_u64(d.lpib);
+    out_write("  queued="); write_u64(d.ring_queued);
+    out_write(" B  played="); write_u64(d.pub.bytes_written);
+    out_write(" B\n");
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -1011,6 +1060,7 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_I2CINFO:  diag_i2c(); return 0;
         case SYSCTL_USBINFO:  diag_usb(); return 0;
         case SYSCTL_LSBLK:    diag_lsblk(); return 0;
+        case SYSCTL_AUDIOINFO: diag_audio(); return 0;
         default:              return -EINVAL;
     }
 }

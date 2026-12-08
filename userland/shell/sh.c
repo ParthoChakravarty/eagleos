@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "lsblk", "mount", "umount", "eject", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "lsblk", "audio", "mount", "umount", "eject", "alloc",
     "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };
@@ -644,6 +644,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "i2c") == 0)      { (void)sys_sysctl(SYSCTL_I2CINFO); return 0; }
     if (strcmp(cmd, "usb") == 0 || strcmp(cmd, "lsusb") == 0) { (void)sys_sysctl(SYSCTL_USBINFO); return 0; }
     if (strcmp(cmd, "lsblk") == 0)    { (void)sys_sysctl(SYSCTL_LSBLK); return 0; }
+    if (strcmp(cmd, "audio") == 0)    { (void)sys_sysctl(SYSCTL_AUDIOINFO); return 0; }
     if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
     if (strcmp(cmd, "umount") == 0 || strcmp(cmd, "eject") == 0) {
         bool is_eject = (strcmp(cmd, "eject") == 0);

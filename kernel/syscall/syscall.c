@@ -2,6 +2,7 @@
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
 #include <eagleos/framebuffer.h>
+#include <eagleos/hda.h>
 #include <eagleos/i2c_hid.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
@@ -407,6 +408,30 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
         }
     }
 
+    /* /dev/audio Intel HDA ioctls */
+    if (devfs_is_audio_node(f->node)) {
+        switch (req) {
+            case EAGLEOS_AUDIO_GET_INFO: {
+                struct eagleos_audio_info info;
+                (void)hda_get_info(&info);
+                return copy_to_user(user_arg, &info, sizeof(info));
+            }
+            case EAGLEOS_AUDIO_SET_VOL: {
+                struct eagleos_audio_vol vol;
+                int rc = copy_from_user(&vol, user_arg, sizeof(vol));
+                if (rc < 0) { return rc; }
+                return hda_set_volume(&vol);
+            }
+            case EAGLEOS_AUDIO_DRAIN:
+                return hda_drain();
+            case EAGLEOS_AUDIO_FLUSH:
+                hda_flush();
+                return 0;
+            default:
+                return -ENOTTY;
+        }
+    }
+
     /* Console TTY ioctls */
     if (f->node != console_get_vnode()) { return -ENOTTY; }
 
@@ -521,8 +546,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.16.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.16.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.17.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.17.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();

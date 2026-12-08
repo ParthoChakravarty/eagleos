@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.15.0 macOS-Style Compositor (/bin/eagledm)
+ * EagleOS v0.17.0 macOS-Style Compositor (/bin/eagledm)
  * Features:
  *   - Multi-rect dirty compositing + pre-rendered mesh-gradient wallpaper
  *   - 8-way live window resizing (all 4 edges + all 4 corners) with dedicated resize cursors
@@ -1825,7 +1825,9 @@ static void load_desktop_config(void)
     g_dm.dock_intellihide = true;
 
     struct eagleos_touchpad_cfg tp = { 1U, 1U, 1U, 0U };
+    struct eagleos_audio_vol au = { 75U, 0U, EAGLEOS_AUDIO_ROUTE_AUTO, 0U };
     bool have_tp = false;
+    bool have_au = false;
 
     FILE *fp = fopen("/mnt/etc/desktop.conf", "r");
     if (!fp) { fp = fopen("/etc/desktop.conf", "r"); }
@@ -1846,12 +1848,22 @@ static void load_desktop_config(void)
             tp.double_tap_drag = (uint8_t)(v != 0); have_tp = true;
         } else if (sscanf(line, "tp_natural_scroll=%d", &v) == 1) {
             tp.natural_scroll = (uint8_t)(v != 0); have_tp = true;
+        } else if (sscanf(line, "audio_vol=%d", &v) == 1 && v >= 0 && v <= 100) {
+            au.volume = (uint8_t)v; have_au = true;
+        } else if (sscanf(line, "audio_mute=%d", &v) == 1) {
+            au.muted = (uint8_t)(v != 0); have_au = true;
+        } else if (sscanf(line, "audio_route=%d", &v) == 1 && v >= 0 && v <= 3) {
+            au.route_mode = (uint8_t)v; have_au = true;
         }
     }
     fclose(fp);
 
     if (have_tp && g_dm.mouse_fd >= 0) {
         (void)ioctl(g_dm.mouse_fd, EAGLEOS_TP_SET_CFG, &tp);
+    }
+    if (have_au) {
+        int afd = open("/dev/audio", O_RDWR);
+        if (afd >= 0) { (void)ioctl(afd, EAGLEOS_AUDIO_SET_VOL, &au); close(afd); }
     }
 }
 
