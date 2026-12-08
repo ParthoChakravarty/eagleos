@@ -1,0 +1,596 @@
+#include <eagleos/framebuffer.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#define FONT_WIDTH  5
+#define FONT_HEIGHT 7
+
+struct framebuffer_state {
+    volatile uint32_t *pixels;
+    uint64_t width;
+    uint64_t height;
+    uint64_t pitch_pixels;
+
+    uint8_t red_mask_size;
+    uint8_t red_mask_shift;
+
+    uint8_t green_mask_size;
+    uint8_t green_mask_shift;
+
+    uint8_t blue_mask_size;
+    uint8_t blue_mask_shift;
+
+    bool initialized;
+};
+
+static struct framebuffer_state fb_state;
+
+/*
+ * Minimal 5x7 bitmap font.
+ *
+ * First 10 entries: digits 0-9
+ * Next 26 entries: letters A-Z
+ *
+ * Each row contains five pixels.
+ */
+static const uint8_t font[36][7] = {
+    /* 0 */
+    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},
+    /* 1 */
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+    /* 2 */
+    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F},
+    /* 3 */
+    {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E},
+    /* 4 */
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},
+    /* 5 */
+    {0x1F,0x10,0x10,0x1E,0x01,0x01,0x1E},
+    /* 6 */
+    {0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E},
+    /* 7 */
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+    /* 8 */
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},
+    /* 9 */
+    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},
+
+    /* A */
+    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},
+    /* B */
+    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},
+    /* C */
+    {0x0F,0x10,0x10,0x10,0x10,0x10,0x0F},
+    /* D */
+    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},
+    /* E */
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},
+    /* F */
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},
+    /* G */
+    {0x0F,0x10,0x10,0x17,0x11,0x11,0x0F},
+    /* H */
+    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},
+    /* I */
+    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},
+    /* J */
+    {0x07,0x02,0x02,0x02,0x12,0x12,0x0C},
+    /* K */
+    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},
+    /* L */
+    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},
+    /* M */
+    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},
+    /* N */
+    {0x11,0x19,0x15,0x13,0x11,0x11,0x11},
+    /* O */
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},
+    /* P */
+    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
+    /* Q */
+    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},
+    /* R */
+    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},
+    /* S */
+    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},
+    /* T */
+    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},
+    /* U */
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},
+    /* V */
+    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
+    /* W */
+    {0x11,0x11,0x11,0x15,0x15,0x15,0x0A},
+    /* X */
+    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},
+    /* Y */
+    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},
+    /* Z */
+    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}
+};
+
+/* Lowercase letters a-z. */
+static const uint8_t lowercase_font[26][7] = {
+    /* a */
+    {0x00,0x0E,0x01,0x0F,0x11,0x13,0x0D},
+    /* b */
+    {0x10,0x10,0x1E,0x11,0x11,0x11,0x1E},
+    /* c */
+    {0x00,0x0E,0x10,0x10,0x10,0x11,0x0E},
+    /* d */
+    {0x01,0x01,0x0F,0x11,0x11,0x13,0x0D},
+    /* e */
+    {0x00,0x0E,0x11,0x1F,0x10,0x11,0x0E},
+    /* f */
+    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},
+    /* g */
+    {0x00,0x0D,0x13,0x11,0x0F,0x01,0x0E},
+    /* h */
+    {0x10,0x10,0x1E,0x11,0x11,0x11,0x11},
+    /* i */
+    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E},
+    /* j */
+    {0x02,0x00,0x06,0x02,0x02,0x12,0x0C},
+    /* k */
+    {0x10,0x10,0x12,0x14,0x18,0x14,0x12},
+    /* l */
+    {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E},
+    /* m */
+    {0x00,0x1A,0x15,0x15,0x15,0x15,0x15},
+    /* n */
+    {0x00,0x1E,0x11,0x11,0x11,0x11,0x11},
+    /* o */
+    {0x00,0x0E,0x11,0x11,0x11,0x11,0x0E},
+    /* p */
+    {0x00,0x1E,0x11,0x11,0x1E,0x10,0x10},
+    /* q */
+    {0x00,0x0F,0x11,0x11,0x0F,0x01,0x01},
+    /* r */
+    {0x00,0x16,0x19,0x10,0x10,0x10,0x10},
+    /* s */
+    {0x00,0x0F,0x10,0x0E,0x01,0x01,0x1E},
+    /* t */
+    {0x08,0x08,0x1C,0x08,0x08,0x09,0x06},
+    /* u */
+    {0x00,0x11,0x11,0x11,0x11,0x13,0x0D},
+    /* v */
+    {0x00,0x11,0x11,0x11,0x0A,0x0A,0x04},
+    /* w */
+    {0x00,0x11,0x11,0x15,0x15,0x15,0x0A},
+    /* x */
+    {0x00,0x11,0x0A,0x04,0x0A,0x11,0x00},
+    /* y */
+    {0x00,0x11,0x11,0x11,0x0F,0x01,0x0E},
+    /* z */
+    {0x00,0x1F,0x02,0x04,0x08,0x10,0x1F}
+};
+
+/* Convert an 8-bit color channel to the framebuffer's channel layout. */
+static uint32_t scale_channel(
+    uint8_t value,
+    uint8_t mask_size,
+    uint8_t mask_shift
+) {
+    uint64_t maximum = ((uint64_t)1 << mask_size) - 1;
+
+    uint64_t scaled =
+        ((uint64_t)value * maximum + 127) / 255;
+
+    return (uint32_t)(scaled << mask_shift);
+}
+
+/* Convert 0xRRGGBB into the framebuffer's actual pixel format. */
+static uint32_t pack_color(uint32_t rgb)
+{
+    uint8_t red   = (rgb >> 16) & 0xFF;
+    uint8_t green = (rgb >> 8)  & 0xFF;
+    uint8_t blue  = rgb & 0xFF;
+
+    return
+        scale_channel(red,
+                      fb_state.red_mask_size,
+                      fb_state.red_mask_shift)
+        |
+        scale_channel(green,
+                      fb_state.green_mask_size,
+                      fb_state.green_mask_shift)
+        |
+        scale_channel(blue,
+                      fb_state.blue_mask_size,
+                      fb_state.blue_mask_shift);
+}
+
+/* Write one pixel, checking screen boundaries. */
+static void put_pixel(
+    uint64_t x,
+    uint64_t y,
+    uint32_t color
+) {
+    if (!fb_state.initialized ||
+        x >= fb_state.width ||
+        y >= fb_state.height) {
+        return;
+    }
+
+    fb_state.pixels[
+        y * fb_state.pitch_pixels + x
+    ] = color;
+}
+
+/* Initialize the framebuffer using Limine's response. */
+bool framebuffer_init(struct limine_framebuffer *fb)
+{
+    fb_state.initialized = false;
+
+    if (fb == NULL || fb->address == NULL) {
+        return false;
+    }
+
+    if (fb->memory_model != LIMINE_FRAMEBUFFER_RGB ||
+        fb->bpp != 32 ||
+        fb->width == 0 ||
+        fb->height == 0) {
+        return false;
+    }
+
+    if (fb->width > UINT64_MAX / 4 ||
+        fb->pitch < fb->width * 4 ||
+        fb->pitch % 4 != 0) {
+        return false;
+    }
+
+    if (fb->red_mask_size == 0 ||
+        fb->green_mask_size == 0 ||
+        fb->blue_mask_size == 0 ||
+        fb->red_mask_size > 16 ||
+        fb->green_mask_size > 16 ||
+        fb->blue_mask_size > 16 ||
+        fb->red_mask_shift + fb->red_mask_size > 32 ||
+        fb->green_mask_shift + fb->green_mask_size > 32 ||
+        fb->blue_mask_shift + fb->blue_mask_size > 32) {
+        return false;
+    }
+
+    fb_state.pixels = (volatile uint32_t *)fb->address;
+    fb_state.width = fb->width;
+    fb_state.height = fb->height;
+    fb_state.pitch_pixels = fb->pitch / 4;
+
+    fb_state.red_mask_size = fb->red_mask_size;
+    fb_state.red_mask_shift = fb->red_mask_shift;
+
+    fb_state.green_mask_size = fb->green_mask_size;
+    fb_state.green_mask_shift = fb->green_mask_shift;
+
+    fb_state.blue_mask_size = fb->blue_mask_size;
+    fb_state.blue_mask_shift = fb->blue_mask_shift;
+
+    fb_state.initialized = true;
+
+    return true;
+}
+
+/* Fill a rectangular region. */
+void framebuffer_fill_rect(
+    uint64_t x,
+    uint64_t y,
+    uint64_t width,
+    uint64_t height,
+    uint32_t rgb
+) {
+    if (!fb_state.initialized ||
+        x >= fb_state.width ||
+        y >= fb_state.height) {
+        return;
+    }
+
+    if (width > fb_state.width - x) {
+        width = fb_state.width - x;
+    }
+
+    if (height > fb_state.height - y) {
+        height = fb_state.height - y;
+    }
+
+    uint32_t color = pack_color(rgb);
+
+    for (uint64_t row = y; row < y + height; row++) {
+        for (uint64_t col = x; col < x + width; col++) {
+            put_pixel(col, row, color);
+        }
+    }
+}
+
+/* Clear the entire screen. */
+void framebuffer_clear(uint32_t rgb)
+{
+    framebuffer_fill_rect(
+        0, 0,
+        fb_state.width,
+        fb_state.height,
+        rgb
+    );
+}
+
+/* Return a bitmap for one character. */
+static const uint8_t *get_glyph(char c)
+{
+    static const uint8_t blank[7] = {
+        0, 0, 0, 0, 0, 0, 0
+    };
+
+    static const uint8_t dot[7] = {
+        0, 0, 0, 0, 0, 0x04, 0x04
+    };
+
+    static const uint8_t colon[7] = {
+        0, 0x04, 0x04, 0, 0x04, 0x04, 0
+    };
+
+    static const uint8_t dash[7] = {
+        0, 0, 0, 0x1F, 0, 0, 0
+    };
+
+    static const uint8_t slash[7] = {
+        0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10
+    };
+
+    static const uint8_t question[7] = {
+        0x0E, 0x11, 0x01, 0x02, 0x04, 0, 0x04
+    };
+
+    static const uint8_t exclamation[7] = {
+        0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04
+    };
+
+    static const uint8_t left_bracket[7] = {
+        0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E
+    };
+
+    static const uint8_t right_bracket[7] = {
+        0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E
+    };
+
+    static const uint8_t comma[7] = {
+        0, 0, 0, 0, 0, 0x04, 0x08
+    };
+    static const uint8_t semicolon[7] = {
+        0, 0x04, 0x04, 0, 0x04, 0x04, 0x08
+    };
+    static const uint8_t underscore[7] = {
+        0, 0, 0, 0, 0, 0, 0x1F
+    };
+    static const uint8_t equals[7] = {
+        0, 0x1F, 0, 0x1F, 0, 0, 0
+    };
+    static const uint8_t plus[7] = {
+        0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0
+    };
+    static const uint8_t asterisk[7] = {
+        0, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0
+    };
+    static const uint8_t left_parenthesis[7] = {
+        0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02
+    };
+    static const uint8_t right_parenthesis[7] = {
+        0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08
+    };
+    static const uint8_t less_than[7] = {
+        0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02
+    };
+    static const uint8_t greater_than[7] = {
+        0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08
+    };
+    static const uint8_t quote[7] = {
+        0x0A, 0x0A, 0x04, 0, 0, 0, 0
+    };
+    static const uint8_t apostrophe[7] = {
+        0x04, 0x04, 0x02, 0, 0, 0, 0
+    };
+    static const uint8_t pipe[7] = {
+        0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04
+    };
+    static const uint8_t hash[7] = {
+        0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A
+    };
+
+    if (c == ' ') {
+        return blank;
+    }
+
+    if (c >= '0' && c <= '9') {
+        return font[c - '0'];
+    }
+
+    /* Preserve lowercase characters. */
+    if (c >= 'a' && c <= 'z') {
+        return lowercase_font[c - 'a'];
+    }
+
+    if (c >= 'A' && c <= 'Z') {
+        return font[10 + c - 'A'];
+    }
+
+    switch (c) {
+        case '.': return dot;
+        case ':': return colon;
+        case '-': return dash;
+        case '/': return slash;
+        case '?': return question;
+        case '!': return exclamation;
+        case '[': return left_bracket;
+        case ']': return right_bracket;
+        case ',': return comma;
+        case ';': return semicolon;
+        case '_': return underscore;
+        case '=': return equals;
+        case '+': return plus;
+        case '*': return asterisk;
+        case '(': return left_parenthesis;
+        case ')': return right_parenthesis;
+        case '<': return less_than;
+        case '>': return greater_than;
+        case '"': return quote;
+        case '\'': return apostrophe;
+        case '|': return pipe;
+        case '#': return hash;
+
+        default: return question;
+    }
+}
+
+/* Draw one scaled character. */
+static void draw_char(
+    uint64_t x,
+    uint64_t y,
+    char c,
+    uint32_t color,
+    uint32_t scale
+) {
+    const uint8_t *glyph = get_glyph(c);
+    uint32_t pixel = pack_color(color);
+
+    for (uint32_t row = 0; row < FONT_HEIGHT; row++) {
+        for (uint32_t col = 0; col < FONT_WIDTH; col++) {
+
+            if ((glyph[row] & (1u << (4 - col))) == 0) {
+                continue;
+            }
+
+            for (uint32_t sy = 0; sy < scale; sy++) {
+                for (uint32_t sx = 0; sx < scale; sx++) {
+                    put_pixel(
+                        x + col * scale + sx,
+                        y + row * scale + sy,
+                        pixel
+                    );
+                }
+            }
+        }
+    }
+}
+
+/* Draw a string at a specified screen position. */
+void framebuffer_draw_text(
+    uint64_t x,
+    uint64_t y,
+    const char *text,
+    uint32_t rgb,
+    uint32_t scale
+) {
+    if (!fb_state.initialized ||
+        text == NULL ||
+        scale == 0 ||
+        scale > 8) {
+        return;
+    }
+
+    uint64_t origin_x = x;
+    uint64_t advance = 6 * scale;
+    uint64_t line_height = 9 * scale;
+
+    for (; *text != '\0'; text++) {
+        char c = *text;
+
+        if (c == '\r') {
+            continue;
+        }
+
+        if (c == '\n') {
+            x = origin_x;
+            y += line_height;
+            continue;
+        }
+
+        if (x > fb_state.width ||
+            5 * scale > fb_state.width - x) {
+            x = origin_x;
+            y += line_height;
+        }
+
+        if (y > fb_state.height ||
+            7 * scale > fb_state.height - y) {
+            return;
+        }
+
+        draw_char(x, y, c, rgb, scale);
+        x += advance;
+    }
+}
+
+bool framebuffer_is_initialized(void)
+{
+    return fb_state.initialized;
+}
+
+uint64_t framebuffer_get_width(void)
+{
+    return fb_state.width;
+}
+
+uint64_t framebuffer_get_height(void)
+{
+    return fb_state.height;
+}
+
+/*
+ * Scroll a rectangular framebuffer region upwards.
+ * The vacated rows are filled with the background color.
+ */
+void framebuffer_scroll_region(
+    uint64_t x,
+    uint64_t y,
+    uint64_t width,
+    uint64_t height,
+    uint64_t rows,
+    uint32_t background
+) {
+    if (!fb_state.initialized ||
+        x >= fb_state.width ||
+        y >= fb_state.height ||
+        rows == 0) {
+        return;
+    }
+
+    if (width > fb_state.width - x) {
+        width = fb_state.width - x;
+    }
+
+    if (height > fb_state.height - y) {
+        height = fb_state.height - y;
+    }
+
+    if (width == 0 || height == 0) {
+        return;
+    }
+
+    if (rows >= height) {
+        framebuffer_fill_rect(
+            x, y, width, height, background
+        );
+        return;
+    }
+
+    for (uint64_t row = 0; row < height - rows; row++) {
+        for (uint64_t col = 0; col < width; col++) {
+            uint64_t destination =
+                (y + row) * fb_state.pitch_pixels + x + col;
+
+            uint64_t source =
+                (y + row + rows) * fb_state.pitch_pixels + x + col;
+
+            fb_state.pixels[destination] =
+                fb_state.pixels[source];
+        }
+    }
+
+    framebuffer_fill_rect(
+        x,
+        y + height - rows,
+        width,
+        rows,
+        background
+    );
+}

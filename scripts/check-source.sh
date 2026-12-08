@@ -20,7 +20,7 @@ grep -q '^BR2_x86_64=y$' "$ROOT/configs/eagleos_defconfig"
 grep -q '^BR2_x86_x86_64=y$' "$ROOT/configs/eagleos_defconfig"
 grep -q '^BR2_PACKAGE_NANO=y$' "$ROOT/configs/eagleos_defconfig"
 grep -q '^BR2_PACKAGE_EAGLEOS_FASTFETCH=y$' "$ROOT/configs/eagleos_defconfig"
-grep -q '^BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_3=y$' "$ROOT/configs/eagleos_defconfig"
+grep -q '^BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_1=y$' "$ROOT/configs/eagleos_defconfig"
 grep -q '^CONFIG_EFI_STUB=y$' "$ROOT/board/eagleos/linux.fragment"
 grep -q '^CONFIG_CMDLINE_BOOL=y$' "$ROOT/board/eagleos/linux.fragment"
 

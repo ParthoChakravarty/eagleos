@@ -37,20 +37,29 @@ if [[ ! -f "$OUTPUT_DIR/.config" ]]; then
         eagleos_defconfig
 else
     echo "==> Updating existing EagleOS Buildroot configuration"
-    # Existing output/.config files may predate the correct 7.3.x kernel
-    # header-series selection. Migrate them before olddefconfig so that
-    # Buildroot's strict header-version check expects 7.3.x, not 2.6.x.
-    sed -i \
-        -e '/^BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_3=/d' \
-        -e '/^# BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_3 is not set$/d' \
+    # Buildroot 2026.08.2 does not define a 7.3 series selector. Its newest
+    # custom selector is 7.1.x-or-later, which correctly covers Linux 7.3.7.
+    # Remove stale/invalid header-series selections from earlier attempts
+    # before selecting the valid Kconfig symbol; otherwise olddefconfig
+    # silently falls back to the 2.6.x default.
+    sed -i -E \
+        -e '/^BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_[^=]+=y$/d' \
+        -e '/^# BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_[^ ]+ is not set$/d' \
         "$OUTPUT_DIR/.config"
-    printf '\nBR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_3=y\n' >> "$OUTPUT_DIR/.config"
+    printf '\nBR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_1=y\n' >> "$OUTPUT_DIR/.config"
 
     make -C "$BUILDROOT_DIR" \
         O="$OUTPUT_DIR" \
         BR2_EXTERNAL="$PROJECT_DIR" \
         BR2_DL_DIR="$DOWNLOAD_DIR" \
         olddefconfig
+fi
+
+# Catch Kconfig dropping the selection instead of silently building with 2.6.x.
+if ! grep -qx 'BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_7_1=y' "$OUTPUT_DIR/.config"; then
+    echo "ERROR: Buildroot did not retain the 7.1.x-or-later kernel-header selection." >&2
+    echo "Check $OUTPUT_DIR/.config and the Buildroot Kconfig output." >&2
+    exit 1
 fi
 
 echo "==> Building EagleOS (parallel jobs: $JOBS)"

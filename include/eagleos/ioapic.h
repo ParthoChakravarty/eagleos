@@ -1,0 +1,22 @@
+#ifndef EAGLEOS_IOAPIC_H
+#define EAGLEOS_IOAPIC_H
+
+#include <eagleos/acpi.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+bool ioapic_init(const struct acpi_apic_info *info);
+bool ioapic_is_initialized(void);
+size_t ioapic_get_count(void);
+bool ioapic_get_details(
+    size_t index,
+    uint8_t *id_out,
+    uint64_t *phys_out,
+    uint32_t *gsi_base_out,
+    uint32_t *pin_count_out
+);
+bool ioapic_route_isa_irq(uint8_t isa_irq, uint8_t vector, uint8_t dest_lapic_id);
+
+#endif
