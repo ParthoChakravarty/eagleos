@@ -1,4 +1,5 @@
 #include <eagleos/vfs.h>
+#include <eagleos/unix_sock.h>
 #include <eagleos/errno.h>
 #include <eagleos/heap.h>
 #include <eagleos/string.h>
@@ -1603,12 +1604,17 @@ int vfs_fcntl(struct vfs_fd_table *table, int fd, int cmd, uint64_t arg)
             rc = 0;
             break;
         case VFS_F_GETFL:
-            rc = (int)(file->flags & (VFS_O_ACCMODE | VFS_O_APPEND));
+            rc = (int)(file->flags & (VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK));
             break;
         case VFS_F_SETFL: {
+            uint32_t mask = VFS_O_APPEND | VFS_O_NONBLOCK;
             uint64_t firq = spinlock_irq_save(&file->lock);
-            file->flags = (file->flags & ~VFS_O_APPEND) | ((uint32_t)arg & VFS_O_APPEND);
+            file->flags = (file->flags & ~mask) | ((uint32_t)arg & mask);
+            struct vfs_node *fn = file->node;
             spinlock_irq_restore(&file->lock, firq);
+            if (fn != NULL && unix_socket_is_vnode(fn)) {
+                unix_socket_set_nonblock(fn, ((uint32_t)arg & VFS_O_NONBLOCK) != 0U);
+            }
             rc = 0;
             break;
         }

@@ -103,10 +103,16 @@ open-source software compiles cleanly for EagleOS.
   - Added `/dev/fb0` (`EAGLEOS_FBIOGET_INFO`, `EAGLEOS_FBIOSET_MODE`, `mmap`), crash-safe `console_set_graphics_mode()` with automatic text-console backbuffer restore on process exit/panic, shared i8042 PS/2 IntelliMouse (`IRQ12`) + raw keyboard drivers (`/dev/input/mouse0`, `/dev/input/kbd0`), `O_NONBLOCK` -> `-EAGAIN` on pollable chardevs, and non-spinning `SYS_POLL` wakeup.
   - Shipped interactive Ring 3 `/bin/fbdemo` (draggable alpha-blended telemetry window, paint pad, scroll-wheel brush, arrow cursor sprite) and expanded `/bin/abitest` to **17 suites**.
 
-- **v0.11.0-11.2 (Current — Phase 11.2: Cross-Process `/dev/shm` & User-Space Compositor `/bin/eagledm`)**:
+- **v0.11.0-11.2 (Phase 11.2: Cross-Process `/dev/shm` & User-Space Compositor `/bin/eagledm`)**:
   - Implemented PMM-page-backed `shmfs` (`kernel/fs/shmfs.c`) mounted at `/dev/shm` with true cross-process zero-copy `MAP_SHARED` physical page mapping in `process_mmap()`, verified by **Suite #18** in `/bin/abitest`.
   - Built the Ring 3 compositor and desktop shell **`/bin/eagledm`** over `/run/eagle-wm.sock` (`include/eagleos/wm.h` 128-byte IPC frames) + `/dev/shm/wm_<id>` zero-copy client surfaces: translucent dark-slate Top Panel (System Menu with `eagled` Reboot/Shutdown, focused-app Global Menu bar, live RTC clock), floating Bottom Dock (built-in launchers + auto-discovered `/mnt/Applications/*.app` bundles + minimized window tiles), Z-order/focus/drag/minimize/close chrome, and crisp 9×18 anti-aliased text (`include/eagleos/font_aa.h`).
   - Shipped two separate-process GUI clients (**`/bin/sysmon`** live kernel/NIC telemetry + **`/bin/guihello`** interactive paint & keyboard-focus studio) and `eagledm --demo` launcher.
+
+- **v0.11.0-11.3 (Current — Phase 11.3: Dirty-Rect Compositor, `/lib/libeagleui.so`, & Runtime TrueType Typography)**:
+  - Upgraded **`/bin/eagledm`** with pre-rendered wallpaper caching and **dirty-rectangle compositing** (cursor moves, window drags, 1 Hz RTC clock updates, and client `WM_MSG_DAMAGE` boxes only redraw and copy changed scanline segments to VRAM).
+  - Built the shared GUI toolkit **`/lib/libeagleui.so`** (`include/eagleos/ui.h`, `userland/libeagleui/ttf.c`, `eagleui.c`) with a self-contained pure-C runtime TrueType (`.ttf`) outline rasterizer (4×4 supersampled non-zero winding AA, simple & compound glyphs, 256-slot LRU glyph cache, and built-in 9×18 AA fallback), clipped 2D rounded-rect primitives, and reusable Dark Slate widgets (`ui_card`, `ui_button`, `ui_progressbar`, `ui_textbox`, `ui_scrollbox`).
+  - Bundled `LiberationSans-Regular.ttf` and `LiberationMono-Regular.ttf` in `/usr/share/fonts/` (available even on RAMFS-only bare-metal USB boots) and added optional `ports/freetype.sh`.
+  - Refactored `eagledm`, `sysmon`, and `guihello` to link dynamically against `-leagleui` (eliminating per-app font/widget duplication) and added **`/bin/fontview`** (multi-size TrueType & widget showcase).
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

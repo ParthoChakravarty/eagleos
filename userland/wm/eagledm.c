@@ -1,15 +1,13 @@
 /*
- * EagleOS v0.11.0-11.2 Display Manager & Compositor (/bin/eagledm)
- * Features:
- *   - /dev/fb0 VRAM mmap + flicker-free software backbuffer
- *   - /dev/input/mouse0 + /dev/input/kbd0 event loop via non-spinning poll()
- *   - /run/eagle-wm.sock AF_UNIX IPC + /dev/shm zero-copy window surfaces
- *   - Translucent dark-slate Top Panel (System Menu, Global Menu bar, live RTC clock)
- *   - Floating Bottom Dock (built-in launchers + auto-discovered .app bundles in /mnt/Applications)
- *   - Window Z-order, focus, titlebar dragging, minimize, close, drop shadows, AA 9x18 text
+ * EagleOS v0.11.0-11.3 Dirty-Rectangle Display Manager & Compositor (/bin/eagledm)
+ * Linked dynamically against /lib/libeagleui.so:
+ *   - Pre-rendered wallpaper cache + dirty-rectangle compositing & partial VRAM blits
+ *   - Runtime TrueType UI typography (LiberationSans-Regular.ttf @ 14px)
+ *   - Translucent Top Panel (Eagle System Menu, focused-app Global Menu, live RTC clock)
+ *   - Floating Bottom Dock (built-in launchers + auto-discovered .app bundles + minimized tiles)
  */
-#include <eagleos/font_aa.h>
 #include <eagleos/syscall.h>
+#include <eagleos/ui.h>
 #include <eagleos/wm.h>
 
 #include <dirent.h>
@@ -36,11 +34,11 @@
 #define TITLEBAR_H      28
 #define DOCK_H          50
 #define DOCK_MARGIN_B   10
+#define SHADOW_PAD      8
 #define MAX_WINDOWS     16
 #define MAX_DOCK_APPS   12
 #define MAX_MENU_ITEMS  6
 
-/* 12x16 arrow cursor sprite (1 = white fill, 2 = dark border) */
 static const uint8_t cursor_sprite[16][12] = {
     {2,0,0,0,0,0,0,0,0,0,0,0},
     {2,2,0,0,0,0,0,0,0,0,0,0},
@@ -67,17 +65,19 @@ struct comp_window {
     int client_fd;
     int shm_fd;
     size_t shm_size;
-    uint32_t *pixels; /* client-written 0x00RRGGBB buffer in /dev/shm */
+    uint32_t *pixels;
     char shm_path[96];
 
-    int x, y;         /* outer window top-left (including TITLEBAR_H) */
-    int cw, ch;       /* client area dimensions */
+    int x, y;
+    int cw, ch;
     char title[64];
     char menu_items[MAX_MENU_ITEMS][20];
     int menu_count;
 
     uint8_t rx_buf[sizeof(struct eagle_wm_msg)];
     size_t rx_have;
+    uint8_t tx_buf[4096];
+    size_t tx_len;
 };
 
 struct dock_entry {
@@ -96,13 +96,16 @@ struct compositor {
     struct eagleos_fb_info fb_info;
     uint32_t *vram;
     uint32_t *back;
-    uint32_t stride_px;
+    uint32_t *wallpaper;
+    struct ui_surface back_surf;
+    ui_font_t *ui_font;
+    ui_font_t *title_font;
 
     int mx, my;
     uint8_t buttons;
 
     struct comp_window wins[MAX_WINDOWS];
-    int z_order[MAX_WINDOWS]; /* indices into wins[], bottom -> top */
+    int z_order[MAX_WINDOWS];
     int z_count;
     uint32_t next_win_id;
     int cascade_step;
@@ -114,55 +117,23 @@ struct compositor {
     struct dock_entry dock[MAX_DOCK_APPS];
     int dock_count;
 
+    /* Dirty rectangle accumulator [dx0, dx1) x [dy0, dy1) */
+    bool dirty_valid;
+    int dx0, dy0, dx1, dy1;
+
     time_t last_sec;
-    bool dirty;
     bool running;
 };
 
 static struct compositor g_dm;
 
-static inline uint32_t pack_rgb(uint32_t rgb)
+static inline bool rects_intersect(int ax0, int ay0, int ax1, int ay1,
+                                   int bx0, int by0, int bx1, int by1)
 {
-    uint32_t r = (rgb >> 16) & 0xFFU;
-    uint32_t g = (rgb >> 8) & 0xFFU;
-    uint32_t b = rgb & 0xFFU;
-    return (r << g_dm.fb_info.red_shift) |
-           (g << g_dm.fb_info.green_shift) |
-           (b << g_dm.fb_info.blue_shift);
+    return (ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0);
 }
 
-static inline uint32_t unpack_rgb(uint32_t packed)
-{
-    uint32_t r = (packed >> g_dm.fb_info.red_shift) & 0xFFU;
-    uint32_t g = (packed >> g_dm.fb_info.green_shift) & 0xFFU;
-    uint32_t b = (packed >> g_dm.fb_info.blue_shift) & 0xFFU;
-    return (r << 16) | (g << 8) | b;
-}
-
-static inline void put_px(int x, int y, uint32_t rgb)
-{
-    if (x < 0 || y < 0 || (uint32_t)x >= g_dm.fb_info.width || (uint32_t)y >= g_dm.fb_info.height) {
-        return;
-    }
-    g_dm.back[(uint32_t)y * g_dm.stride_px + (uint32_t)x] = pack_rgb(rgb);
-}
-
-static inline void blend_px(int x, int y, uint32_t rgb, uint32_t alpha)
-{
-    if (x < 0 || y < 0 || (uint32_t)x >= g_dm.fb_info.width || (uint32_t)y >= g_dm.fb_info.height || alpha == 0U) {
-        return;
-    }
-    uint32_t idx = (uint32_t)y * g_dm.stride_px + (uint32_t)x;
-    if (alpha >= 255U) { g_dm.back[idx] = pack_rgb(rgb); return; }
-    uint32_t dst = unpack_rgb(g_dm.back[idx]);
-    uint32_t inv = 255U - alpha;
-    uint32_t r = (((rgb >> 16) & 0xFFU) * alpha + ((dst >> 16) & 0xFFU) * inv + 127U) / 255U;
-    uint32_t g = (((rgb >> 8) & 0xFFU) * alpha + ((dst >> 8) & 0xFFU) * inv + 127U) / 255U;
-    uint32_t b = ((rgb & 0xFFU) * alpha + (dst & 0xFFU) * inv + 127U) / 255U;
-    g_dm.back[idx] = pack_rgb((r << 16) | (g << 8) | b);
-}
-
-static void fill_rect(int x, int y, int w, int h, uint32_t rgb)
+static void mark_dirty(int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0) { return; }
     int x0 = (x < 0) ? 0 : x;
@@ -171,81 +142,107 @@ static void fill_rect(int x, int y, int w, int h, uint32_t rgb)
     int y1 = y + h;
     if (x1 > (int)g_dm.fb_info.width)  { x1 = (int)g_dm.fb_info.width; }
     if (y1 > (int)g_dm.fb_info.height) { y1 = (int)g_dm.fb_info.height; }
-    uint32_t packed = pack_rgb(rgb);
-    for (int r = y0; r < y1; r++) {
-        uint32_t *line = &g_dm.back[(uint32_t)r * g_dm.stride_px];
-        for (int c = x0; c < x1; c++) { line[c] = packed; }
+    if (x0 >= x1 || y0 >= y1) { return; }
+
+    if (!g_dm.dirty_valid) {
+        g_dm.dirty_valid = true;
+        g_dm.dx0 = x0; g_dm.dy0 = y0;
+        g_dm.dx1 = x1; g_dm.dy1 = y1;
+    } else {
+        if (x0 < g_dm.dx0) { g_dm.dx0 = x0; }
+        if (y0 < g_dm.dy0) { g_dm.dy0 = y0; }
+        if (x1 > g_dm.dx1) { g_dm.dx1 = x1; }
+        if (y1 > g_dm.dy1) { g_dm.dy1 = y1; }
     }
 }
 
-static void fill_rect_alpha(int x, int y, int w, int h, uint32_t rgb, uint32_t alpha)
+static void mark_dirty_all(void)
 {
-    if (w <= 0 || h <= 0) { return; }
-    int x0 = (x < 0) ? 0 : x;
-    int y0 = (y < 0) ? 0 : y;
-    int x1 = x + w;
-    int y1 = y + h;
-    if (x1 > (int)g_dm.fb_info.width)  { x1 = (int)g_dm.fb_info.width; }
-    if (y1 > (int)g_dm.fb_info.height) { y1 = (int)g_dm.fb_info.height; }
-    for (int r = y0; r < y1; r++) {
-        for (int c = x0; c < x1; c++) { blend_px(c, r, rgb, alpha); }
+    mark_dirty(0, 0, (int)g_dm.fb_info.width, (int)g_dm.fb_info.height);
+}
+
+static void mark_window_dirty(const struct comp_window *w)
+{
+    if (!w || !w->active) { return; }
+    mark_dirty(w->x - 1, w->y - 1, w->cw + 4 + SHADOW_PAD, TITLEBAR_H + w->ch + 4 + SHADOW_PAD);
+}
+
+static void mark_topbar_dirty(void)
+{
+    mark_dirty(0, 0, (int)g_dm.fb_info.width, TOPBAR_H);
+}
+
+static void mark_sysmenu_dirty(void)
+{
+    mark_dirty(4, TOPBAR_H, 190, 6 * 26 + 16);
+}
+
+static void get_dock_geometry(int *dx_out, int *dy_out, int *dw_out, int *item_w_out)
+{
+    int item_w = 94;
+    int min_slots = 0;
+    for (int i = 0; i < g_dm.z_count; i++) {
+        if (g_dm.wins[g_dm.z_order[i]].minimized) { min_slots++; }
     }
+    int total_items = g_dm.dock_count + min_slots;
+    int dw = total_items * item_w + 16;
+    int fb_w = (int)g_dm.fb_info.width;
+    if (dw > fb_w - 20) {
+        dw = fb_w - 20;
+        item_w = (total_items > 0) ? ((dw - 16) / total_items) : 76;
+    }
+    *dx_out = (fb_w - dw) / 2;
+    *dy_out = (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B;
+    *dw_out = dw;
+    *item_w_out = item_w;
 }
 
-static void draw_outline(int x, int y, int w, int h, uint32_t rgb)
+static void mark_dock_dirty(void)
 {
-    fill_rect(x, y, w, 1, rgb);
-    fill_rect(x, y + h - 1, w, 1, rgb);
-    fill_rect(x, y, 1, h, rgb);
-    fill_rect(x + w - 1, y, 1, h, rgb);
+    mark_dirty(0, (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B - 4,
+               (int)g_dm.fb_info.width, DOCK_H + DOCK_MARGIN_B + 4);
 }
 
-static void draw_text_aa(int x, int y, const char *txt, uint32_t rgb)
+static void flush_client_tx(int slot)
 {
-    if (!txt) { return; }
-    int cx = x;
-    while (*txt != '\0') {
-        uint8_t ch = (uint8_t)*txt++;
-        const uint8_t *alpha = (ch >= CONSOLE_FONT_ASCII_FIRST && ch <= CONSOLE_FONT_ASCII_LAST)
-                                   ? console_font_ascii[ch - CONSOLE_FONT_ASCII_FIRST]
-                                   : console_font_ascii['?' - CONSOLE_FONT_ASCII_FIRST];
-        for (int r = 0; r < (int)CONSOLE_FONT_HEIGHT; r++) {
-            for (int c = 0; c < (int)CONSOLE_FONT_WIDTH; c++) {
-                uint8_t a = alpha[r * (int)CONSOLE_FONT_WIDTH + c];
-                if (a != 0U) { blend_px(cx + c, y + r, rgb, a); }
+    struct comp_window *w = &g_dm.wins[slot];
+    while (w->active && w->client_fd >= 0 && w->tx_len > 0U) {
+        ssize_t n = write(w->client_fd, w->tx_buf, w->tx_len);
+        if (n > 0) {
+            size_t sent = (size_t)n;
+            if (sent < w->tx_len) {
+                memmove(w->tx_buf, w->tx_buf + sent, w->tx_len - sent);
             }
+            w->tx_len -= sent;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
         }
-        cx += (int)CONSOLE_FONT_WIDTH;
     }
-}
-
-static void draw_text_aa_clipped(int x, int y, int max_px, const char *txt, uint32_t rgb)
-{
-    if (!txt || max_px < (int)CONSOLE_FONT_WIDTH) { return; }
-    int max_chars = max_px / (int)CONSOLE_FONT_WIDTH;
-    char tmp[96];
-    int len = (int)strlen(txt);
-    if (len > max_chars) { len = max_chars; }
-    if (len >= (int)sizeof(tmp)) { len = (int)sizeof(tmp) - 1; }
-    memcpy(tmp, txt, (size_t)len);
-    tmp[len] = '\0';
-    draw_text_aa(x, y, tmp, rgb);
 }
 
 static bool send_msg_to_client(int fd, const struct eagle_wm_msg *msg)
 {
     if (fd < 0 || !msg) { return false; }
-    const uint8_t *p = (const uint8_t *)msg;
-    size_t sent = 0U;
-    while (sent < sizeof(*msg)) {
-        ssize_t n = write(fd, p + sent, sizeof(*msg) - sent);
-        if (n < 0) {
-            if (errno == EINTR) { continue; }
-            return false;
-        }
-        if (n == 0) { return false; }
-        sent += (size_t)n;
+    int slot = -1;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (g_dm.wins[i].active && g_dm.wins[i].client_fd == fd) { slot = i; break; }
     }
+    if (slot < 0) { return false; }
+
+    struct comp_window *w = &g_dm.wins[slot];
+    flush_client_tx(slot);
+
+    if (msg->type == WM_MSG_MOUSE && w->tx_len >= sizeof(w->tx_buf) / 2U) {
+        return true;
+    }
+    if (w->tx_len + sizeof(*msg) > sizeof(w->tx_buf)) {
+        return false;
+    }
+    memcpy(w->tx_buf + w->tx_len, msg, sizeof(*msg));
+    w->tx_len += sizeof(*msg);
+    flush_client_tx(slot);
     return true;
 }
 
@@ -292,9 +289,7 @@ static int focused_window_slot(void)
 {
     for (int i = g_dm.z_count - 1; i >= 0; i--) {
         int s = g_dm.z_order[i];
-        if (g_dm.wins[s].active && !g_dm.wins[s].minimized) {
-            return s;
-        }
+        if (g_dm.wins[s].active && !g_dm.wins[s].minimized) { return s; }
     }
     return -1;
 }
@@ -310,6 +305,7 @@ static void notify_focus_change(int old_slot, int new_slot)
         msg.win_id = g_dm.wins[old_slot].id;
         msg.a = 0;
         (void)send_msg_to_client(g_dm.wins[old_slot].client_fd, &msg);
+        mark_window_dirty(&g_dm.wins[old_slot]);
     }
     if (new_slot >= 0 && g_dm.wins[new_slot].active) {
         memset(&msg, 0, sizeof(msg));
@@ -318,12 +314,15 @@ static void notify_focus_change(int old_slot, int new_slot)
         msg.win_id = g_dm.wins[new_slot].id;
         msg.a = 1;
         (void)send_msg_to_client(g_dm.wins[new_slot].client_fd, &msg);
+        mark_window_dirty(&g_dm.wins[new_slot]);
     }
+    mark_topbar_dirty();
 }
 
 static void raise_window(int slot)
 {
     int old_focus = focused_window_slot();
+    bool was_min = g_dm.wins[slot].minimized;
     int pos = -1;
     for (int i = 0; i < g_dm.z_count; i++) {
         if (g_dm.z_order[i] == slot) { pos = i; break; }
@@ -336,7 +335,8 @@ static void raise_window(int slot)
     }
     g_dm.wins[slot].minimized = false;
     notify_focus_change(old_focus, focused_window_slot());
-    g_dm.dirty = true;
+    mark_window_dirty(&g_dm.wins[slot]);
+    if (was_min) { mark_dock_dirty(); }
 }
 
 static void destroy_window_slot(int slot)
@@ -344,10 +344,10 @@ static void destroy_window_slot(int slot)
     if (slot < 0 || slot >= MAX_WINDOWS || !g_dm.wins[slot].active) { return; }
     int old_focus = focused_window_slot();
     struct comp_window *w = &g_dm.wins[slot];
+    bool was_min = w->minimized;
+    mark_window_dirty(w);
 
-    if (w->pixels != NULL && w->shm_size > 0U) {
-        munmap(w->pixels, w->shm_size);
-    }
+    if (w->pixels != NULL && w->shm_size > 0U) { munmap(w->pixels, w->shm_size); }
     if (w->shm_fd >= 0) { close(w->shm_fd); }
     if (w->shm_path[0] != '\0') { (void)unlink(w->shm_path); }
     if (w->client_fd >= 0) { close(w->client_fd); }
@@ -367,7 +367,7 @@ static void destroy_window_slot(int slot)
     }
     if (g_dm.drag_slot == slot) { g_dm.drag_slot = -1; }
     notify_focus_change(old_focus, focused_window_slot());
-    g_dm.dirty = true;
+    if (was_min) { mark_dock_dirty(); }
 }
 
 static void parse_menu_spec(struct comp_window *w, const char *spec)
@@ -451,8 +451,8 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
                 w->y = msg->d;
             } else {
                 int step = g_dm.cascade_step++ % 6;
-                w->x = 40 + step * 36;
-                w->y = TOPBAR_H + 22 + step * 28;
+                w->x = 32 + step * 34;
+                w->y = TOPBAR_H + 18 + step * 26;
             }
             if (w->x + w->cw > (int)g_dm.fb_info.width - 8) {
                 w->x = (int)g_dm.fb_info.width - w->cw - 8;
@@ -473,19 +473,26 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
             (void)send_msg_to_client(w->client_fd, &rep);
 
             notify_focus_change(old_focus, slot);
-            g_dm.dirty = true;
+            mark_window_dirty(w);
             break;
         }
         case WM_MSG_DAMAGE:
-            g_dm.dirty = true;
+            if (!w->minimized) {
+                if (msg->c > 0 && msg->d > 0) {
+                    mark_dirty(w->x + 1 + msg->a, w->y + TITLEBAR_H + msg->b, msg->c, msg->d);
+                } else {
+                    mark_dirty(w->x + 1, w->y + TITLEBAR_H, w->cw, w->ch);
+                }
+            }
             break;
         case WM_MSG_SET_TITLE:
             snprintf(w->title, sizeof(w->title), "%.63s", msg->text);
-            g_dm.dirty = true;
+            mark_dirty(w->x, w->y, w->cw + 2, TITLEBAR_H);
+            mark_topbar_dirty();
             break;
         case WM_MSG_SET_MENU:
             parse_menu_spec(w, msg->text);
-            g_dm.dirty = true;
+            mark_topbar_dirty();
             break;
         case WM_MSG_DESTROY:
             destroy_window_slot(slot);
@@ -499,16 +506,21 @@ static void scan_dock_apps(void)
 {
     g_dm.dock_count = 0;
 
-    /* Built-in launchers */
     snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "SysMon");
     snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/sysmon");
-    g_dm.dock[g_dm.dock_count].accent_rgb = 0x38BDF8U;
+    g_dm.dock[g_dm.dock_count].accent_rgb = UI_COL_ACCENT_LIGHT;
+    g_dm.dock[g_dm.dock_count].kind = 0;
+    g_dm.dock_count++;
+
+    snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "FontView");
+    snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/fontview");
+    g_dm.dock[g_dm.dock_count].accent_rgb = 0xA855F7U;
     g_dm.dock[g_dm.dock_count].kind = 0;
     g_dm.dock_count++;
 
     snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "HelloGUI");
     snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/guihello");
-    g_dm.dock[g_dm.dock_count].accent_rgb = 0x10B981U;
+    g_dm.dock[g_dm.dock_count].accent_rgb = UI_COL_SUCCESS;
     g_dm.dock[g_dm.dock_count].kind = 0;
     g_dm.dock_count++;
 
@@ -556,7 +568,7 @@ static void scan_dock_apps(void)
                 snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "%.15s", name);
                 snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path),
                          "/mnt/Applications/%.120s/%.60s", ent->d_name, bin);
-                g_dm.dock[g_dm.dock_count].accent_rgb = 0xA855F7U;
+                g_dm.dock[g_dm.dock_count].accent_rgb = 0xEC4899U;
                 g_dm.dock[g_dm.dock_count].kind = 0;
                 g_dm.dock_count++;
             }
@@ -564,30 +576,33 @@ static void scan_dock_apps(void)
         closedir(d);
     }
 
-    /* Exit-to-shell button at right edge of Dock */
     snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "Exit");
     g_dm.dock[g_dm.dock_count].exec_path[0] = '\0';
-    g_dm.dock[g_dm.dock_count].accent_rgb = 0xEF4444U;
+    g_dm.dock[g_dm.dock_count].accent_rgb = UI_COL_DANGER;
     g_dm.dock[g_dm.dock_count].kind = 1;
     g_dm.dock_count++;
 }
 
-static void draw_wallpaper(void)
+static void prerender_wallpaper(void)
 {
+    struct ui_surface ws;
+    ui_surface_init_fb(&ws, g_dm.wallpaper, &g_dm.fb_info);
     uint32_t h = g_dm.fb_info.height;
     uint32_t w = g_dm.fb_info.width;
     for (uint32_t y = 0U; y < h; y++) {
         uint32_t r = 11U + (y * 18U) / h;
         uint32_t g = 18U + (y * 28U) / h;
         uint32_t b = 32U + (y * 44U) / h;
-        uint32_t packed = pack_rgb((r << 16) | (g << 8) | b);
-        uint32_t *line = &g_dm.back[y * g_dm.stride_px];
+        uint32_t packed = ui_pack_rgb(&ws, (r << 16) | (g << 8) | b);
+        uint32_t *line = &ws.pixels[y * (uint32_t)ws.stride_px];
         for (uint32_t x = 0U; x < w; x++) { line[x] = packed; }
     }
-    /* Subtle center-desktop EagleOS watermark */
-    const char *wm = "EagleOS v0.11.0 Desktop";
-    int tw = (int)strlen(wm) * (int)CONSOLE_FONT_WIDTH;
-    draw_text_aa(((int)w - tw) / 2, ((int)h - (int)CONSOLE_FONT_HEIGHT) / 2, wm, 0x26354FU);
+    ui_font_t *wm_font = ui_font_load(UI_FONT_SANS_PATH, 26);
+    const char *wm = "EagleOS v0.11.0";
+    int tw = ui_text_width(wm_font, wm);
+    int lh = ui_font_line_height(wm_font);
+    ui_draw_text(&ws, wm_font, ((int)w - tw) / 2, ((int)h - lh) / 2, wm, 0x24344EU);
+    ui_font_free(wm_font);
 }
 
 static void blit_window(int slot, bool is_focused)
@@ -596,142 +611,122 @@ static void blit_window(int slot, bool is_focused)
     if (!w->active || w->minimized || w->pixels == NULL) { return; }
 
     int total_h = TITLEBAR_H + w->ch;
-    /* Soft drop shadow */
-    fill_rect_alpha(w->x + 6, w->y + 6, w->cw + 2, total_h + 2, 0x020617U, 130U);
-
-    /* Titlebar */
-    uint32_t tb_bg = is_focused ? 0x0F172AU : 0x1E293BU;
-    uint32_t border = is_focused ? 0x38BDF8U : 0x334155U;
-    fill_rect(w->x, w->y, w->cw + 2, TITLEBAR_H, tb_bg);
-
-    /* Traffic lights: Close (red), Minimize (amber), Center (green) */
-    fill_rect(w->x + 10, w->y + 9, 10, 10, is_focused ? 0xEF4444U : 0x475569U);
-    fill_rect(w->x + 26, w->y + 9, 10, 10, is_focused ? 0xF59E0BU : 0x475569U);
-    fill_rect(w->x + 42, w->y + 9, 10, 10, is_focused ? 0x22C55EU : 0x475569U);
-
-    draw_text_aa_clipped(w->x + 62, w->y + 5, w->cw - 70, w->title,
-                         is_focused ? 0xF8FAFCU : 0x94A3B8U);
-
-    /* Blit zero-copy /dev/shm client pixels into software backbuffer */
-    int dst_x0 = w->x + 1;
-    int dst_y0 = w->y + TITLEBAR_H;
-    int fb_w = (int)g_dm.fb_info.width;
-    int fb_h = (int)g_dm.fb_info.height;
-
-    int row_start = (dst_y0 < TOPBAR_H) ? (TOPBAR_H - dst_y0) : 0;
-    int row_end = (dst_y0 + w->ch > fb_h) ? (fb_h - dst_y0) : w->ch;
-    int col_start = (dst_x0 < 0) ? (-dst_x0) : 0;
-    int col_end = (dst_x0 + w->cw > fb_w) ? (fb_w - dst_x0) : w->cw;
-
-    for (int r = row_start; r < row_end; r++) {
-        const uint32_t *src = &w->pixels[(size_t)r * (size_t)w->cw];
-        uint32_t *dst = &g_dm.back[(uint32_t)(dst_y0 + r) * g_dm.stride_px + (uint32_t)(dst_x0 + col_start)];
-        for (int c = col_start; c < col_end; c++) {
-            *dst++ = pack_rgb(src[c]);
-        }
+    if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
+                         w->x, w->y, w->x + w->cw + 2 + SHADOW_PAD, w->y + total_h + 2 + SHADOW_PAD)) {
+        return;
     }
 
-    draw_outline(w->x, w->y, w->cw + 2, total_h + 1, border);
+    struct ui_surface *s = &g_dm.back_surf;
+    ui_fill_rect_alpha(s, w->x + 6, w->y + 6, w->cw + 2, total_h + 2, 0x020617U, 125U);
+
+    uint32_t tb_bg = is_focused ? UI_COL_BG : UI_COL_SURFACE;
+    uint32_t border = is_focused ? UI_COL_BORDER_FOCUS : UI_COL_BORDER;
+    ui_fill_rect(s, w->x, w->y, w->cw + 2, TITLEBAR_H, tb_bg);
+
+    ui_fill_rounded_rect(s, w->x + 10, w->y + 9, 10, 10, 4, is_focused ? UI_COL_DANGER : 0x475569U);
+    ui_fill_rounded_rect(s, w->x + 26, w->y + 9, 10, 10, 4, is_focused ? UI_COL_WARN : 0x475569U);
+    ui_fill_rounded_rect(s, w->x + 42, w->y + 9, 10, 10, 4, is_focused ? UI_COL_SUCCESS : 0x475569U);
+
+    int ty = w->y + (TITLEBAR_H - ui_font_line_height(g_dm.title_font)) / 2;
+    ui_draw_text_clipped(s, g_dm.title_font, w->x + 62, ty, w->cw - 70, w->title,
+                         is_focused ? UI_COL_TEXT : UI_COL_MUTED);
+
+    ui_blit_rgb_buffer(s, w->x + 1, w->y + TITLEBAR_H, w->pixels, w->cw, w->ch);
+    ui_draw_outline(s, w->x, w->y, w->cw + 2, total_h + 1, border);
 }
 
 static void draw_topbar(void)
 {
     int fb_w = (int)g_dm.fb_info.width;
-    fill_rect_alpha(0, 0, fb_w, TOPBAR_H, 0x0B1120U, 225U);
-    fill_rect(0, TOPBAR_H - 1, fb_w, 1, 0x334155U);
-
-    /* System button */
-    if (g_dm.sys_menu_open) {
-        fill_rect(6, 3, 74, TOPBAR_H - 6, 0x1E293BU);
+    if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1, 0, 0, fb_w, TOPBAR_H)) {
+        return;
     }
-    draw_text_aa(14, 6, "Eagle", 0x38BDF8U);
 
-    /* Focused window title + Global Menu bar */
+    struct ui_surface *s = &g_dm.back_surf;
+    ui_fill_rect_alpha(s, 0, 0, fb_w, TOPBAR_H, 0x0B1120U, 228U);
+    ui_draw_hline(s, 0, TOPBAR_H - 1, fb_w, UI_COL_BORDER);
+
+    int ty = (TOPBAR_H - ui_font_line_height(g_dm.ui_font)) / 2;
+    if (g_dm.sys_menu_open) {
+        ui_fill_rounded_rect(s, 6, 3, 66, TOPBAR_H - 6, 4, UI_COL_SURFACE);
+    }
+    ui_draw_text(s, g_dm.ui_font, 16, ty, "Eagle", UI_COL_ACCENT_LIGHT);
+
     int fslot = focused_window_slot();
     if (fslot >= 0) {
         struct comp_window *fw = &g_dm.wins[fslot];
-        int gx = 92;
-        draw_text_aa_clipped(gx, 6, 150, fw->title, 0xF8FAFCU);
-        gx += (int)strlen(fw->title) * (int)CONSOLE_FONT_WIDTH + 18;
-        if (gx > 256) { gx = 256; }
+        int gx = 84;
+        int tw = ui_draw_text_clipped(s, g_dm.title_font, gx, ty, 196, fw->title, UI_COL_TEXT);
+        gx += tw + 20;
         for (int i = 0; i < fw->menu_count; i++) {
-            draw_text_aa(gx, 6, fw->menu_items[i], 0xCBD5E1U);
-            gx += (int)strlen(fw->menu_items[i]) * (int)CONSOLE_FONT_WIDTH + 18;
+            int mw = ui_draw_text(s, g_dm.ui_font, gx, ty, fw->menu_items[i], UI_COL_TEXT_DIM);
+            gx += mw + 18;
         }
     } else {
-        draw_text_aa(92, 6, "Desktop", 0x94A3B8U);
+        ui_draw_text(s, g_dm.ui_font, 84, ty, "Desktop", UI_COL_MUTED);
     }
 
-    /* Live RTC clock (UTC HH:MM:SS) */
     struct timespec ts;
-    char clk[32] = "00:00:00";
+    char clk[32] = "00:00:00 UTC";
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
         int64_t day_sec = ts.tv_sec % 86400;
         if (day_sec < 0) { day_sec += 86400; }
-        int hh = (int)(day_sec / 3600);
-        int mm = (int)((day_sec % 3600) / 60);
-        int ss = (int)(day_sec % 60);
-        snprintf(clk, sizeof(clk), "%02d:%02d:%02d UTC", hh, mm, ss);
+        snprintf(clk, sizeof(clk), "%02d:%02d:%02d UTC",
+                 (int)(day_sec / 3600), (int)((day_sec % 3600) / 60), (int)(day_sec % 60));
     }
-    int cw = (int)strlen(clk) * (int)CONSOLE_FONT_WIDTH;
-    draw_text_aa(fb_w - cw - 12, 6, clk, 0xE2E8F0U);
+    int cw = ui_text_width(g_dm.ui_font, clk);
+    ui_draw_text(s, g_dm.ui_font, fb_w - cw - 12, ty, clk, UI_COL_TEXT_DIM);
 }
 
 static void draw_sys_menu_dropdown(void)
 {
     if (!g_dm.sys_menu_open) { return; }
-    static const char *items[5] = {
+    static const char *items[6] = {
         "System Monitor",
-        "GUI HelloApp",
+        "Font & Widget View",
+        "HelloGUI Studio",
         "Exit to Shell",
         "Reboot",
         "Shutdown"
     };
     int mx = 6, my = TOPBAR_H + 2, mw = 176, row_h = 26;
-    int mh = 5 * row_h + 8;
-    fill_rect_alpha(mx + 4, my + 4, mw, mh, 0x020617U, 150U);
-    fill_rect_alpha(mx, my, mw, mh, 0x0F172AU, 240U);
-    draw_outline(mx, my, mw, mh, 0x475569U);
+    int mh = 6 * row_h + 8;
+    if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
+                         mx, my, mx + mw + 6, my + mh + 6)) {
+        return;
+    }
 
-    for (int i = 0; i < 5; i++) {
+    struct ui_surface *s = &g_dm.back_surf;
+    ui_fill_rect_alpha(s, mx + 4, my + 4, mw, mh, 0x020617U, 145U);
+    ui_fill_rounded_rect_alpha(s, mx, my, mw, mh, 5, UI_COL_BG, 244U);
+    ui_draw_outline(s, mx, my, mw, mh, 0x475569U);
+
+    int lh = ui_font_line_height(g_dm.ui_font);
+    for (int i = 0; i < 6; i++) {
         int ry = my + 4 + i * row_h;
         bool hover = (g_dm.mx >= mx && g_dm.mx < mx + mw &&
                       g_dm.my >= ry && g_dm.my < ry + row_h);
-        if (hover) { fill_rect(mx + 3, ry, mw - 6, row_h, 0x1E293BU); }
-        uint32_t col = (i >= 3) ? 0xFCA5A5U : 0xE2E8F0U;
-        draw_text_aa(mx + 12, ry + 4, items[i], col);
+        if (hover) { ui_fill_rect(s, mx + 3, ry, mw - 6, row_h, UI_COL_SURFACE); }
+        uint32_t col = (i >= 4) ? 0xFCA5A5U : UI_COL_TEXT_DIM;
+        ui_draw_text(s, g_dm.ui_font, mx + 12, ry + (row_h - lh) / 2, items[i], col);
     }
-}
-
-static void get_dock_geometry(int *dx_out, int *dy_out, int *dw_out, int *item_w_out)
-{
-    int item_w = 96;
-    int min_slots = 0;
-    for (int i = 0; i < g_dm.z_count; i++) {
-        if (g_dm.wins[g_dm.z_order[i]].minimized) { min_slots++; }
-    }
-    int total_items = g_dm.dock_count + min_slots;
-    int dw = total_items * item_w + 16;
-    int fb_w = (int)g_dm.fb_info.width;
-    if (dw > fb_w - 20) {
-        dw = fb_w - 20;
-        item_w = (total_items > 0) ? ((dw - 16) / total_items) : 80;
-    }
-    *dx_out = (fb_w - dw) / 2;
-    *dy_out = (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B;
-    *dw_out = dw;
-    *item_w_out = item_w;
 }
 
 static void draw_dock(void)
 {
     int dx, dy, dw, item_w;
     get_dock_geometry(&dx, &dy, &dw, &item_w);
+    if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
+                         dx, dy, dx + dw + 6, dy + DOCK_H + 6)) {
+        return;
+    }
 
-    fill_rect_alpha(dx + 4, dy + 4, dw, DOCK_H, 0x020617U, 120U);
-    fill_rect_alpha(dx, dy, dw, DOCK_H, 0x0F172AU, 218U);
-    draw_outline(dx, dy, dw, DOCK_H, 0x334155U);
+    struct ui_surface *s = &g_dm.back_surf;
+    ui_fill_rect_alpha(s, dx + 4, dy + 4, dw, DOCK_H, 0x020617U, 120U);
+    ui_fill_rounded_rect_alpha(s, dx, dy, dw, DOCK_H, 8, UI_COL_BG, 222U);
+    ui_draw_outline(s, dx, dy, dw, DOCK_H, UI_COL_BORDER);
 
+    int lh = ui_font_line_height(g_dm.ui_font);
     int slot_idx = 0;
     for (int i = 0; i < g_dm.dock_count; i++, slot_idx++) {
         int ix = dx + 8 + slot_idx * item_w;
@@ -739,12 +734,15 @@ static void draw_dock(void)
         int iw = item_w - 8;
         int ih = DOCK_H - 12;
         bool hover = (g_dm.mx >= ix && g_dm.mx < ix + iw && g_dm.my >= iy && g_dm.my < iy + ih);
-        fill_rect(ix, iy, iw, ih, hover ? 0x334155U : 0x1E293BU);
-        fill_rect(ix, iy, iw, 3, g_dm.dock[i].accent_rgb);
-        draw_text_aa_clipped(ix + 8, iy + 10, iw - 12, g_dm.dock[i].label, 0xF1F5F9U);
+        ui_fill_rounded_rect(s, ix, iy, iw, ih, 5, hover ? 0x334155U : UI_COL_SURFACE);
+        ui_fill_rect(s, ix + 4, iy, iw - 8, 3, g_dm.dock[i].accent_rgb);
+        int tw = ui_text_width(g_dm.ui_font, g_dm.dock[i].label);
+        int tx = ix + (iw - tw) / 2;
+        if (tx < ix + 6) { tx = ix + 6; }
+        ui_draw_text_clipped(s, g_dm.ui_font, tx, iy + (ih - lh) / 2 + 1, iw - 10,
+                             g_dm.dock[i].label, UI_COL_TEXT);
     }
 
-    /* Minimized windows appear as amber-badged tiles on the right of the Dock */
     for (int i = 0; i < g_dm.z_count; i++) {
         struct comp_window *w = &g_dm.wins[g_dm.z_order[i]];
         if (!w->minimized) { continue; }
@@ -753,27 +751,48 @@ static void draw_dock(void)
         int iw = item_w - 8;
         int ih = DOCK_H - 12;
         bool hover = (g_dm.mx >= ix && g_dm.mx < ix + iw && g_dm.my >= iy && g_dm.my < iy + ih);
-        fill_rect(ix, iy, iw, ih, hover ? 0x334155U : 0x1E293BU);
-        fill_rect(ix, iy, iw, 3, 0xF59E0BU);
-        draw_text_aa_clipped(ix + 8, iy + 10, iw - 12, w->title, 0xFDE68AU);
+        ui_fill_rounded_rect(s, ix, iy, iw, ih, 5, hover ? 0x334155U : UI_COL_SURFACE);
+        ui_fill_rect(s, ix + 4, iy, iw - 8, 3, UI_COL_WARN);
+        ui_draw_text_clipped(s, g_dm.ui_font, ix + 8, iy + (ih - lh) / 2 + 1, iw - 12,
+                             w->title, 0xFDE68AU);
         slot_idx++;
     }
 }
 
 static void draw_cursor(void)
 {
+    if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
+                         g_dm.mx, g_dm.my, g_dm.mx + 12, g_dm.my + 16)) {
+        return;
+    }
+    struct ui_surface *s = &g_dm.back_surf;
     for (int r = 0; r < 16; r++) {
         for (int c = 0; c < 12; c++) {
             uint8_t p = cursor_sprite[r][c];
-            if (p == 1U) { put_px(g_dm.mx + c, g_dm.my + r, 0xF8FAFCU); }
-            else if (p == 2U) { put_px(g_dm.mx + c, g_dm.my + r, 0x0F172AU); }
+            if (p == 1U) { ui_put_px(s, g_dm.mx + c, g_dm.my + r, UI_COL_TEXT); }
+            else if (p == 2U) { ui_put_px(s, g_dm.mx + c, g_dm.my + r, UI_COL_BG); }
         }
     }
 }
 
-static void composite_frame(void)
+static void composite_dirty(void)
 {
-    draw_wallpaper();
+    if (!g_dm.dirty_valid) { return; }
+
+    int x0 = g_dm.dx0, y0 = g_dm.dy0, x1 = g_dm.dx1, y1 = g_dm.dy1;
+    int copy_w = x1 - x0;
+    size_t row_bytes = (size_t)copy_w * sizeof(uint32_t);
+    size_t stride = (size_t)g_dm.back_surf.stride_px;
+
+    /* 1. Restore dirty slice from cached wallpaper */
+    for (int y = y0; y < y1; y++) {
+        size_t off = (size_t)y * stride + (size_t)x0;
+        memcpy(&g_dm.back[off], &g_dm.wallpaper[off], row_bytes);
+    }
+
+    /* 2. Clip all drawing strictly to the dirty rect */
+    ui_surface_set_clip(&g_dm.back_surf, x0, y0, x1, y1);
+
     int fslot = focused_window_slot();
     for (int i = 0; i < g_dm.z_count; i++) {
         int s = g_dm.z_order[i];
@@ -784,27 +803,36 @@ static void composite_frame(void)
     draw_sys_menu_dropdown();
     draw_cursor();
 
-    memcpy(g_dm.vram, g_dm.back, g_dm.fb_info.size);
-    g_dm.dirty = false;
+    ui_surface_reset_clip(&g_dm.back_surf);
+
+    /* 3. Partial VRAM blit: copy ONLY the dirty scanline segments */
+    for (int y = y0; y < y1; y++) {
+        size_t off = (size_t)y * stride + (size_t)x0;
+        memcpy(&g_dm.vram[off], &g_dm.back[off], row_bytes);
+    }
+
+    g_dm.dirty_valid = false;
 }
 
 static bool handle_topbar_click(int mx, int my)
 {
     if (my >= TOPBAR_H) { return false; }
-    if (mx >= 4 && mx < 82) {
+    if (mx >= 4 && mx < 76) {
         g_dm.sys_menu_open = !g_dm.sys_menu_open;
-        g_dm.dirty = true;
+        mark_topbar_dirty();
+        mark_sysmenu_dirty();
         return true;
     }
 
     int fslot = focused_window_slot();
     if (fslot >= 0) {
         struct comp_window *fw = &g_dm.wins[fslot];
-        int gx = 92 + (int)strlen(fw->title) * (int)CONSOLE_FONT_WIDTH + 18;
-        if (gx > 256) { gx = 256; }
+        int tw = ui_text_width(g_dm.title_font, fw->title);
+        if (tw > 196) { tw = 196; }
+        int gx = 84 + tw + 20;
         for (int i = 0; i < fw->menu_count; i++) {
-            int mw = (int)strlen(fw->menu_items[i]) * (int)CONSOLE_FONT_WIDTH;
-            if (mx >= gx - 4 && mx <= gx + mw + 4) {
+            int mw = ui_text_width(g_dm.ui_font, fw->menu_items[i]);
+            if (mx >= gx - 6 && mx <= gx + mw + 6) {
                 struct eagle_wm_msg act;
                 memset(&act, 0, sizeof(act));
                 act.magic = EAGLE_WM_MAGIC;
@@ -812,33 +840,39 @@ static bool handle_topbar_click(int mx, int my)
                 act.win_id = fw->id;
                 act.a = i;
                 (void)send_msg_to_client(fw->client_fd, &act);
-                g_dm.sys_menu_open = false;
-                g_dm.dirty = true;
+                if (g_dm.sys_menu_open) {
+                    g_dm.sys_menu_open = false;
+                    mark_sysmenu_dirty();
+                }
                 return true;
             }
             gx += mw + 18;
         }
     }
-    g_dm.sys_menu_open = false;
-    g_dm.dirty = true;
+    if (g_dm.sys_menu_open) {
+        g_dm.sys_menu_open = false;
+        mark_topbar_dirty();
+        mark_sysmenu_dirty();
+    }
     return true;
 }
 
 static bool handle_sys_menu_click(int mx, int my)
 {
     if (!g_dm.sys_menu_open) { return false; }
-    int x0 = 6, y0 = TOPBAR_H + 2, mw = 176, row_h = 26, mh = 5 * row_h + 8;
+    int x0 = 6, y0 = TOPBAR_H + 2, mw = 176, row_h = 26, mh = 6 * row_h + 8;
     g_dm.sys_menu_open = false;
-    g_dm.dirty = true;
-    if (mx < x0 || mx >= x0 + mw || my < y0 || my >= y0 + mh) {
-        return false;
-    }
+    mark_topbar_dirty();
+    mark_sysmenu_dirty();
+    if (mx < x0 || mx >= x0 + mw || my < y0 || my >= y0 + mh) { return false; }
+
     int idx = (my - (y0 + 4)) / row_h;
     if (idx == 0) { spawn_detached("/bin/sysmon"); }
-    else if (idx == 1) { spawn_detached("/bin/guihello"); }
-    else if (idx == 2) { g_dm.running = false; }
-    else if (idx == 3) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
-    else if (idx == 4) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
+    else if (idx == 1) { spawn_detached("/bin/fontview"); }
+    else if (idx == 2) { spawn_detached("/bin/guihello"); }
+    else if (idx == 3) { g_dm.running = false; }
+    else if (idx == 4) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
+    else if (idx == 5) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
     return true;
 }
 
@@ -846,20 +880,15 @@ static bool handle_dock_click(int mx, int my)
 {
     int dx, dy, dw, item_w;
     get_dock_geometry(&dx, &dy, &dw, &item_w);
-    if (mx < dx || mx >= dx + dw || my < dy || my >= dy + DOCK_H) {
-        return false;
-    }
+    if (mx < dx || mx >= dx + dw || my < dy || my >= dy + DOCK_H) { return false; }
 
     int slot_idx = 0;
     for (int i = 0; i < g_dm.dock_count; i++, slot_idx++) {
         int ix = dx + 8 + slot_idx * item_w;
         int iw = item_w - 8;
         if (mx >= ix && mx < ix + iw) {
-            if (g_dm.dock[i].kind == 1) {
-                g_dm.running = false;
-            } else {
-                spawn_detached(g_dm.dock[i].exec_path);
-            }
+            if (g_dm.dock[i].kind == 1) { g_dm.running = false; }
+            else { spawn_detached(g_dm.dock[i].exec_path); }
             return true;
         }
     }
@@ -880,7 +909,10 @@ static bool handle_dock_click(int mx, int my)
 
 static void handle_mouse_event(const struct eagleos_mouse_event *ev)
 {
+    int old_mx = g_dm.mx;
+    int old_my = g_dm.my;
     uint8_t prev_btn = g_dm.buttons;
+
     g_dm.mx += (int)ev->dx;
     g_dm.my += (int)ev->dy;
     if (g_dm.mx < 0) { g_dm.mx = 0; }
@@ -888,7 +920,16 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
     if (g_dm.mx >= (int)g_dm.fb_info.width)  { g_dm.mx = (int)g_dm.fb_info.width - 1; }
     if (g_dm.my >= (int)g_dm.fb_info.height) { g_dm.my = (int)g_dm.fb_info.height - 1; }
     g_dm.buttons = ev->buttons;
-    g_dm.dirty = true;
+
+    /* Mark ONLY old and new cursor bounds dirty (12x16 px!) */
+    mark_dirty(old_mx, old_my, 12, 16);
+    mark_dirty(g_dm.mx, g_dm.my, 12, 16);
+
+    int dock_top = (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B;
+    if (old_my >= dock_top - 4 || g_dm.my >= dock_top - 4) { mark_dock_dirty(); }
+    if (g_dm.sys_menu_open && (old_mx < 190 || g_dm.mx < 190) && (old_my < 220 || g_dm.my < 220)) {
+        mark_sysmenu_dirty();
+    }
 
     bool left_down = (g_dm.buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U;
     bool left_press = left_down && ((prev_btn & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
@@ -896,9 +937,11 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
     if (!left_down) { g_dm.drag_slot = -1; }
     if (g_dm.drag_slot >= 0) {
         struct comp_window *dw = &g_dm.wins[g_dm.drag_slot];
+        mark_window_dirty(dw);
         dw->x = g_dm.mx - g_dm.drag_ox;
         dw->y = g_dm.my - g_dm.drag_oy;
         if (dw->y < TOPBAR_H) { dw->y = TOPBAR_H; }
+        mark_window_dirty(dw);
         return;
     }
 
@@ -907,7 +950,6 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
         if (handle_topbar_click(g_dm.mx, g_dm.my)) { return; }
         if (handle_dock_click(g_dm.mx, g_dm.my)) { return; }
 
-        /* Hit-test windows top -> bottom */
         for (int i = g_dm.z_count - 1; i >= 0; i--) {
             int s = g_dm.z_order[i];
             struct comp_window *w = &g_dm.wins[s];
@@ -916,7 +958,6 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
                 g_dm.my >= w->y && g_dm.my < w->y + TITLEBAR_H + w->ch + 1) {
                 raise_window(s);
                 if (g_dm.my < w->y + TITLEBAR_H) {
-                    /* Red close dot */
                     if (g_dm.mx >= w->x + 8 && g_dm.mx <= w->x + 22 &&
                         g_dm.my >= w->y + 7 && g_dm.my <= w->y + 21) {
                         struct eagle_wm_msg cr;
@@ -927,22 +968,22 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
                         (void)send_msg_to_client(w->client_fd, &cr);
                         return;
                     }
-                    /* Amber minimize dot */
                     if (g_dm.mx >= w->x + 24 && g_dm.mx <= w->x + 38 &&
                         g_dm.my >= w->y + 7 && g_dm.my <= w->y + 21) {
                         int old_focus = focused_window_slot();
+                        mark_window_dirty(w);
                         w->minimized = true;
                         notify_focus_change(old_focus, focused_window_slot());
-                        g_dm.dirty = true;
+                        mark_dock_dirty();
                         return;
                     }
-                    /* Green center dot */
                     if (g_dm.mx >= w->x + 40 && g_dm.mx <= w->x + 54 &&
                         g_dm.my >= w->y + 7 && g_dm.my <= w->y + 21) {
+                        mark_window_dirty(w);
                         w->x = ((int)g_dm.fb_info.width - w->cw) / 2;
                         w->y = TOPBAR_H + ((int)g_dm.fb_info.height - TOPBAR_H - DOCK_H - TITLEBAR_H - w->ch) / 2;
                         if (w->y < TOPBAR_H + 4) { w->y = TOPBAR_H + 4; }
-                        g_dm.dirty = true;
+                        mark_window_dirty(w);
                         return;
                     }
                     g_dm.drag_slot = s;
@@ -955,7 +996,6 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
         }
     }
 
-    /* Forward mouse events to focused client if inside client area or dragging inside it */
     int fslot = focused_window_slot();
     if (fslot >= 0) {
         struct comp_window *fw = &g_dm.wins[fslot];
@@ -978,7 +1018,6 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
 
 static void handle_key_event(const struct eagleos_key_event *ev)
 {
-    /* Alt+Q exits compositor cleanly back to text shell */
     if (ev->state == EAGLEOS_KEY_STATE_PRESS &&
         (ev->modifiers & EAGLEOS_MOD_ALT) != 0U &&
         (ev->codepoint == 'q' || ev->codepoint == 'Q')) {
@@ -1002,11 +1041,7 @@ static void handle_key_event(const struct eagleos_key_event *ev)
     }
 }
 
-static void on_sigterm(int sig)
-{
-    (void)sig;
-    g_dm.running = false;
-}
+static void on_sigterm(int sig) { (void)sig; g_dm.running = false; }
 
 int main(int argc, char **argv)
 {
@@ -1031,10 +1066,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sigterm);
 
     g_dm.fb_fd = open("/dev/fb0", O_RDWR);
-    if (g_dm.fb_fd < 0) {
-        perror("eagledm: /dev/fb0");
-        return 1;
-    }
+    if (g_dm.fb_fd < 0) { perror("eagledm: /dev/fb0"); return 1; }
     if (ioctl(g_dm.fb_fd, EAGLEOS_FBIOGET_INFO, &g_dm.fb_info) != 0 ||
         g_dm.fb_info.width == 0U || g_dm.fb_info.size == 0U) {
         fprintf(stderr, "eagledm: FBIOGET_INFO failed\n");
@@ -1046,12 +1078,17 @@ int main(int argc, char **argv)
                                  MAP_SHARED, g_dm.fb_fd, 0);
     g_dm.back = (uint32_t *)mmap(NULL, g_dm.fb_info.size, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_dm.vram == MAP_FAILED || g_dm.back == MAP_FAILED) {
+    g_dm.wallpaper = (uint32_t *)mmap(NULL, g_dm.fb_info.size, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_dm.vram == MAP_FAILED || g_dm.back == MAP_FAILED || g_dm.wallpaper == MAP_FAILED) {
         fprintf(stderr, "eagledm: framebuffer mmap failed\n");
         close(g_dm.fb_fd);
         return 1;
     }
-    g_dm.stride_px = g_dm.fb_info.pitch / 4U;
+    ui_surface_init_fb(&g_dm.back_surf, g_dm.back, &g_dm.fb_info);
+
+    g_dm.ui_font = ui_font_load(UI_FONT_SANS_PATH, 14);
+    g_dm.title_font = ui_font_load(UI_FONT_SANS_PATH, 14);
 
     g_dm.mouse_fd = open("/dev/input/mouse0", O_RDONLY | O_NONBLOCK);
     g_dm.kbd_fd   = open("/dev/input/kbd0",   O_RDONLY | O_NONBLOCK);
@@ -1059,10 +1096,7 @@ int main(int argc, char **argv)
     (void)mkdir("/run", 0755);
     (void)unlink(EAGLE_WM_SOCK_PATH);
     g_dm.srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    if (g_dm.srv_fd < 0) {
-        perror("eagledm: socket");
-        return 1;
-    }
+    if (g_dm.srv_fd < 0) { perror("eagledm: socket"); return 1; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -1080,31 +1114,30 @@ int main(int argc, char **argv)
     g_dm.mx = (int)g_dm.fb_info.width / 2;
     g_dm.my = (int)g_dm.fb_info.height / 2;
     g_dm.running = true;
-    g_dm.dirty = true;
     scan_dock_apps();
+    prerender_wallpaper();
+    mark_dirty_all();
 
     if (demo_mode) {
         spawn_detached("/bin/sysmon");
-        spawn_detached("/bin/guihello");
+        spawn_detached("/bin/fontview");
     }
 
     while (g_dm.running) {
-        /* Reap exited child GUI apps cleanly */
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
 
-        /* Redraw clock once per second */
         struct timespec now_ts;
         if (clock_gettime(CLOCK_REALTIME, &now_ts) == 0 && now_ts.tv_sec != g_dm.last_sec) {
             g_dm.last_sec = now_ts.tv_sec;
-            g_dm.dirty = true;
+            mark_dirty((int)g_dm.fb_info.width - 140, 0, 140, TOPBAR_H);
         }
 
-        if (g_dm.dirty) {
-            composite_frame();
+        if (g_dm.dirty_valid) {
+            composite_dirty();
         }
 
         struct pollfd pfds[3 + MAX_WINDOWS];
-        int pmap[3 + MAX_WINDOWS]; /* -1=mouse, -2=kbd, -3=srv, >=0=window slot */
+        int pmap[3 + MAX_WINDOWS];
         nfds_t nfds = 0;
 
         if (g_dm.mouse_fd >= 0) {
@@ -1121,7 +1154,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < MAX_WINDOWS; i++) {
             if (g_dm.wins[i].active && g_dm.wins[i].client_fd >= 0) {
                 pfds[nfds].fd = g_dm.wins[i].client_fd;
-                pfds[nfds].events = POLLIN;
+                pfds[nfds].events = POLLIN | ((g_dm.wins[i].tx_len > 0U) ? POLLOUT : 0);
                 pfds[nfds].revents = 0;
                 pmap[nfds++] = i;
             }
@@ -1134,11 +1167,26 @@ int main(int argc, char **argv)
             if (pfds[i].revents == 0) { continue; }
             int tag = pmap[i];
             if (tag == -1) {
-                struct eagleos_mouse_event mev[16];
+                struct eagleos_mouse_event mev[32];
                 ssize_t n = read(g_dm.mouse_fd, mev, sizeof(mev));
                 if (n > 0) {
                     size_t cnt = (size_t)n / sizeof(mev[0]);
-                    for (size_t k = 0U; k < cnt; k++) { handle_mouse_event(&mev[k]); }
+                    size_t k = 0U;
+                    while (k < cnt) {
+                        struct eagleos_mouse_event acc = mev[k++];
+                        while (k < cnt && mev[k].buttons == acc.buttons) {
+                            int32_t sdx = (int32_t)acc.dx + (int32_t)mev[k].dx;
+                            int32_t sdy = (int32_t)acc.dy + (int32_t)mev[k].dy;
+                            int32_t sdz = (int32_t)acc.dz + (int32_t)mev[k].dz;
+                            if (sdz > 120) { sdz = 120; }
+                            if (sdz < -120) { sdz = -120; }
+                            acc.dx = (int16_t)sdx;
+                            acc.dy = (int16_t)sdy;
+                            acc.dz = (int8_t)sdz;
+                            k++;
+                        }
+                        handle_mouse_event(&acc);
+                    }
                 }
             } else if (tag == -2) {
                 struct eagleos_key_event kev[16];
@@ -1168,6 +1216,10 @@ int main(int argc, char **argv)
             } else if (tag >= 0) {
                 struct comp_window *w = &g_dm.wins[tag];
                 if (!w->active) { continue; }
+                if ((pfds[i].revents & POLLOUT) != 0) {
+                    flush_client_tx(tag);
+                }
+                if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) { continue; }
                 ssize_t n = read(w->client_fd, w->rx_buf + w->rx_have,
                                  sizeof(struct eagle_wm_msg) - w->rx_have);
                 if (n > 0) {
@@ -1193,8 +1245,11 @@ int main(int argc, char **argv)
 
     uint32_t gfx_off = 0U;
     (void)ioctl(g_dm.fb_fd, EAGLEOS_FBIOSET_MODE, &gfx_off);
+    ui_font_free(g_dm.title_font);
+    ui_font_free(g_dm.ui_font);
     if (g_dm.kbd_fd >= 0) { close(g_dm.kbd_fd); }
     if (g_dm.mouse_fd >= 0) { close(g_dm.mouse_fd); }
+    munmap(g_dm.wallpaper, g_dm.fb_info.size);
     munmap(g_dm.back, g_dm.fb_info.size);
     munmap(g_dm.vram, g_dm.fb_info.size);
     close(g_dm.fb_fd);

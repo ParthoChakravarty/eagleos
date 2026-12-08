@@ -291,11 +291,28 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/initramfs/bin/pkg"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/pkg"
 
-    echo "Compiling Phase 11.2 compositor (/bin/eagledm) & GUI clients (/bin/sysmon, /bin/guihello)..."
-    for wm_app in eagledm sysmon guihello; do
-        "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+    echo "Installing EagleOS public GUI/IPC headers into sysroot & building /lib/libeagleui.so..."
+    mkdir -p "${SYSROOT}/usr/include/eagleos" "${SYSROOT}/usr/lib" "${REPO_ROOT}/initramfs/lib"
+    cp -f "${REPO_ROOT}/include/eagleos/syscall.h" "${SYSROOT}/usr/include/eagleos/syscall.h"
+    cp -f "${REPO_ROOT}/include/eagleos/wm.h"      "${SYSROOT}/usr/include/eagleos/wm.h"
+    cp -f "${REPO_ROOT}/include/eagleos/ui.h"      "${SYSROOT}/usr/include/eagleos/ui.h"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIC -shared \
+        -Wl,-z,noexecstack -Wl,-soname,libeagleui.so \
+        -I"${REPO_ROOT}/include" \
+        "${REPO_ROOT}/userland/libeagleui/ttf.c" \
+        "${REPO_ROOT}/userland/libeagleui/eagleui.c" \
+        -lm \
+        -o "${SYSROOT}/usr/lib/libeagleui.so"
+    cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
+
+    echo "Compiling Phase 11.3 compositor (/bin/eagledm) & apps (sysmon, guihello, fontview) against -leagleui..."
+    for wm_app in eagledm sysmon guihello fontview; do
+        "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
             "${REPO_ROOT}/userland/wm/${wm_app}.c" \
+            -leagleui \
             -o "${REPO_ROOT}/initramfs/bin/${wm_app}"
         "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/${wm_app}"
     done

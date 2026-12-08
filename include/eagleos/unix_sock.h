@@ -15,5 +15,6 @@ int unix_socket_listen(struct vfs_fd_table *table, int fd, int backlog);
 int unix_socket_accept(struct vfs_fd_table *table, int fd, char *peer_path_out, size_t peer_cap, uint32_t flags);
 int unix_socket_connect(struct vfs_fd_table *table, const char *cwd, int fd, const char *sun_path);
 int unix_socket_shutdown(struct vfs_fd_table *table, int fd, int how);
+void unix_socket_set_nonblock(struct vfs_node *node, bool nonblock);
 
 #endif

@@ -1,160 +1,130 @@
 /*
- * EagleOS v0.11.0-11.2 Interactive GUI Studio Client (/bin/guihello)
- * Demonstrates zero-copy /dev/shm painting, color swatches, keyboard focus input,
- * scroll-wheel brush control, and Top Panel Global Menu actions.
+ * EagleOS v0.11.0-11.3 Interactive GUI Studio (/bin/guihello, linked to libeagleui.so)
  */
-#include "wm_client.h"
+#include <eagleos/ui.h>
 
-#include <eagleos/syscall.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define PAD_X 14
-#define PAD_Y 50
+#define PAD_Y 48
 #define PAD_W 322
-#define PAD_H 160
+#define PAD_H 148
 
 static const uint32_t palette[5] = {
-    0x38BDF8U, /* Cyan */
-    0x10B981U, /* Emerald */
-    0xF59E0BU, /* Amber */
-    0xF43F5EU, /* Rose */
-    0xA855F7U  /* Violet */
+    0x38BDF8U, 0x10B981U, 0xF59E0BU, 0xF43F5EU, 0xA855F7U
 };
 
 static void clear_canvas(uint32_t *canvas)
 {
-    for (int i = 0; i < PAD_W * PAD_H; i++) { canvas[i] = 0x111827U; }
+    for (int i = 0; i < PAD_W * PAD_H; i++) { canvas[i] = UI_COL_CARD; }
 }
 
-static void render_guihello(struct wm_window *w, const uint32_t *canvas,
-                            int color_idx, int brush, const char *typed)
+static void render_guihello(struct ui_window *w, ui_font_t *sans, uint32_t *canvas,
+                            int *color_idx, int *brush, struct ui_textbox_state *tb)
 {
-    wm_fill_rect(w, 0, 0, w->width, w->height, 0x0F172AU);
+    ui_win_begin_frame(w);
+    struct ui_surface *s = &w->surf;
+    ui_fill_rect(s, 0, 0, s->width, s->height, UI_COL_BG);
 
-    /* Color swatches + brush indicator */
+    /* Color swatches + Clear button */
+    bool ldown = (w->input.buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U;
+    if (w->input.wheel_dz != 0) {
+        *brush += (int)w->input.wheel_dz;
+        if (*brush < 1) { *brush = 1; }
+        if (*brush > 10) { *brush = 10; }
+    }
+
     for (int i = 0; i < 5; i++) {
-        int sx = 14 + i * 34;
-        wm_fill_rect(w, sx, 12, 26, 26, palette[i]);
-        if (i == color_idx) {
-            wm_draw_outline(w, sx - 2, 10, 30, 30, 0xF8FAFCU);
+        int sx = 14 + i * 32;
+        if (ldown && w->input.mx >= sx && w->input.mx < sx + 24 &&
+            w->input.my >= 12 && w->input.my < 36) {
+            *color_idx = i;
+        }
+        ui_fill_rounded_rect(s, sx, 12, 24, 24, 4, palette[i]);
+        if (i == *color_idx) {
+            ui_draw_outline(s, sx - 2, 10, 28, 28, UI_COL_TEXT);
         }
     }
-    char binfo[32];
-    snprintf(binfo, sizeof(binfo), "Brush:%d (Wheel)", brush);
-    wm_draw_text_aa(w, 192, 16, binfo, 0xCBD5E1U);
 
-    /* Paint canvas */
-    for (int r = 0; r < PAD_H; r++) {
-        memcpy(&w->pixels[(size_t)(PAD_Y + r) * (size_t)w->width + PAD_X],
-               &canvas[r * PAD_W], (size_t)PAD_W * sizeof(uint32_t));
+    char blbl[28];
+    snprintf(blbl, sizeof(blbl), "Brush %d", *brush);
+    ui_draw_text(s, sans, 182, 15, blbl, UI_COL_TEXT_DIM);
+
+    if (ui_button(s, sans, &w->input, s->width - 80, 10, 66, 28, "Clear", UI_COL_DANGER)) {
+        clear_canvas(canvas);
     }
-    wm_draw_outline(w, PAD_X - 1, PAD_Y - 1, PAD_W + 2, PAD_H + 2, 0x475569U);
 
-    /* Live keyboard focus echo box */
-    int ky = PAD_Y + PAD_H + 14;
-    wm_fill_rect(w, 14, ky, PAD_W, 30, 0x1E293BU);
-    wm_draw_outline(w, 14, ky, PAD_W, 30, w->focused ? 0x38BDF8U : 0x334155U);
-    char line[64];
-    snprintf(line, sizeof(line), "> %s_", typed);
-    wm_draw_text_aa(w, 22, ky + 6, line, 0xF8FAFCU);
+    /* Paint interaction */
+    if (w->input.mx >= PAD_X && w->input.mx < PAD_X + PAD_W &&
+        w->input.my >= PAD_Y && w->input.my < PAD_Y + PAD_H) {
+        if (ldown) {
+            int cx = w->input.mx - PAD_X;
+            int cy = w->input.my - PAD_Y;
+            uint32_t col = palette[*color_idx];
+            for (int dy = -(*brush); dy <= *brush; dy++) {
+                for (int dx = -(*brush); dx <= *brush; dx++) {
+                    int px = cx + dx, py = cy + dy;
+                    if (px >= 0 && px < PAD_W && py >= 0 && py < PAD_H) {
+                        canvas[py * PAD_W + px] = col;
+                    }
+                }
+            }
+        } else if ((w->input.buttons & EAGLEOS_MOUSE_BTN_RIGHT) != 0U) {
+            clear_canvas(canvas);
+        }
+    }
 
-    (void)wm_damage(w, 0, 0, 0, 0);
+    ui_blit_rgb_buffer(s, PAD_X, PAD_Y, canvas, PAD_W, PAD_H);
+    ui_draw_outline(s, PAD_X - 1, PAD_Y - 1, PAD_W + 2, PAD_H + 2, UI_COL_BORDER);
+
+    int ty = PAD_Y + PAD_H + 14;
+    (void)ui_textbox(s, sans, &w->input, 14, ty, PAD_W, 30, tb);
+
+    ui_win_end_frame(w);
 }
 
 int main(void)
 {
-    struct wm_window w;
-    if (!wm_create_window(&w, "HelloGUI Studio", 350, 268, 428, 64)) {
+    struct ui_window w;
+    if (!ui_win_create(&w, "HelloGUI Studio", 350, 254, 420, 88)) {
         fprintf(stderr, "guihello: cannot connect to %s (start eagledm first)\n", EAGLE_WM_SOCK_PATH);
         return 1;
     }
-    (void)wm_set_menu(&w, "Next Color|Clear|Quit");
+    (void)ui_win_set_menu(&w, "Next Color|Clear|Quit");
 
+    ui_font_t *sans = ui_font_load(UI_FONT_SANS_PATH, 14);
     uint32_t *canvas = (uint32_t *)malloc((size_t)(PAD_W * PAD_H) * sizeof(uint32_t));
-    if (!canvas) { wm_destroy_window(&w); return 1; }
+    if (!canvas) { ui_font_free(sans); ui_win_destroy(&w); return 1; }
     clear_canvas(canvas);
 
     int color_idx = 0;
     int brush = 3;
-    char typed[32] = "Type here";
-    size_t tlen = strlen(typed);
+    struct ui_textbox_state tb;
+    memset(&tb, 0, sizeof(tb));
+    snprintf(tb.text, sizeof(tb.text), "Type with libeagleui.so");
+    tb.len = strlen(tb.text);
+    tb.active = true;
 
-    render_guihello(&w, canvas, color_idx, brush, typed);
+    render_guihello(&w, sans, canvas, &color_idx, &brush, &tb);
 
     struct eagle_wm_msg ev;
     for (;;) {
-        int rc = wm_poll_event(&w, &ev, 200);
+        int rc = ui_win_poll(&w, &ev, 200);
         if (rc < 0) { break; }
         if (rc == 0) { continue; }
-
-        bool dirty = false;
-        if (ev.type == WM_MSG_CLOSE_REQ) {
-            break;
-        } else if (ev.type == WM_MSG_FOCUS) {
-            dirty = true;
-        } else if (ev.type == WM_MSG_MENU_ACT) {
-            if (ev.a == 0) { color_idx = (color_idx + 1) % 5; dirty = true; }
-            else if (ev.a == 1) { clear_canvas(canvas); dirty = true; }
+        if (ev.type == WM_MSG_CLOSE_REQ) { break; }
+        if (ev.type == WM_MSG_MENU_ACT) {
+            if (ev.a == 0) { color_idx = (color_idx + 1) % 5; }
+            else if (ev.a == 1) { clear_canvas(canvas); }
             else if (ev.a == 2) { break; }
-        } else if (ev.type == WM_MSG_MOUSE) {
-            int lx = ev.a;
-            int ly = ev.b;
-            uint8_t btn = (uint8_t)ev.c;
-            if (ev.d != 0) {
-                brush += ev.d;
-                if (brush < 1) { brush = 1; }
-                if (brush > 10) { brush = 10; }
-                dirty = true;
-            }
-            if ((btn & EAGLEOS_MOUSE_BTN_LEFT) != 0U) {
-                /* Swatch hit-test */
-                if (ly >= 12 && ly < 38) {
-                    for (int i = 0; i < 5; i++) {
-                        int sx = 14 + i * 34;
-                        if (lx >= sx && lx < sx + 26) {
-                            color_idx = i;
-                            dirty = true;
-                        }
-                    }
-                }
-                /* Canvas paint */
-                if (lx >= PAD_X && lx < PAD_X + PAD_W && ly >= PAD_Y && ly < PAD_Y + PAD_H) {
-                    int cx = lx - PAD_X;
-                    int cy = ly - PAD_Y;
-                    uint32_t col = palette[color_idx];
-                    for (int dy = -brush; dy <= brush; dy++) {
-                        for (int dx = -brush; dx <= brush; dx++) {
-                            int px = cx + dx;
-                            int py = cy + dy;
-                            if (px >= 0 && px < PAD_W && py >= 0 && py < PAD_H) {
-                                canvas[py * PAD_W + px] = col;
-                            }
-                        }
-                    }
-                    dirty = true;
-                }
-            } else if ((btn & EAGLEOS_MOUSE_BTN_RIGHT) != 0U &&
-                       lx >= PAD_X && lx < PAD_X + PAD_W && ly >= PAD_Y && ly < PAD_Y + PAD_H) {
-                clear_canvas(canvas);
-                dirty = true;
-            }
-        } else if (ev.type == WM_MSG_KEY && ev.b == EAGLEOS_KEY_STATE_PRESS) {
-            uint32_t cp = (uint32_t)ev.d;
-            if (cp == '\b' || cp == 0x7FU) {
-                if (tlen > 0U) { typed[--tlen] = '\0'; dirty = true; }
-            } else if (cp >= 0x20U && cp <= 0x7EU && tlen + 1U < sizeof(typed)) {
-                typed[tlen++] = (char)cp;
-                typed[tlen] = '\0';
-                dirty = true;
-            }
         }
-
-        if (dirty) {
-            render_guihello(&w, canvas, color_idx, brush, typed);
-        }
+        render_guihello(&w, sans, canvas, &color_idx, &brush, &tb);
     }
 
     free(canvas);
-    wm_destroy_window(&w);
+    ui_font_free(sans);
+    ui_win_destroy(&w);
     return 0;
 }

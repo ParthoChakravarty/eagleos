@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define UNIX_RING_CAP      4096U
+#define UNIX_RING_CAP      16384U
 #define UNIX_MAX_BACKLOG   16U
 #define UNIX_MAX_BOUND     32U
 
@@ -654,4 +654,14 @@ int unix_socket_shutdown(struct vfs_fd_table *table, int fd, int how)
 
     vfs_file_put(f);
     return 0;
+}
+
+void unix_socket_set_nonblock(struct vfs_node *node, bool nonblock)
+{
+    if (!unix_socket_is_vnode(node)) { return; }
+    struct unix_socket *s = (struct unix_socket *)node->fs_data;
+    if (s == NULL) { return; }
+    uint64_t irq = spinlock_irq_save(&s->lock);
+    s->nonblock = nonblock;
+    spinlock_irq_restore(&s->lock, irq);
 }
