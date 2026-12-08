@@ -414,6 +414,14 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_KILL:      ret = sched_send_signal((int)a1, (int)a2); break;
         case SYS_SIGACTION: ret = sched_set_sigaction((int)a1, a2); break;
         case SYS_IOCTL:     ret = sys_ioctl((int)a1, (uint32_t)a2, a3); break;
+        case SYS_LINK: {
+            char oldp[VFS_PATH_MAX];
+            char newp[VFS_PATH_MAX];
+            int rc = copy_user_string(oldp, sizeof(oldp), a1);
+            if (rc == 0) { rc = copy_user_string(newp, sizeof(newp), a2); }
+            ret = (rc < 0) ? rc : vfs_link(sched_current_cwd(), oldp, newp);
+            break;
+        }
         default:            ret = -ENOSYS; break;
     }
 

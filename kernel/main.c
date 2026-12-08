@@ -4,8 +4,11 @@
 #include <limine.h>
 
 #include <eagleos/acpi.h>
+#include <eagleos/blkdev.h>
 #include <eagleos/console.h>
+#include <eagleos/devfs.h>
 #include <eagleos/exception.h>
+#include <eagleos/ext2.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
@@ -14,6 +17,7 @@
 #include <eagleos/keyboard.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
+#include <eagleos/pci.h>
 #include <eagleos/pic.h>
 #include <eagleos/pmm.h>
 #include <eagleos/ramfs.h>
@@ -24,9 +28,10 @@
 #include <eagleos/tarfs.h>
 #include <eagleos/timer.h>
 #include <eagleos/vfs.h>
+#include <eagleos/virtio_blk.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.6.0"
+#define EAGLEOS_VERSION "0.7.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -127,6 +132,10 @@ void kmain(void)
     serial_write(heap_ready ? "[OK] Kernel heap allocator initialized.\n"
                             : "[WARN] Kernel heap allocator unavailable.\n");
 
+    if (heap_ready && framebuffer_enable_backbuffer()) {
+        serial_write("[OK] Framebuffer RAM shadow backbuffer enabled.\n");
+    }
+
     bool vfs_ready = false;
     bool initramfs_loaded = false;
     if (heap_ready) {
@@ -147,10 +156,39 @@ void kmain(void)
                     serial_write("[OK] USTAR initramfs unpacked into RAMFS.\n");
                 }
             }
+
+            struct vfs_node *dev_root = devfs_create_root();
+            if (dev_root != NULL && vfs_mount("/dev", dev_root, "devfs", "none") == 0) {
+                vfs_node_unref(dev_root);
+                serial_write("[OK] devfs mounted at /dev (/dev/tty, /dev/null, /dev/zero).\n");
+            }
         }
     }
     if (!vfs_ready) { serial_write("[WARN] VFS unavailable.\n"); }
     else if (!initramfs_loaded) { serial_write("[WARN] No initramfs module found.\n"); }
+
+    /* PCI bus enumeration + VirtIO-blk + persistent ext2 mount at /mnt */
+    pci_init();
+    blkdev_init();
+    serial_write("[OK] PCI bus enumerated.\n");
+
+    if (memory_ready && heap_ready && virtio_blk_init()) {
+        serial_write("[OK] VirtIO-blk storage online (/dev/vda).\n");
+        struct blkdev *vda = blkdev_find("vda");
+        if (vfs_ready && vda != NULL) {
+            struct vfs_node *ext2_root = ext2_mount(vda);
+            if (ext2_root != NULL) {
+                if (vfs_mount("/mnt", ext2_root, "ext2", "/dev/vda") == 0) {
+                    serial_write("[OK] Persistent ext2 filesystem mounted at /mnt.\n");
+                }
+                vfs_node_unref(ext2_root);
+            } else {
+                serial_write("[WARN] No valid ext2 superblock on /dev/vda.\n");
+            }
+        }
+    } else {
+        serial_write("[INFO] No VirtIO-blk device found (running from RAMFS).\n");
+    }
 
     bool sched_ready = heap_ready && sched_init();
     serial_write(sched_ready ? "[OK] Preemptive scheduler initialized.\n"

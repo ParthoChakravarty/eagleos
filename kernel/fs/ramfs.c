@@ -206,6 +206,42 @@ static int ramfs_mkdir(
     return ramfs_add_child(dir, name, VFS_TYPE_DIR, mode, out);
 }
 
+static int ramfs_link(struct vfs_node *dir, const char *name, struct vfs_node *target)
+{
+    if (dir == NULL || name == NULL || name[0] == '\0' || strlen(name) > VFS_NAME_MAX ||
+        target == NULL || dir->type != VFS_TYPE_DIR || target->type == VFS_TYPE_DIR) {
+        return -EINVAL;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return -EEXIST;
+    }
+
+    struct ramfs_entry *entry = (struct ramfs_entry *)kcalloc(1U, sizeof(struct ramfs_entry));
+    if (entry == NULL) { return -ENOMEM; }
+
+    strlcpy(entry->name, name, sizeof(entry->name));
+    entry->node = target;
+
+    uint64_t irq = spinlock_irq_save(&ramfs_lock);
+    struct ramfs_data *dir_data = (struct ramfs_data *)dir->fs_data;
+    if (find_entry_locked(dir_data, name) != NULL) {
+        spinlock_irq_restore(&ramfs_lock, irq);
+        kfree(entry);
+        return -EEXIST;
+    }
+
+    vfs_node_ref(target);
+    target->nlink++;
+    dir->size++;
+
+    struct ramfs_entry **tail = &dir_data->children;
+    while (*tail != NULL) { tail = &(*tail)->next; }
+    *tail = entry;
+
+    spinlock_irq_restore(&ramfs_lock, irq);
+    return 0;
+}
+
 static int ramfs_unlink(struct vfs_node *dir, const char *name)
 {
     if (dir == NULL || name == NULL) {
@@ -489,6 +525,7 @@ static const struct vfs_ops ramfs_ops = {
     .lookup = ramfs_lookup,
     .create = ramfs_create,
     .mkdir = ramfs_mkdir,
+    .link = ramfs_link,
     .unlink = ramfs_unlink,
     .rmdir = ramfs_rmdir,
     .readdir = ramfs_readdir,

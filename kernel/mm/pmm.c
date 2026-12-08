@@ -201,6 +201,86 @@ void *pmm_alloc_page(void)
     return page;
 }
 
+void *pmm_alloc_contiguous_low32(size_t page_count)
+{
+    if (!initialized || page_count == 0) {
+        return NULL;
+    }
+
+    uint64_t max_pages = (0x100000000ULL / PMM_PAGE_SIZE);
+    if (max_pages > ref_page_count) {
+        max_pages = ref_page_count;
+    }
+    if (page_count > (size_t)max_pages) {
+        return NULL;
+    }
+
+    uint64_t flags = spinlock_irq_save(&pmm_lock);
+
+    /* Find a contiguous run of free pages (refcount == 0) below 4 GiB. */
+    uint64_t run_start = 0;
+    size_t run_len = 0;
+    bool found = false;
+
+    for (uint64_t idx = 16ULL; idx < max_pages; idx++) {
+        if (page_refs[idx] == 0U) {
+            if (run_len == 0) {
+                run_start = idx;
+            }
+            run_len++;
+            if (run_len == page_count) {
+                found = true;
+                break;
+            }
+        } else {
+            run_len = 0;
+        }
+    }
+
+    if (!found) {
+        spinlock_irq_restore(&pmm_lock, flags);
+        return NULL;
+    }
+
+    uint64_t run_end = run_start + (uint64_t)page_count;
+
+    /* Mark all pages in the run allocated and unlink them from free_list. */
+    for (uint64_t idx = run_start; idx < run_end; idx++) {
+        page_refs[idx] = 1U;
+    }
+
+    struct free_page **pp = &free_list;
+    size_t removed = 0;
+    while (*pp != NULL && removed < page_count) {
+        uint64_t phys = (uint64_t)(uintptr_t)(*pp) - direct_map_offset;
+        uint64_t idx = phys / PMM_PAGE_SIZE;
+        if (idx >= run_start && idx < run_end) {
+            *pp = (*pp)->next;
+            removed++;
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+
+    available_pages -= (uint64_t)removed;
+    spinlock_irq_restore(&pmm_lock, flags);
+
+    void *virt = (void *)(uintptr_t)(direct_map_offset + run_start * PMM_PAGE_SIZE);
+    memset(virt, 0, page_count * PMM_PAGE_SIZE);
+    return virt;
+}
+
+void pmm_free_contiguous(void *base, size_t page_count)
+{
+    if (base == NULL || page_count == 0) {
+        return;
+    }
+    uint8_t *p = (uint8_t *)base;
+    for (size_t i = 0; i < page_count; i++) {
+        (void)pmm_free_page(p + i * PMM_PAGE_SIZE);
+    }
+}
+
 bool pmm_ref_phys(uint64_t physical_address)
 {
     if (!initialized || (physical_address & (PMM_PAGE_SIZE - 1ULL)) != 0) {

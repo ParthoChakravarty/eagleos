@@ -1,5 +1,7 @@
 #include "console_font.h"
 #include <eagleos/framebuffer.h>
+#include <eagleos/heap.h>
+#include <eagleos/string.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +11,8 @@
 #define FONT_HEIGHT 7
 
 struct framebuffer_state {
-    volatile uint32_t *pixels;
+    volatile uint32_t *vram;
+    uint32_t *backbuf;
     uint64_t width;
     uint64_t height;
     uint64_t pitch_pixels;
@@ -215,12 +218,81 @@ static void put_pixel(
         return;
     }
 
-    fb_state.pixels[
-        y * fb_state.pitch_pixels + x
-    ] = color;
+    uint64_t idx = y * fb_state.pitch_pixels + x;
+    if (fb_state.backbuf != NULL) {
+        fb_state.backbuf[idx] = color;
+    }
+    fb_state.vram[idx] = color;
 }
 
 /* Initialize the framebuffer using Limine's response. */
+
+static void blit_row_to_vram(uint64_t y, uint64_t x, uint64_t width)
+{
+    if (fb_state.backbuf == NULL || width == 0) {
+        return;
+    }
+
+    uint64_t offset = y * fb_state.pitch_pixels + x;
+    const uint32_t *src = &fb_state.backbuf[offset];
+    volatile uint32_t *dst = &fb_state.vram[offset];
+
+    uint64_t i = 0;
+    if ((((uintptr_t)dst & 7U) == 0) && (((uintptr_t)src & 7U) == 0)) {
+        const uint64_t *src64 = (const uint64_t *)src;
+        volatile uint64_t *dst64 = (volatile uint64_t *)dst;
+        uint64_t pairs = width / 2U;
+        for (uint64_t p = 0; p < pairs; p++) {
+            dst64[p] = src64[p];
+        }
+        i = pairs * 2U;
+    }
+
+    for (; i < width; i++) {
+        dst[i] = src[i];
+    }
+}
+
+static void blit_rect_to_vram(uint64_t x, uint64_t y, uint64_t width, uint64_t height)
+{
+    if (fb_state.backbuf == NULL || width == 0 || height == 0) {
+        return;
+    }
+    for (uint64_t row = 0; row < height; row++) {
+        blit_row_to_vram(y + row, x, width);
+    }
+}
+
+bool framebuffer_enable_backbuffer(void)
+{
+    if (!fb_state.initialized || fb_state.backbuf != NULL || !heap_is_initialized()) {
+        return fb_state.backbuf != NULL;
+    }
+
+    uint64_t total_pixels = fb_state.height * fb_state.pitch_pixels;
+    if (total_pixels > (32ULL * 1024ULL * 1024ULL) / sizeof(uint32_t)) {
+        return false;
+    }
+
+    uint32_t *buf = (uint32_t *)kmalloc((size_t)(total_pixels * sizeof(uint32_t)));
+    if (buf == NULL) {
+        return false;
+    }
+
+    /* One-time copy of early boot pixels from VRAM into cached RAM backbuffer. */
+    for (uint64_t i = 0; i < total_pixels; i++) {
+        buf[i] = fb_state.vram[i];
+    }
+
+    fb_state.backbuf = buf;
+    return true;
+}
+
+bool framebuffer_has_backbuffer(void)
+{
+    return fb_state.initialized && fb_state.backbuf != NULL;
+}
+
 bool framebuffer_init(struct limine_framebuffer *fb)
 {
     fb_state.initialized = false;
@@ -254,7 +326,8 @@ bool framebuffer_init(struct limine_framebuffer *fb)
         return false;
     }
 
-    fb_state.pixels = (volatile uint32_t *)fb->address;
+    fb_state.vram = (volatile uint32_t *)fb->address;
+    fb_state.backbuf = NULL;
     fb_state.width = fb->width;
     fb_state.height = fb->height;
     fb_state.pitch_pixels = fb->pitch / 4;
@@ -598,42 +671,47 @@ void framebuffer_scroll_region(
     if (width > fb_state.width - x) {
         width = fb_state.width - x;
     }
-
     if (height > fb_state.height - y) {
         height = fb_state.height - y;
     }
-
     if (width == 0 || height == 0) {
         return;
     }
 
     if (rows >= height) {
-        framebuffer_fill_rect(
-            x, y, width, height, background
-        );
+        framebuffer_fill_rect(x, y, width, height, background);
         return;
     }
 
-    for (uint64_t row = 0; row < height - rows; row++) {
+    uint64_t copy_rows = height - rows;
+    uint32_t bg_packed = pack_color(background);
+
+    if (fb_state.backbuf != NULL) {
+        size_t row_bytes = (size_t)(width * sizeof(uint32_t));
+        for (uint64_t row = 0; row < copy_rows; row++) {
+            uint32_t *dst = &fb_state.backbuf[(y + row) * fb_state.pitch_pixels + x];
+            const uint32_t *src = &fb_state.backbuf[(y + row + rows) * fb_state.pitch_pixels + x];
+            memmove(dst, src, row_bytes);
+        }
+        for (uint64_t row = copy_rows; row < height; row++) {
+            uint32_t *dst = &fb_state.backbuf[(y + row) * fb_state.pitch_pixels + x];
+            for (uint64_t col = 0; col < width; col++) {
+                dst[col] = bg_packed;
+            }
+        }
+        blit_rect_to_vram(x, y, width, height);
+        return;
+    }
+
+    for (uint64_t row = 0; row < copy_rows; row++) {
         for (uint64_t col = 0; col < width; col++) {
-            uint64_t destination =
-                (y + row) * fb_state.pitch_pixels + x + col;
-
-            uint64_t source =
-                (y + row + rows) * fb_state.pitch_pixels + x + col;
-
-            fb_state.pixels[destination] =
-                fb_state.pixels[source];
+            uint64_t destination = (y + row) * fb_state.pitch_pixels + x + col;
+            uint64_t source = (y + row + rows) * fb_state.pitch_pixels + x + col;
+            fb_state.vram[destination] = fb_state.vram[source];
         }
     }
 
-    framebuffer_fill_rect(
-        x,
-        y + height - rows,
-        width,
-        rows,
-        background
-    );
+    framebuffer_fill_rect(x, y + height - rows, width, rows, background);
 }
 
 static const uint8_t *lookup_aa_glyph(uint32_t codepoint)
@@ -677,22 +755,26 @@ void framebuffer_draw_glyph_aa(
     uint32_t bg_packed = pack_color(bg_rgb);
 
     for (uint32_t row = 0; row < CONSOLE_FONT_HEIGHT; row++) {
-        volatile uint32_t *dst =
-            &fb_state.pixels[(y + row) * fb_state.pitch_pixels + x];
+        uint64_t row_off = (y + row) * fb_state.pitch_pixels + x;
+        uint32_t *bb = (fb_state.backbuf != NULL) ? &fb_state.backbuf[row_off] : NULL;
+        volatile uint32_t *vram = &fb_state.vram[row_off];
         const uint8_t *src = &alpha[row * CONSOLE_FONT_WIDTH];
         for (uint32_t col = 0; col < CONSOLE_FONT_WIDTH; col++) {
             uint32_t a = src[col];
+            uint32_t px;
             if (a == 0U) {
-                dst[col] = bg_packed;
+                px = bg_packed;
             } else if (a == 255U) {
-                dst[col] = fg_packed;
+                px = fg_packed;
             } else {
                 uint32_t inv = 255U - a;
                 uint32_t r = (fg_r * a + bg_r * inv + 127U) / 255U;
                 uint32_t g = (fg_g * a + bg_g * inv + 127U) / 255U;
                 uint32_t b = (fg_b * a + bg_b * inv + 127U) / 255U;
-                dst[col] = pack_color((r << 16) | (g << 8) | b);
+                px = pack_color((r << 16) | (g << 8) | b);
             }
+            if (bb != NULL) { bb[col] = px; }
+            vram[col] = px;
         }
     }
 }

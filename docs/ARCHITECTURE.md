@@ -1,17 +1,12 @@
-# EagleOS Architecture (v0.6.0)
+# EagleOS Architecture (v0.7.0)
 
-## Process Lifecycle & Copy-on-Write Memory
+## Storage Stack (`PCI -> VirtIO-blk -> blkdev -> ext2 -> VFS`)
 
-- **PMM Reference Counting (`kernel/mm/pmm.c`):** Tracks a 16-bit reference count per physical page (`0` = free, `1..65534` = shared owners, `0xFFFF` = reserved/metadata), providing O(1) allocation, double-free rejection, and shared CoW ownership.
-- **CoW `fork()` (`kernel/mm/vmm.c`, `kernel/sched/sched.c`, `kernel/core/exception.c`):**
-  1. `vmm_clone_address_space_cow()` shares all present lower-half user pages between parent and child, marking writable pages read-only with software bit `VMM_FLAG_COW` (`1 << 9`) and incrementing PMM refcounts.
-  2. When either process writes to a CoW page, the CPU raises a Ring 3 write `#PF` (`err & 7 == 7`). `exception_handler()` invokes `vmm_handle_cow_fault()`—which either promotes the page in-place if `refcount == 1` or copies it to a fresh physical frame—and `exceptions.S` returns via `iretq` to transparently retry the instruction.
-  3. Kernel writes into user buffers (e.g., `sys_read`) trigger `vmm_handle_cow_fault()` inside `vmm_check_user_range()` so CoW pages never cause spurious `-EFAULT`.
-- **`execve()` & User Memory:** `process_execve()` replaces the active address space in place and jumps directly into Ring 3 via `enter_usermode()`. `process_brk()` and `process_mmap()`/`process_munmap()` provide dynamic user memory (`libc/malloc.c`).
-- **FPU/SSE State:** `fpu_enable_hw()` enables `OSFXSR` + `OSXMMEXCPT` at boot; `sched.c` saves/restores 512-byte 16-byte-aligned `FXSAVE`/`FXRSTOR` state on user context switches while keeping `kernel.elf` strictly free of SSE/x87 instructions.
+- **PCI (`kernel/drivers/pci.c`):** Enumerates buses `0..255` via Configuration Mechanism #1 (`0xCF8`/`0xCFC`), records BARs/classes/IRQs, and enables PCI Bus Mastering + I/O/Memory decoding.
+- **VirtIO-blk (`kernel/drivers/virtio_blk.c`):** Drives VirtIO PCI `0x1AF4:0x1001` via BAR0 I/O registers using physically contiguous low-32 DMA virtqueues and a 4 KiB DMA bounce buffer (`pmm_alloc_contiguous_low32()`), exposing `/dev/vda` through `kernel/drivers/blkdev.c`.
+- **VFS Mount Table (`kernel/fs/vfs.c`):** Supports up to 8 concurrent mounts resolved via longest-prefix matching (`/` RAMFS, `/dev` devfs, `/mnt` ext2), enforces `-EXDEV` on cross-mount `vfs_link()`, and blocks `rmdir` on active mountpoints (`-EBUSY`).
+- **Read/Write `ext2` (`kernel/fs/ext2.c`):** Supports 1/2/4 KiB blocks, dynamic revision inodes, direct + single + double indirect block pointers, block/inode bitmap allocation and freeing, directory entry splitting/coalescing, inode caching for consistent hardlinks & deferred unlink, and clean metadata writeback verified by `e2fsck -fn`.
 
-## IPC, Signals, & UTF-8 Anti-Aliased Terminal
+## Bare-Metal Framebuffer Acceleration
 
-- **Pipes (`kernel/ipc/pipe.c`):** 4 KiB circular ring buffer exposed as two `VFS_TYPE_PIPE` vnodes; closing all writers yields EOF (`0`), closing all readers yields `-EPIPE` + `SIGPIPE`.
-- **Signals & TTY (`kernel/core/console.c`, `kernel/sched/sched.c`):** Supports `SIGINT`, `SIGTERM`, `SIGKILL`, `SIGPIPE`, `SIGCHLD`, `TCGETS`/`TCSETS`, `TIOCGPGRP`/`TIOCSPGRP`, and `TIOCGWINSZ`. Pressing `Ctrl+C` while `EAGLEOS_ISIG` is set immediately sends `SIGINT` to the foreground PID.
-- **Console Rendering:** Full-screen `#0D1117` dark-slate ANSI/SGR terminal decoding UTF-8 codepoints and alpha-blending an 8-bit `9x18` monospace glyph atlas (`scripts/gen_font.py` auto-detects Fira Code on Fedora).
+- `framebuffer_enable_backbuffer()` allocates a cached RAM shadow buffer once `heap_init()` is online. All glyph draws and `memmove()` scroll operations execute in system RAM and flush forward to VRAM with 64-bit stores—completely eliminating uncached MMIO VRAM reads on real laptop GPUs.

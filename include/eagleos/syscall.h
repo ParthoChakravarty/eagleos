@@ -35,6 +35,7 @@
 #define SYS_SIGACTION 28ULL
 #define SYS_IOCTL     29ULL
 #define SYS_GETPPID   30ULL
+#define SYS_LINK      31ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -47,6 +48,8 @@
 #define SYSCTL_SELFTEST 8U
 #define SYSCTL_VERSION  9U
 #define SYSCTL_ALLOC    10U
+#define SYSCTL_PCIINFO  11U
+#define SYSCTL_MOUNTS   12U
 
 /* Standard POSIX signals */
 #define SIGHUP   1

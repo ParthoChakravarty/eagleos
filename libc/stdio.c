@@ -65,6 +65,9 @@ const char *strerror_code(int err)
         case EFBIG:        return "File too large";
         case ENAMETOOLONG: return "Filename too long";
         case EMFILE:       return "Too many open files";
+        case EXDEV:        return "Invalid cross-device link";
+        case EPERM:        return "Operation not permitted";
+        case ENOSPC:       return "No space left on device";
         case ENOSYS:       return "Function not implemented";
         default:           return "Operation failed";
     }

@@ -20,6 +20,7 @@ int64_t sys_lseek(int fd, int64_t offset, int whence);
 int sys_stat(const char *path, struct eagleos_stat *out);
 int sys_readdir(const char *path, size_t index, struct eagleos_dirent *out);
 int sys_mkdir(const char *path, uint32_t mode);
+int sys_link(const char *oldpath, const char *newpath);
 int sys_unlink(const char *path);
 int sys_rmdir(const char *path);
 int64_t sys_getcwd(char *buf, size_t size);

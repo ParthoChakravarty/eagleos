@@ -4,6 +4,7 @@ HOSTCC     ?= cc
 QEMU       ?= qemu-system-x86_64
 TAR        ?= tar
 PYTHON3    ?= python3
+MKFS_EXT2  ?= $(shell command -v mkfs.ext2 || echo /usr/sbin/mkfs.ext2)
 FONT_TTF   ?=
 BUILD_TYPE ?= debug
 
@@ -13,6 +14,7 @@ USER_BUILD     := $(BUILD)/userland
 USER_LIB       := $(USER_BUILD)/libeagle.a
 INITRAMFS_ROOT := $(BUILD)/initramfs-root
 INITRAMFS      := $(BUILD)/initramfs.tar
+DISK_IMG       := $(BUILD)/disk.img
 ESP            := $(BUILD)/esp
 ISO_ROOT       := $(BUILD)/iso-root
 ISO            := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c).iso
@@ -22,12 +24,15 @@ OVMF_CODE ?= $(shell for p in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/
 SOURCES := \
     kernel/main.c \
     kernel/drivers/acpi.c \
+    kernel/drivers/blkdev.c \
     kernel/drivers/framebuffer.c \
     kernel/drivers/ioapic.c \
     kernel/drivers/keyboard.c \
     kernel/drivers/lapic.c \
+    kernel/drivers/pci.c \
     kernel/drivers/pic.c \
     kernel/drivers/serial.c \
+    kernel/drivers/virtio_blk.c \
     kernel/core/console.c \
     kernel/core/elf.c \
     kernel/core/exception.c \
@@ -36,6 +41,8 @@ SOURCES := \
     kernel/core/shell.c \
     kernel/core/spinlock.c \
     kernel/core/string.c \
+    kernel/fs/devfs.c \
+    kernel/fs/ext2.c \
     kernel/fs/ramfs.c \
     kernel/fs/tarfs.c \
     kernel/fs/vfs.c \
@@ -82,6 +89,7 @@ USER_BINS := \
     $(USER_BUILD)/bin/uname \
     $(USER_BUILD)/bin/grep \
     $(USER_BUILD)/bin/wc \
+    $(USER_BUILD)/bin/ln \
     $(USER_BUILD)/bin/sleep \
     $(USER_BUILD)/bin/forktest \
     $(USER_BUILD)/bin/faulttest
@@ -117,7 +125,6 @@ LDFLAGS := \
 
 USER_CPPFLAGS := -Iinclude -Ilibc/include
 
-# Ring 3 userland runs with hardware SSE/FPU context switching (FXSAVE/FXRSTOR).
 USER_CFLAGS := \
     -std=gnu11 $(OPT_FLAGS) -Wall -Wextra -Wshadow -Wconversion \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-stack-check \
@@ -134,17 +141,20 @@ USER_LDFLAGS := \
     -Wl,-m,elf_x86_64 \
     -Wl,-T,userland/user.ld
 
-.PHONY: all kernel userland initramfs image iso run run-iso run-bios font check clean help
+QEMU_DISK_ARGS := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
+
+.PHONY: all kernel userland initramfs disk image iso run run-iso run-bios font check clean help
 
 all: image
 
 help:
-	@echo "Targets: all image kernel userland initramfs iso run run-iso run-bios font check clean"
+	@echo "Targets: all image kernel userland initramfs disk iso run run-iso run-bios font check clean"
 	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release | FONT_TTF=/path/to/FiraCode.ttf"
 	@echo "  font      Regenerate anti-aliased console_font.h (auto-detects Fira Code on Fedora)"
+	@echo "  disk      Create a persistent 16 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
-	@echo "  run       Boot UEFI image in QEMU using an OVMF firmware file"
+	@echo "  run       Boot UEFI image in QEMU with persistent VirtIO-blk ext2 disk"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -152,6 +162,7 @@ font:
 kernel: $(KERNEL)
 userland: $(USER_BINS)
 initramfs: $(INITRAMFS)
+disk: $(DISK_IMG)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -193,12 +204,20 @@ $(USER_BUILD)/bin/%: $(USER_BUILD)/userland/coreutils/%.o $(USER_LIB) userland/u
 
 $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/bin
+	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt
 	cp -a initramfs/. $(INITRAMFS_ROOT)/
 	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
 	chmod 0755 $(INITRAMFS_ROOT)/bin/*
 	$(TAR) --format=ustar -cf $@ -C $(INITRAMFS_ROOT) .
 	@echo "USTAR initramfs ready: $@"
+
+$(DISK_IMG): | $(BUILD)
+	@mkdir -p $(BUILD)/disk-seed
+	@printf "Hello from persistent ext2 storage on /dev/vda!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	truncate -s 16M $@
+	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
+	@rm -rf $(BUILD)/disk-seed
+	@echo "Persistent 16 MiB ext2 disk image created: $@"
 
 image: $(KERNEL) $(INITRAMFS)
 	rm -rf $(ESP)
@@ -231,20 +250,21 @@ iso: $(KERNEL) $(INITRAMFS) $(BUILD)/limine
 	$(BUILD)/limine bios-install $(ISO)
 	@echo "Bootable hybrid ISO created: $(ISO)"
 
-run: image
+run: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
+	    $(QEMU_DISK_ARGS) \
 	    -serial stdio -monitor none
 
-run-iso: iso
+run-iso: iso $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
-	    -cdrom $(ISO) -boot d -serial stdio -monitor none
+	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
 
-run-bios: iso
+run-bios: iso $(DISK_IMG)
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -cdrom $(ISO) \
-	    -boot d -serial stdio -monitor none
+	    -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
 
 check: $(KERNEL) $(USER_BINS)
 	@echo "Checking kernel ELF (must have zero unresolved symbols and zero SSE/x87)..."

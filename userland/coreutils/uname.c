@@ -46,7 +46,7 @@ int main(int argc, char **argv, char **envp)
     bool sp = false;
     if (show_s) { print("EagleOS"); sp = true; }
     if (show_n) { if (sp) { putc_fd(1, ' '); } print(host); sp = true; }
-    if (show_r) { if (sp) { putc_fd(1, ' '); } print("0.6.0"); sp = true; }
+    if (show_r) { if (sp) { putc_fd(1, ' '); } print("0.7.0"); sp = true; }
     if (show_m) { if (sp) { putc_fd(1, ' '); } print("x86_64"); }
     putc_fd(1, '\n');
     return 0;

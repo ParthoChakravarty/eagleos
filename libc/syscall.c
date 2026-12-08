@@ -103,6 +103,10 @@ int sys_mkdir(const char *path, uint32_t mode)
     return (int)syscall2(SYS_MKDIR, (uint64_t)(uintptr_t)path, (uint64_t)mode);
 }
 
+int sys_link(const char *oldpath, const char *newpath)
+{
+    return (int)syscall2(SYS_LINK, (uint64_t)(uintptr_t)oldpath, (uint64_t)(uintptr_t)newpath);
+}
 int sys_unlink(const char *path) { return (int)syscall1(SYS_UNLINK, (uint64_t)(uintptr_t)path); }
 int sys_rmdir(const char *path)  { return (int)syscall1(SYS_RMDIR, (uint64_t)(uintptr_t)path); }
 

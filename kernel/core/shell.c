@@ -1,5 +1,8 @@
 #include <eagleos/shell.h>
 #include <eagleos/acpi.h>
+#include <eagleos/blkdev.h>
+#include <eagleos/framebuffer.h>
+#include <eagleos/pci.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
 #include <eagleos/heap.h>
@@ -23,7 +26,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.6.0"
+#define VERSION_STRING "0.7.0"
 
 static void write_u64(uint64_t value)
 {
@@ -132,6 +135,7 @@ static void diag_memory(void)
     uint64_t free = pmm_free_pages();
     uint64_t used = total - free;
 
+    console_write("Framebuffer:    "); console_write(framebuffer_has_backbuffer() ? "RAM shadow backbuffer (0 VRAM reads)\n" : "direct VRAM\n");
     console_write("PMM page size:  "); write_u64(PMM_PAGE_SIZE);
     console_write(" bytes (O(1) refcounts)\nUsable RAM:     "); write_mib_pages(total);
     console_write("\nCurrently free: "); write_mib_pages(free);
@@ -238,6 +242,69 @@ static void diag_apic(void)
                 console_write("-"); write_u64(gsi_base + pins - 1U); console_write(")\n");
             }
         }
+    }
+}
+
+static void write_hex_pad(uint64_t value, int digits)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = digits - 1; i >= 0; i--) {
+        console_putc(hex[(value >> (i * 4)) & 0xFU]);
+    }
+}
+
+static void diag_pci(void)
+{
+    size_t count = pci_device_count();
+    console_write("PCI bus scan: "); write_u64(count); console_write(" device(s)\n");
+    console_write("BDF       VENDOR:DEV  CLASS  DESCRIPTION\n");
+    for (size_t i = 0; i < count; i++) {
+        const struct pci_device *d = pci_get_device(i);
+        if (d == NULL) { continue; }
+        write_hex_pad(d->bus, 2); console_putc(':');
+        write_hex_pad(d->slot, 2); console_putc('.');
+        write_hex_pad(d->func, 1); console_write("  ");
+        write_hex_pad(d->vendor_id, 4); console_putc(':');
+        write_hex_pad(d->device_id, 4); console_write("   ");
+        write_hex_pad(d->class_code, 2); console_putc(':');
+        write_hex_pad(d->subclass, 2); console_write("  ");
+        console_write(pci_class_name(d->class_code, d->subclass));
+        if (d->vendor_id == 0x1AF4U && d->device_id == 0x1001U) {
+            console_write(" (VirtIO-blk)");
+        }
+        console_putc('\n');
+    }
+
+    size_t bcount = blkdev_count();
+    if (bcount > 0U) {
+        console_write("\nBlock devices:\n");
+        for (size_t i = 0; i < bcount; i++) {
+            struct blkdev *b = blkdev_get(i);
+            if (b == NULL) { continue; }
+            console_write("  /dev/"); console_write(b->name);
+            console_write(": "); write_u64((b->sector_count * b->sector_size) / (1024ULL * 1024ULL));
+            console_write(" MiB ("); write_u64(b->sector_count); console_write(" sectors)\n");
+        }
+    }
+}
+
+static void diag_mounts(void)
+{
+    size_t count = vfs_mount_count();
+    console_write("MOUNTPOINT       TYPE     DEVICE\n");
+    for (size_t i = 0; i < count; i++) {
+        struct vfs_mount_info info;
+        if (!vfs_get_mount_info(i, &info)) { continue; }
+        console_write(info.path);
+        size_t plen = strlen(info.path);
+        size_t pad = (plen < 17U) ? (17U - plen) : 1U;
+        while (pad-- > 0U) { console_putc(' '); }
+        console_write(info.fs_type);
+        size_t tlen = strlen(info.fs_type);
+        size_t tpad = (tlen < 9U) ? (9U - tlen) : 1U;
+        while (tpad-- > 0U) { console_putc(' '); }
+        console_write(info.device);
+        console_putc('\n');
     }
 }
 
@@ -483,8 +550,48 @@ static void diag_selftest(void)
     console_write(pipe_ok ? "  [PASS] Kernel IPC pipe read/write/EOF\n"
                           : "  [FAIL] Kernel IPC pipe read/write/EOF\n");
 
+    /* 9. /dev + POSIX hardlink test */
+    bool dev_link_ok = false;
+    {
+        struct vfs_fd_table *fds = vfs_kernel_fd_table();
+        int nfd = vfs_open(fds, "/", "/dev/null", VFS_O_RDWR, 0);
+        int zfd = vfs_open(fds, "/", "/dev/zero", VFS_O_RDONLY, 0);
+        bool dev_ok = false;
+        if (nfd >= 0 && zfd >= 0) {
+            uint8_t zbuf[8];
+            memset(zbuf, 0xFF, sizeof(zbuf));
+            int64_t nw = vfs_write(fds, nfd, "discard", 7U);
+            int64_t nr = vfs_read(fds, nfd, zbuf, 4U);
+            int64_t zr = vfs_read(fds, zfd, zbuf, 8U);
+            dev_ok = (nw == 7) && (nr == 0) && (zr == 8) && (zbuf[0] == 0U && zbuf[7] == 0U);
+        }
+        if (nfd >= 0) { (void)vfs_close(fds, nfd); }
+        if (zfd >= 0) { (void)vfs_close(fds, zfd); }
+
+        bool ln_ok = false;
+        int f1 = vfs_open(fds, "/", "/.hl_a", VFS_O_RDWR | VFS_O_CREAT | VFS_O_TRUNC, 0644U);
+        if (f1 >= 0) {
+            (void)vfs_write(fds, f1, "HARDLINK", 8U);
+            (void)vfs_close(fds, f1);
+            int lrc = vfs_link("/", "/.hl_a", "/.hl_b");
+            struct vfs_stat s1, s2;
+            bool matched = (lrc == 0) &&
+                           (vfs_stat("/", "/.hl_a", &s1) == 0) &&
+                           (vfs_stat("/", "/.hl_b", &s2) == 0) &&
+                           (s1.st_ino == s2.st_ino) && (s1.st_nlink == 2U);
+            (void)vfs_unlink("/", "/.hl_a");
+            struct vfs_stat s3;
+            bool survived = matched && (vfs_stat("/", "/.hl_b", &s3) == 0) && (s3.st_nlink == 1U);
+            (void)vfs_unlink("/", "/.hl_b");
+            ln_ok = survived;
+        }
+        dev_link_ok = dev_ok && ln_ok;
+    }
+    console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
+                              : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
+
     console_write("Self-test summary: ");
-    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok)
+    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok)
                       ? "ALL PASSED\n" : "FAILED\n");
 }
 
@@ -522,6 +629,8 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_SELFTEST: diag_selftest(); return 0;
         case SYSCTL_VERSION:  diag_version(); return 0;
         case SYSCTL_ALLOC:    diag_alloc(); return 0;
+        case SYSCTL_PCIINFO:  diag_pci(); return 0;
+        case SYSCTL_MOUNTS:   diag_mounts(); return 0;
         default:              return -EINVAL;
     }
 }

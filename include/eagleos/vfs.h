@@ -7,9 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VFS_NAME_MAX 63U
-#define VFS_PATH_MAX 256U
-#define VFS_MAX_FDS  32U
+#define VFS_NAME_MAX   63U
+#define VFS_PATH_MAX   256U
+#define VFS_MAX_FDS    32U
+#define VFS_MAX_MOUNTS 8U
 
 /* POSIX open(2) flags */
 #define VFS_O_RDONLY  0x0000U
@@ -51,6 +52,12 @@ struct vfs_dirent {
     char name[VFS_NAME_MAX + 1U];
 };
 
+struct vfs_mount_info {
+    char path[VFS_PATH_MAX];
+    char fs_type[16];
+    char device[32];
+};
+
 struct vfs_ops {
     int64_t (*read)(struct vfs_node *node, uint64_t offset, void *buf, size_t count);
     int64_t (*write)(struct vfs_node *node, uint64_t offset, const void *buf, size_t count);
@@ -58,6 +65,7 @@ struct vfs_ops {
     int (*lookup)(struct vfs_node *dir, const char *name, struct vfs_node **out);
     int (*create)(struct vfs_node *dir, const char *name, uint32_t mode, struct vfs_node **out);
     int (*mkdir)(struct vfs_node *dir, const char *name, uint32_t mode, struct vfs_node **out);
+    int (*link)(struct vfs_node *dir, const char *name, struct vfs_node *target);
     int (*unlink)(struct vfs_node *dir, const char *name);
     int (*rmdir)(struct vfs_node *dir, const char *name);
     int (*readdir)(struct vfs_node *dir, size_t index, struct vfs_dirent *out);
@@ -95,6 +103,10 @@ bool vfs_is_initialized(void);
 struct vfs_node *vfs_root(void);
 struct vfs_fd_table *vfs_kernel_fd_table(void);
 
+int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, const char *device);
+size_t vfs_mount_count(void);
+bool vfs_get_mount_info(size_t index, struct vfs_mount_info *out);
+
 void vfs_node_ref(struct vfs_node *node);
 void vfs_node_unref(struct vfs_node *node);
 
@@ -122,6 +134,7 @@ int vfs_dup2(struct vfs_fd_table *table, int oldfd, int newfd);
 
 int vfs_stat(const char *cwd, const char *path, struct vfs_stat *out);
 int vfs_mkdir(const char *cwd, const char *path, uint32_t mode);
+int vfs_link(const char *cwd, const char *oldpath, const char *newpath);
 int vfs_unlink(const char *cwd, const char *path);
 int vfs_rmdir(const char *cwd, const char *path);
 int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dirent *out);

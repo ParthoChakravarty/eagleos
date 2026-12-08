@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "mount", "alloc",
     "selftest", "kill", "reboot", "halt", "exit",
     NULL
 };
@@ -422,13 +422,13 @@ static bool is_builtin_name(const char *cmd)
 
 static void cmd_help(void)
 {
-    println("\x1b[1;36mEagleOS v0.6.0 Ring 3 Shell (/bin/sh)\x1b[0m");
+    println("\x1b[1;36mEagleOS v0.7.0 Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
-    println("  hello, ls [-la], cat [FILE...], uname [-a], grep [-inv c] PAT");
-    println("  wc [-lwc] [FILE], sleep MS, forktest, faulttest [null|div0|kread|badptr]");
+    println("  hello, ls [-la1], cat [FILE...], uname [-a], grep [-inv c] PAT");
+    println("  wc [-lwc] [FILE], ln TARGET LINK, sleep MS, forktest, faulttest");
     println("Shell built-ins:");
     println("  pwd, cd, mkdir, touch, write, rm, rmdir, stat, echo, kill PID [SIG]");
-    println("  ps, uptime, mem, heap, apic, cpu, alloc, selftest, clear, version, exit, reboot, halt");
+    println("  ps, uptime, mem, heap, apic, cpu, pci, mount, alloc, selftest, clear, exit, reboot, halt");
     println("Operators: cmd1 && cmd2, cmd1 || cmd2, cmd1 ; cmd2, cmd1 | cmd2, >, >>, <, quotes");
     println("Keys:      Left/Right/Home/End/Delete, Up/Down history, Tab complete, Ctrl+C (SIGINT)");
 }
@@ -439,7 +439,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
     if (strcmp(cmd, "about") == 0) {
-        println("EagleOS v0.6.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("EagleOS v0.7.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
         println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
         return 0;
     }
@@ -511,7 +511,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
         if (rc < 0) { print_err("stat", argv[1], rc); return 1; }
         print("Path:  "); println(argv[1]);
         print("Inode: "); print_u64(st.st_ino); println("");
-        print("Type:  "); println(st.st_type == EAGLEOS_TYPE_DIR ? "directory" : "regular file");
+        print("Type:  "); println(st.st_type == EAGLEOS_TYPE_DIR ? "directory" : (st.st_type == EAGLEOS_TYPE_CHARDEV ? "char device" : "regular file"));
         print("Mode:  "); print_octal_mode(st.st_mode); println("");
         print("Links: "); print_u64(st.st_nlink); println("");
         print("Size:  "); print_u64(st.st_size);
@@ -541,6 +541,8 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "heap") == 0)     { (void)sys_sysctl(SYSCTL_HEAPINFO); return 0; }
     if (strcmp(cmd, "apic") == 0)     { (void)sys_sysctl(SYSCTL_APICINFO); return 0; }
     if (strcmp(cmd, "cpu") == 0)      { (void)sys_sysctl(SYSCTL_CPUINFO); return 0; }
+    if (strcmp(cmd, "pci") == 0 || strcmp(cmd, "lspci") == 0) { (void)sys_sysctl(SYSCTL_PCIINFO); return 0; }
+    if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
     if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
     if (strcmp(cmd, "reboot") == 0)   { (void)sys_sysctl(SYSCTL_REBOOT); return 0; }

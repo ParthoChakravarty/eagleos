@@ -6,6 +6,8 @@
 #include <limine.h>
 
 bool framebuffer_init(struct limine_framebuffer *fb);
+bool framebuffer_enable_backbuffer(void);
+bool framebuffer_has_backbuffer(void);
 
 void framebuffer_clear(uint32_t rgb);
 

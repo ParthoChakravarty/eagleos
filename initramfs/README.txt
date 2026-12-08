@@ -1,16 +1,15 @@
-EagleOS v0.6.0 — Unix Process & Terminal Model
-==============================================
+EagleOS v0.7.0 — Persistent Storage & Hardware Acceleration
+===========================================================
 Key features active right now:
-  • PID 1 /bin/init supervising Ring 3 /bin/sh
-  • fork() with Copy-on-Write (CoW) paging + execve()
-  • pipe() IPC, brk()/malloc(), anonymous mmap()/munmap()
-  • FPU/SSE context switching (FXSAVE/FXRSTOR)
-  • POSIX signals (SIGINT via Ctrl+C, SIGTERM, SIGKILL, SIGPIPE)
-  • Full-screen dark-slate UTF-8 anti-aliased ANSI terminal
-  • Shell operators: ; && || | > >> < and quoted arguments
+  • PCI bus enumeration (pci / lspci) + VirtIO-blk block driver (/dev/vda)
+  • VFS mount table: / (ramfs), /dev (devfs: tty, null, zero), /mnt (ext2)
+  • Full read/write ext2 filesystem with POSIX hardlinks (/bin/ln)
+  • RAM shadow framebuffer backbuffer (zero slow VRAM reads when scrolling)
+  • Fixed piped ls (-1 auto-mode) and child SIGINT Ctrl+C delivery
 
-Try:
-  forktest
-  ls /bin | wc -l
-  cat /etc/os-release | grep -n Eagle
-  echo "Hello EagleOS → UTF-8 ✓" > /tmp_msg.txt && cat /tmp_msg.txt && rm /tmp_msg.txt
+Try persistent storage across reboots:
+  echo "Persisted on ext2!" > /mnt/note.txt
+  ln /mnt/note.txt /mnt/note_hardlink.txt
+  stat /mnt/note.txt
+  reboot
+  (after reboot: cat /mnt/note_hardlink.txt)
