@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.9.0-9.1A mlibc ABI self-tests...");
+    println("Running EagleOS v0.9.0-9.1B mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -309,6 +309,149 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] SYS_RENAME");
     if (!ren_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.9.0-9.1A mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 9. Native kernel *at() syscalls, mount-crossing, & open-dirfd across rename */
+    bool at_ok = false;
+    {
+        bool ok = true;
+        int root_fd = sys_openat(EAGLEOS_AT_FDCWD, "/", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
+        if (root_fd < 0) { ok = false; }
+
+        if (ok && has_mnt) {
+            /* Downward mount crossing via openat(root_fd, "mnt/welcome_ext2.txt") */
+            int wf = sys_openat(root_fd, "mnt/welcome_ext2.txt", EAGLEOS_O_RDONLY, 0);
+            ok = (wf >= 0);
+            if (wf >= 0) { (void)sys_close(wf); }
+
+            /* Open /mnt via openat & test fstatat + AT_EMPTY_PATH + upward mount crossing ".." */
+            int mnt_fd = sys_openat(root_fd, "mnt", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
+            if (mnt_fd >= 0) {
+                struct eagleos_stat st1, st2;
+                ok = ok && (sys_fstatat(mnt_fd, "welcome_ext2.txt", &st1, 0U) == 0) &&
+                     (st1.st_type == EAGLEOS_TYPE_FILE) &&
+                     (sys_fstatat(mnt_fd, "", &st2, EAGLEOS_AT_EMPTY_PATH) == 0) &&
+                     (st2.st_type == EAGLEOS_TYPE_DIR);
+
+                int hf = sys_openat(mnt_fd, "../etc/hostname", EAGLEOS_O_RDONLY, 0);
+                if (hf >= 0) {
+                    char hbuf[16];
+                    memset(hbuf, 0, sizeof(hbuf));
+                    int64_t hn = sys_read(hf, hbuf, sizeof(hbuf) - 1U);
+                    (void)sys_close(hf);
+                    ok = ok && (hn >= 7) && (strncmp(hbuf, "eagleos", 7U) == 0);
+                } else {
+                    ok = false;
+                }
+                (void)sys_close(mnt_fd);
+            } else {
+                ok = false;
+            }
+        }
+
+        /* Open directory FD survives parent rename (true vnode-relative *at()) */
+        if (ok) {
+            (void)sys_unlink("/.at_d1/f.txt");
+            (void)sys_unlink("/.at_d2/f.txt");
+            (void)sys_unlink("/.at_d2/g.txt");
+            (void)sys_rmdir("/.at_d1");
+            (void)sys_rmdir("/.at_d2");
+
+            ok = (sys_mkdirat(root_fd, ".at_d1", 0755U) == 0);
+            int dfd2 = ok ? sys_openat(root_fd, ".at_d1", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0) : -1;
+            if (dfd2 >= 0) {
+                int cf = sys_openat(dfd2, "f.txt", EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+                if (cf >= 0) {
+                    (void)sys_write(cf, "ATOK", 4U);
+                    (void)sys_close(cf);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_renameat(root_fd, ".at_d1", root_fd, ".at_d2") == 0);
+                struct eagleos_stat st;
+                ok = ok && (sys_fstatat(dfd2, "f.txt", &st, 0U) == 0) && (st.st_size == 4U);
+                ok = ok && (sys_faccessat(dfd2, "f.txt", EAGLEOS_F_OK, 0U) == 0);
+                ok = ok && (sys_renameat(dfd2, "f.txt", dfd2, "g.txt") == 0);
+                ok = ok && (sys_unlinkat(dfd2, "g.txt", 0U) == 0);
+                (void)sys_close(dfd2);
+                ok = ok && (sys_unlinkat(root_fd, ".at_d2", EAGLEOS_AT_REMOVEDIR) == 0);
+            } else {
+                ok = false;
+            }
+        }
+        if (root_fd >= 0) { (void)sys_close(root_fd); }
+        at_ok = ok;
+    }
+    println(at_ok ? "  [PASS] Native kernel *at() (mount-crossing & open-dirfd across rename)"
+                  : "  [FAIL] Native kernel *at()");
+    if (!at_ok) { failures++; }
+
+    /* 10. Real kernel SYS_SIGPROCMASK (deferred delivery & uncatchable SIGKILL) */
+    bool mask_ok = false;
+    {
+        int mpid = sys_fork();
+        if (mpid == 0) {
+            uint64_t term_bit = (1ULL << (uint32_t)(SIGTERM - 1));
+            uint64_t kill_bit = (1ULL << (uint32_t)(SIGKILL - 1));
+            uint64_t req = term_bit | kill_bit;
+            uint64_t prev = 0xDEADBEEFULL;
+            if (sys_sigprocmask(EAGLEOS_SIG_BLOCK, &req, &prev) != 0) { sys_exit(10); }
+            /* Verify SIGKILL was stripped and SIGTERM is masked */
+            uint64_t cur_mask = 0;
+            if (sys_sigprocmask(EAGLEOS_SIG_SETMASK, NULL, &cur_mask) != 0) { sys_exit(11); }
+            if ((cur_mask & term_bit) == 0ULL || (cur_mask & kill_bit) != 0ULL) { sys_exit(12); }
+
+            /* Send SIGTERM to self while blocked — must survive sleep! */
+            if (sys_kill(sys_getpid(), SIGTERM) != 0) { sys_exit(13); }
+            (void)sys_sleep_ms(20ULL);
+
+            /* Unblocking SIGTERM must immediately deliver the pending signal (exit 128+15=143). */
+            (void)sys_sigprocmask(EAGLEOS_SIG_UNBLOCK, &term_bit, NULL);
+            sys_exit(14);
+        } else if (mpid > 0) {
+            int mst = -1;
+            (void)sys_waitpid(mpid, &mst);
+            mask_ok = (mst == 128 + SIGTERM);
+        }
+    }
+    println(mask_ok ? "  [PASS] SYS_SIGPROCMASK (masked deferral, unblock delivery, SIGKILL immune)"
+                    : "  [FAIL] SYS_SIGPROCMASK");
+    if (!mask_ok) { failures++; }
+
+    /* 11. Process groups & job control (SYS_SETPGID, SYS_GETPGID, kill(-pgid)) */
+    bool pgid_ok = false;
+    {
+        int pg_pipe[2] = { -1, -1 };
+        if (sys_pipe(pg_pipe) == 0) {
+            int gpid = sys_fork();
+            if (gpid == 0) {
+                (void)sys_close(pg_pipe[0]);
+                int me = sys_getpid();
+                if (sys_setpgid(0, 0) != 0 || sys_getpgid(0) != me) { sys_exit(20); }
+                /* Signal parent that pgid is established, then wait to be group-killed. */
+                (void)sys_write(pg_pipe[1], "R", 1U);
+                (void)sys_close(pg_pipe[1]);
+                for (;;) { (void)sys_sleep_ms(500ULL); }
+            } else if (gpid > 0) {
+                (void)sys_close(pg_pipe[1]);
+                char ready = 0;
+                int64_t rn = sys_read(pg_pipe[0], &ready, 1U);
+                (void)sys_close(pg_pipe[0]);
+                int got_pg = sys_getpgid(gpid);
+                int krc = (rn == 1 && ready == 'R' && got_pg == gpid)
+                              ? sys_kill(-gpid, SIGTERM) : -1;
+                int gst = -1;
+                (void)sys_waitpid(gpid, &gst);
+                pgid_ok = (krc == 0) && (gst == 128 + SIGTERM);
+            } else {
+                (void)sys_close(pg_pipe[0]);
+                (void)sys_close(pg_pipe[1]);
+            }
+        }
+    }
+    println(pgid_ok ? "  [PASS] SYS_SETPGID / SYS_GETPGID & process-group kill(-pgid, SIGTERM)"
+                    : "  [FAIL] SYS_SETPGID / SYS_GETPGID / kill(-pgid)");
+    if (!pgid_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.9.0-9.1B mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

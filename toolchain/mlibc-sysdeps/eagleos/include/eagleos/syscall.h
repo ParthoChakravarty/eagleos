@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.9.0-9.1A x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+/* Native EagleOS v0.9.0-9.1B x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
 #define SYS_EXIT          0ULL
 #define SYS_READ          1ULL
 #define SYS_WRITE         2ULL
@@ -51,6 +51,15 @@
 #define SYS_MPROTECT      44ULL
 #define SYS_FTRUNCATE     45ULL
 #define SYS_RENAME        46ULL
+#define SYS_OPENAT        47ULL
+#define SYS_FSTATAT       48ULL
+#define SYS_MKDIRAT       49ULL
+#define SYS_UNLINKAT      50ULL
+#define SYS_FACCESSAT     51ULL
+#define SYS_RENAMEAT      52ULL
+#define SYS_SIGPROCMASK   53ULL
+#define SYS_SETPGID       54ULL
+#define SYS_GETPGID       55ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -77,6 +86,14 @@
 #define SIGPIPE  13
 #define SIGTERM  15
 #define SIGCHLD  17
+#define SIGCONT  18
+#define SIGSTOP  19
+#define SIGTSTP  20
+
+/* sigprocmask how values (matches Linux/mlibc ABI) */
+#define EAGLEOS_SIG_BLOCK   0
+#define EAGLEOS_SIG_UNBLOCK 1
+#define EAGLEOS_SIG_SETMASK 2
 
 #ifndef SIG_DFL
 #define SIG_DFL  0ULL
@@ -167,6 +184,14 @@ struct eagleos_winsize {
 #define EAGLEOS_O_APPEND    0x0400U
 #define EAGLEOS_O_DIRECTORY 0x10000U
 #define EAGLEOS_O_CLOEXEC   0x80000U
+
+/* *at() constants (matches Linux/mlibc ABI) */
+#define EAGLEOS_AT_FDCWD            (-100)
+#define EAGLEOS_AT_SYMLINK_NOFOLLOW 0x100U
+#define EAGLEOS_AT_REMOVEDIR        0x200U
+#define EAGLEOS_AT_EACCESS          0x200U
+#define EAGLEOS_AT_SYMLINK_FOLLOW   0x400U
+#define EAGLEOS_AT_EMPTY_PATH       0x1000U
 
 #define EAGLEOS_SEEK_SET  0
 #define EAGLEOS_SEEK_CUR  1

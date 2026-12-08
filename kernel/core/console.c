@@ -448,7 +448,9 @@ bool console_handle_sig_char(char c)
     if (c == 0x03 && (tty_termios.c_lflag & EAGLEOS_ISIG) != 0U) {
         int fg = __atomic_load_n(&tty_fg_pid, __ATOMIC_ACQUIRE);
         if (fg > 1) {
-            (void)sched_send_signal(fg, SIGINT);
+            if (sched_send_signal(-fg, SIGINT) == -ESRCH) {
+                (void)sched_send_signal(fg, SIGINT);
+            }
             return true;
         }
     }

@@ -31,6 +31,7 @@ static inline void write_fs_base_msr(uint64_t value)
 struct kthread {
     uint32_t tid;
     uint32_t ppid;
+    uint32_t pgid;
     enum kthread_state state;
     uint64_t *rsp;
     void *stack_base;
@@ -46,8 +47,9 @@ struct kthread {
     bool waiting_child;
     int wait_target_pid;
     int exit_code;
-    uint32_t pending_signals;
-    uint32_t ignored_signals;
+    uint64_t pending_signals;
+    uint64_t ignored_signals;
+    uint64_t blocked_signals;
     uint64_t user_entry_rip;
     uint64_t user_initial_rsp;
     uint64_t user_fs_base;
@@ -296,6 +298,7 @@ int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinabl
     memset(t, 0, sizeof(*t));
     t->tid = next_tid++;
     t->ppid = threads[current_slot].tid;
+    t->pgid = t->tid;
     t->state = KTHREAD_READY;
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = joinable;
@@ -467,11 +470,13 @@ int process_fork(const struct syscall_frame *parent_frame)
     memset(child, 0, sizeof(*child));
     child->tid = next_tid++;
     child->ppid = parent->tid;
+    child->pgid = parent->pgid;
     child->state = KTHREAD_READY;
     child->slice_remaining = SCHED_TIME_SLICE;
     child->joinable = true;
     child->is_user = true;
     child->ignored_signals = parent->ignored_signals;
+    child->blocked_signals = parent->blocked_signals;
     child->user_fs_base = parent->user_fs_base;
     child->brk_base = parent->brk_base;
     child->brk_end = parent->brk_end;
@@ -870,49 +875,103 @@ int process_munmap(uint64_t addr, size_t len)
     return 0;
 }
 
+static inline uint64_t sig_bit(int sig)
+{
+    return 1ULL << (uint32_t)(sig - 1);
+}
+
+static inline uint64_t uncatchable_mask(void)
+{
+    return sig_bit(SIGKILL) | sig_bit(SIGSTOP);
+}
+
+static void deliver_signal_locked(struct kthread *t, int sig)
+{
+    uint64_t bit = sig_bit(sig);
+    if (sig != SIGKILL && (t->ignored_signals & bit) != 0ULL) {
+        return;
+    }
+    t->pending_signals |= bit;
+    /* Wake target only if the signal is currently deliverable (unblocked or SIGKILL). */
+    if ((sig == SIGKILL || (t->blocked_signals & bit) == 0ULL) &&
+        (t->state == KTHREAD_SLEEPING || t->state == KTHREAD_BLOCKED)) {
+        t->waiting_console = false;
+        t->waiting_child = false;
+        t->state = KTHREAD_READY;
+    }
+}
+
 int sched_send_signal(int pid, int sig)
 {
-    if (!sched_ready || pid <= 0 || sig < 1 || sig >= 32) {
+    if (!sched_ready || sig < 0 || sig > 64) {
         return -EINVAL;
     }
 
-    uint32_t bit = (1U << (uint32_t)sig);
     uint64_t flags = spinlock_irq_save(&sched_lock);
+    struct kthread *cur = &threads[current_slot];
+    bool matched = false;
 
-    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (threads[i].state != KTHREAD_UNUSED &&
-            threads[i].is_user &&
-            (int)threads[i].tid == pid) {
-            if (sig != SIGKILL && (threads[i].ignored_signals & bit) != 0U) {
-                spinlock_irq_restore(&sched_lock, flags);
-                return 0;
+    if (pid > 0) {
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (threads[i].state != KTHREAD_UNUSED &&
+                threads[i].state != KTHREAD_ZOMBIE &&
+                threads[i].is_user &&
+                (int)threads[i].tid == pid) {
+                matched = true;
+                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+                break;
             }
-            threads[i].pending_signals |= bit;
-            /* Wake sleeping/blocked target so it handles the signal immediately. */
-            if (threads[i].state == KTHREAD_SLEEPING || threads[i].state == KTHREAD_BLOCKED) {
-                threads[i].waiting_console = false;
-                threads[i].waiting_child = false;
-                threads[i].state = KTHREAD_READY;
+        }
+    } else if (pid == 0) {
+        uint32_t target_pgid = cur->pgid;
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (threads[i].state != KTHREAD_UNUSED &&
+                threads[i].state != KTHREAD_ZOMBIE &&
+                threads[i].is_user &&
+                threads[i].pgid == target_pgid) {
+                matched = true;
+                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
             }
-            spinlock_irq_restore(&sched_lock, flags);
-            return 0;
+        }
+    } else if (pid < -1) {
+        uint32_t target_pgid = (uint32_t)(-pid);
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (threads[i].state != KTHREAD_UNUSED &&
+                threads[i].state != KTHREAD_ZOMBIE &&
+                threads[i].is_user &&
+                threads[i].pgid == target_pgid) {
+                matched = true;
+                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+            }
+        }
+    } else {
+        /* pid == -1: all user processes except PID 1 and caller. */
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (threads[i].state != KTHREAD_UNUSED &&
+                threads[i].state != KTHREAD_ZOMBIE &&
+                threads[i].is_user &&
+                threads[i].tid > 1U &&
+                i != current_slot) {
+                matched = true;
+                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+            }
         }
     }
 
     spinlock_irq_restore(&sched_lock, flags);
-    return -ESRCH;
+    return matched ? 0 : -ESRCH;
 }
 
 int sched_set_sigaction(int sig, uint64_t handler)
 {
-    if (!sched_ready || sig < 1 || sig >= 32 || sig == SIGKILL) {
+    if (!sched_ready || sig < 1 || sig > 64 || sig == SIGKILL || sig == SIGSTOP) {
         return -EINVAL;
     }
     if (handler != SIG_DFL && handler != SIG_IGN) {
         return -ENOTSUP;
     }
 
-    uint32_t bit = (1U << (uint32_t)sig);
+    uint64_t bit = sig_bit(sig);
     uint64_t flags = spinlock_irq_save(&sched_lock);
     if (handler == SIG_IGN) {
         threads[current_slot].ignored_signals |= bit;
@@ -924,11 +983,105 @@ int sched_set_sigaction(int sig, uint64_t handler)
     return 0;
 }
 
-static uint32_t fatal_signal_mask(uint32_t pending, uint32_t ignored)
+int sched_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask)
 {
-    /* SIGCHLD is benign by default; SIGKILL can never be ignored. */
-    uint32_t active = pending & ~(ignored & ~(1U << SIGKILL));
-    active &= ~(1U << SIGCHLD);
+    if (!sched_ready || !threads[current_slot].is_user) {
+        return -EINVAL;
+    }
+
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    struct kthread *cur = &threads[current_slot];
+
+    if (old_mask != NULL) {
+        *old_mask = cur->blocked_signals;
+    }
+
+    if (new_mask != NULL) {
+        uint64_t m = *new_mask;
+        if (how == EAGLEOS_SIG_BLOCK) {
+            cur->blocked_signals |= m;
+        } else if (how == EAGLEOS_SIG_UNBLOCK) {
+            cur->blocked_signals &= ~m;
+        } else if (how == EAGLEOS_SIG_SETMASK) {
+            cur->blocked_signals = m;
+        } else {
+            spinlock_irq_restore(&sched_lock, flags);
+            return -EINVAL;
+        }
+        cur->blocked_signals &= ~uncatchable_mask();
+    }
+
+    spinlock_irq_restore(&sched_lock, flags);
+    return 0;
+}
+
+int sched_setpgid(int pid, int pgid)
+{
+    if (!sched_ready || !threads[current_slot].is_user || pid < 0 || pgid < 0) {
+        return -EINVAL;
+    }
+
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    struct kthread *cur = &threads[current_slot];
+    uint32_t target_pid = (pid == 0) ? cur->tid : (uint32_t)pid;
+    uint32_t target_pgid = (pgid == 0) ? target_pid : (uint32_t)pgid;
+
+    struct kthread *target = NULL;
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state != KTHREAD_UNUSED &&
+            threads[i].state != KTHREAD_ZOMBIE &&
+            threads[i].is_user &&
+            threads[i].tid == target_pid) {
+            target = &threads[i];
+            break;
+        }
+    }
+
+    if (target == NULL) {
+        spinlock_irq_restore(&sched_lock, flags);
+        return -ESRCH;
+    }
+
+    if (target->tid != cur->tid && target->ppid != cur->tid) {
+        spinlock_irq_restore(&sched_lock, flags);
+        return -EPERM;
+    }
+
+    target->pgid = target_pgid;
+    spinlock_irq_restore(&sched_lock, flags);
+    return 0;
+}
+
+int sched_getpgid(int pid)
+{
+    if (!sched_ready || !threads[current_slot].is_user || pid < 0) {
+        return -EINVAL;
+    }
+
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    uint32_t target_pid = (pid == 0) ? threads[current_slot].tid : (uint32_t)pid;
+
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state != KTHREAD_UNUSED &&
+            threads[i].state != KTHREAD_ZOMBIE &&
+            threads[i].is_user &&
+            threads[i].tid == target_pid) {
+            int pg = (int)threads[i].pgid;
+            spinlock_irq_restore(&sched_lock, flags);
+            return pg;
+        }
+    }
+
+    spinlock_irq_restore(&sched_lock, flags);
+    return -ESRCH;
+}
+
+static uint64_t fatal_signal_mask(uint64_t pending, uint64_t ignored, uint64_t blocked)
+{
+    /* SIGCHLD and SIGCONT are benign by default; SIGKILL can never be ignored or blocked. */
+    uint64_t suppressed = (ignored | blocked) & ~sig_bit(SIGKILL);
+    uint64_t active = pending & ~suppressed;
+    active &= ~(sig_bit(SIGCHLD) | sig_bit(SIGCONT));
     return active;
 }
 
@@ -936,19 +1089,20 @@ bool sched_has_pending_fatal_signal(void)
 {
     if (!sched_ready || !threads[current_slot].is_user) { return false; }
     struct kthread *cur = &threads[current_slot];
-    return fatal_signal_mask(cur->pending_signals, cur->ignored_signals) != 0U;
+    return fatal_signal_mask(cur->pending_signals, cur->ignored_signals, cur->blocked_signals) != 0ULL;
 }
 
 void sched_check_pending_signals(void)
 {
     if (!sched_ready || !threads[current_slot].is_user) { return; }
     struct kthread *cur = &threads[current_slot];
-    uint32_t active = fatal_signal_mask(cur->pending_signals, cur->ignored_signals);
-    if (active == 0U) { return; }
+    uint64_t active = fatal_signal_mask(cur->pending_signals, cur->ignored_signals, cur->blocked_signals);
+    if (active == 0ULL) { return; }
 
-    for (int sig = 1; sig < 32; sig++) {
-        if ((active & (1U << (uint32_t)sig)) != 0U) {
-            cur->pending_signals &= ~(1U << (uint32_t)sig);
+    for (int sig = 1; sig <= 64; sig++) {
+        uint64_t bit = sig_bit(sig);
+        if ((active & bit) != 0ULL) {
+            cur->pending_signals &= ~bit;
             if (sig == SIGINT) {
                 console_write("^C\n");
             }
@@ -1120,6 +1274,7 @@ size_t sched_snapshot(struct kthread_info *out, size_t max_entries)
         if (threads[i].state == KTHREAD_UNUSED) { continue; }
         out[count].tid = threads[i].tid;
         out[count].ppid = threads[i].ppid;
+        out[count].pgid = threads[i].pgid;
         out[count].state = threads[i].state;
         out[count].is_user = threads[i].is_user;
         out[count].ticks = threads[i].ticks;

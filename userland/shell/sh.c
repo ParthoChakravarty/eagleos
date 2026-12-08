@@ -287,7 +287,7 @@ static bool read_line_interactive(char *buf, size_t cap)
     buf[0] = '\0';
 
     /* Disable ISIG while editing at the shell prompt so Ctrl+C cancels line. */
-    set_tty_fg(0, false);
+    set_tty_fg(sys_getpid(), false);
 
     for (;;) {
         char ch = '\0';
@@ -447,7 +447,7 @@ static bool is_builtin_name(const char *cmd)
 
 static void cmd_help(void)
 {
-    println("\x1b[1;36mEagleOS v0.9.0-9.1A Ring 3 Shell (/bin/sh)\x1b[0m");
+    println("\x1b[1;36mEagleOS v0.9.0-9.1B Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
     println("  hello, ls [-la1], cat [FILE...], uname [-a], grep [-inv c] PAT");
     println("  wc [-lwc] [FILE], ln TARGET LINK, date, sleep MS, forktest, abitest, faulttest");
@@ -464,7 +464,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
     if (strcmp(cmd, "about") == 0) {
-        println("EagleOS v0.9.0-9.1A — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("EagleOS v0.9.0-9.1B — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
         println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
         return 0;
     }
@@ -619,6 +619,7 @@ static int run_pipeline(const struct simple_cmd *cmds, size_t ncmds, bool *shoul
 
     int pids[MAX_PIPE_CMD];
     for (size_t i = 0; i < ncmds; i++) { pids[i] = -1; }
+    int pgid = 0;
 
     for (size_t i = 0; i < ncmds; i++) {
         int pid = sys_fork();
@@ -627,6 +628,7 @@ static int run_pipeline(const struct simple_cmd *cmds, size_t ncmds, bool *shoul
             break;
         }
         if (pid == 0) {
+            (void)sys_setpgid(0, (pgid > 0) ? pgid : 0);
             (void)sys_sigaction(SIGINT, SIG_DFL);
             /* Child: wire stdin/stdout to pipes and close all raw pipe ends. */
             if (i > 0U) {
@@ -688,9 +690,13 @@ static int run_pipeline(const struct simple_cmd *cmds, size_t ncmds, bool *shoul
         }
 
         pids[i] = pid;
-        if (i == ncmds - 1U) {
-            /* Give the foreground stage Ctrl+C SIGINT focus on the TTY. */
-            set_tty_fg(pid, true);
+        if (pgid == 0) {
+            pgid = pid;
+        }
+        (void)sys_setpgid(pid, pgid);
+        if (i == 0U) {
+            /* Give the entire foreground pipeline process group Ctrl+C SIGINT focus. */
+            set_tty_fg(pgid, true);
         }
     }
 
@@ -817,6 +823,8 @@ int main(int argc, char **argv, char **envp)
             }
         }
     }
+    (void)sys_setpgid(0, 0);
+    set_tty_fg(sys_getpid(), false);
     (void)sys_sigaction(SIGINT, SIG_IGN);
 
     char line[LINE_CAP];

@@ -27,12 +27,17 @@ open-source software compiles cleanly for EagleOS.
   - Shipped `/etc/localtime`, trimmed RAMFS by replacing duplicate `sbase` utilities with a 33-applet static `toybox` and stripped `mlibc_hello`, and moved heavy ports (`lua`, `awk`, `dash`, `kilo`, `tr`) to persistent `ext2` (`/mnt/bin`) with `PATH=/bin:/mnt/bin` execution and Tab completion.
   - Hardened `toolchain/build-toolchain.sh` (`--from=3`/`--from=5` auto-sync sysdeps + strip `mlibc_hello`) and added `scripts/reconfigure-toybox.sh`.
 
-- **v0.9.0-9.1A (Current — Phase 9.1A: Process & File POSIX Core)**:
+- **v0.9.0-9.1A ( Phase 9.1A: Process & File POSIX Core)**:
   - Clean 3-arg `SYS_EXECVE(path, argv, envp)` removing hardcoded kernel env defaults (owned by `/bin/init`, forwarded by `/bin/sh` and `mlibc`).
   - Raised `ELF_MAX_ARGS`/`ELF_MAX_ENVS` to `64`, user stack to 64 KiB, and `VFS_MAX_FDS` to `64`.
   - Implemented `SYS_FTRUNCATE` (`45`) with shrink + zero-fill extend on `ramfs` and `ext2` (including direct/indirect/double-indirect block reclamation).
   - Implemented `SYS_RENAME` (`46`) across VFS, `ramfs`, `ext2` (verified with `e2fsck -fn`), and `mlibc` (`sys_rename`/`sys_renameat`).
   - Added `scripts/setup-toolchain.sh` and sysroot-pinned `toolchain/build-toolchain.sh` wrappers.
+
+- **v0.9.0-9.1B (Current — Phase 9.1B: Native `*at()`, `sigprocmask`, & Process-Group Job Control)**:
+  - Implemented mount-crossing vnode `*at()` syscalls (`SYS_OPENAT`, `SYS_FSTATAT`, `SYS_MKDIRAT`, `SYS_UNLINKAT`, `SYS_FACCESSAT`, `SYS_RENAMEAT`) and retired `eagleos_fd_paths` from `mlibc`.
+  - Implemented 64-bit kernel `SYS_SIGPROCMASK` (`53`) with deferred delivery on blocked signals and uncatchable `SIGKILL`/`SIGSTOP`.
+  - Implemented `SYS_SETPGID` (`54`), `SYS_GETPGID` (`55`), process-group `SYS_KILL` (`0`, `-pgid`, `-1`, `sig=0`), pipeline process groups in `/bin/sh`, and foreground process-group `Ctrl+C` delivery in `console.c`.
 
 ---
 

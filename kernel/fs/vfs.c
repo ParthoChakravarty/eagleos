@@ -12,6 +12,9 @@ struct vfs_mount {
     char fs_type[16];
     char device[32];
     struct vfs_node *root;
+    struct vfs_node *mountpoint;
+    struct vfs_node *parent;
+    int parent_mount;
 };
 
 static struct vfs_mount mounts[VFS_MAX_MOUNTS];
@@ -71,6 +74,9 @@ bool vfs_init(struct vfs_node *root_node)
     strlcpy(mounts[0].fs_type, "ramfs", sizeof(mounts[0].fs_type));
     strlcpy(mounts[0].device, "none", sizeof(mounts[0].device));
     mounts[0].root = root_vnode;
+    mounts[0].mountpoint = NULL;
+    mounts[0].parent = NULL;
+    mounts[0].parent_mount = -1;
     vfs_node_ref(root_vnode);
 
     vfs_ready = true;
@@ -80,6 +86,10 @@ bool vfs_init(struct vfs_node *root_node)
 bool vfs_is_initialized(void) { return vfs_ready; }
 struct vfs_node *vfs_root(void) { return root_vnode; }
 struct vfs_fd_table *vfs_kernel_fd_table(void) { return vfs_ready ? &kernel_fds : NULL; }
+
+static int resolve_node_ex(const char *normalized, struct vfs_node **out_node, int *mount_id_out);
+static int resolve_parent_ex(const char *normalized, struct vfs_node **parent_out,
+                             char *leaf_out, size_t leaf_cap, int *mount_id_out);
 
 int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, const char *device)
 {
@@ -92,11 +102,17 @@ int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, c
     if (rc < 0) { return rc; }
 
     /* Ensure mountpoint directory exists on underlying tree (if not "/"). */
+    struct vfs_node *mp_node = NULL;
+    struct vfs_node *mp_parent = NULL;
+    int mp_parent_mount = -1;
     if (!(normalized[0] == '/' && normalized[1] == '\0')) {
         struct vfs_stat st;
         if (vfs_stat("/", normalized, &st) < 0) {
             (void)vfs_mkdir("/", normalized, 0755U);
         }
+        (void)resolve_node_ex(normalized, &mp_node, NULL);
+        char leaf[VFS_NAME_MAX + 1U];
+        (void)resolve_parent_ex(normalized, &mp_parent, leaf, sizeof(leaf), &mp_parent_mount);
     }
 
     uint64_t irq = spinlock_irq_save(&mount_lock);
@@ -104,6 +120,8 @@ int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, c
     for (size_t i = 0; i < VFS_MAX_MOUNTS; i++) {
         if (mounts[i].active && strcmp(mounts[i].path, normalized) == 0) {
             spinlock_irq_restore(&mount_lock, irq);
+            if (mp_node != NULL) { vfs_node_unref(mp_node); }
+            if (mp_parent != NULL) { vfs_node_unref(mp_parent); }
             return -EBUSY;
         }
         if (!mounts[i].active && slot < 0) {
@@ -113,6 +131,8 @@ int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, c
 
     if (slot < 0) {
         spinlock_irq_restore(&mount_lock, irq);
+        if (mp_node != NULL) { vfs_node_unref(mp_node); }
+        if (mp_parent != NULL) { vfs_node_unref(mp_parent); }
         return -ENOSPC;
     }
 
@@ -121,6 +141,9 @@ int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, c
     strlcpy(mounts[slot].fs_type, (fs_type != NULL) ? fs_type : "unknown", sizeof(mounts[slot].fs_type));
     strlcpy(mounts[slot].device, (device != NULL) ? device : "none", sizeof(mounts[slot].device));
     mounts[slot].root = fs_root;
+    mounts[slot].mountpoint = mp_node;
+    mounts[slot].parent = mp_parent;
+    mounts[slot].parent_mount = mp_parent_mount;
     vfs_node_ref(fs_root);
 
     spinlock_irq_restore(&mount_lock, irq);
@@ -190,6 +213,7 @@ bool vfs_fd_table_attach_stdio(struct vfs_fd_table *table, struct vfs_node *cons
         file->offset = 0;
         file->flags = stdio_flags[fd];
         file->refcount = 1U;
+        file->mount_id = -1;
         spinlock_init(&file->lock);
         table->entries[fd] = file;
     }
@@ -226,6 +250,7 @@ int vfs_install_vnode_fd(struct vfs_fd_table *table, struct vfs_node *node, uint
     file->offset = 0;
     file->flags = flags;
     file->refcount = 1U;
+    file->mount_id = -1;
     spinlock_init(&file->lock);
 
     uint64_t irq = spinlock_irq_save(&table->lock);
@@ -478,22 +503,327 @@ static struct vfs_file *fd_get_file(struct vfs_fd_table *table, int fd)
     return file;
 }
 
-int vfs_open(
+
+static bool vfs_is_mount_vnode(const struct vfs_node *node)
+{
+    if (node == NULL) { return false; }
+    if (node == root_vnode) { return true; }
+    uint64_t irq = spinlock_irq_save(&mount_lock);
+    bool is_mp = false;
+    for (size_t i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (!mounts[i].active) { continue; }
+        if (mounts[i].root == node || mounts[i].mountpoint == node) {
+            is_mp = true;
+            break;
+        }
+    }
+    spinlock_irq_restore(&mount_lock, irq);
+    return is_mp;
+}
+
+static int step_vnode(
+    struct vfs_node *cur,
+    int cur_mount,
+    const char *name,
+    struct vfs_node **next_out,
+    int *next_mount_out
+)
+{
+    if (cur == NULL || name == NULL || next_out == NULL) { return -EINVAL; }
+    if (cur->type != VFS_TYPE_DIR) { return -ENOTDIR; }
+
+    if (strcmp(name, ".") == 0) {
+        vfs_node_ref(cur);
+        *next_out = cur;
+        if (next_mount_out != NULL) { *next_mount_out = cur_mount; }
+        return 0;
+    }
+
+    if (strcmp(name, "..") == 0) {
+        if (cur == root_vnode) {
+            vfs_node_ref(root_vnode);
+            *next_out = root_vnode;
+            if (next_mount_out != NULL) { *next_mount_out = 0; }
+            return 0;
+        }
+        uint64_t irq = spinlock_irq_save(&mount_lock);
+        if (cur_mount > 0 && (size_t)cur_mount < VFS_MAX_MOUNTS &&
+            mounts[cur_mount].active && mounts[cur_mount].root == cur &&
+            mounts[cur_mount].parent != NULL) {
+            struct vfs_node *parent = mounts[cur_mount].parent;
+            int pmnt = mounts[cur_mount].parent_mount;
+            vfs_node_ref(parent);
+            spinlock_irq_restore(&mount_lock, irq);
+            *next_out = parent;
+            if (next_mount_out != NULL) { *next_mount_out = (pmnt >= 0) ? pmnt : 0; }
+            return 0;
+        }
+        spinlock_irq_restore(&mount_lock, irq);
+
+        if (cur->ops == NULL || cur->ops->lookup == NULL) { return -ENOTSUP; }
+        struct vfs_node *parent = NULL;
+        int rc = cur->ops->lookup(cur, "..", &parent);
+        if (rc < 0) { return rc; }
+        *next_out = parent;
+        if (next_mount_out != NULL) { *next_mount_out = cur_mount; }
+        return 0;
+    }
+
+    if (cur->ops == NULL || cur->ops->lookup == NULL) { return -ENOTSUP; }
+    struct vfs_node *next = NULL;
+    int rc = cur->ops->lookup(cur, name, &next);
+    if (rc < 0) { return rc; }
+
+    int next_mnt = cur_mount;
+    uint64_t irq = spinlock_irq_save(&mount_lock);
+    for (size_t i = 1U; i < VFS_MAX_MOUNTS; i++) {
+        if (mounts[i].active && mounts[i].mountpoint == next && mounts[i].root != NULL) {
+            struct vfs_node *mroot = mounts[i].root;
+            vfs_node_ref(mroot);
+            spinlock_irq_restore(&mount_lock, irq);
+            vfs_node_unref(next);
+            *next_out = mroot;
+            if (next_mount_out != NULL) { *next_mount_out = (int)i; }
+            return 0;
+        }
+    }
+    spinlock_irq_restore(&mount_lock, irq);
+
+    *next_out = next;
+    if (next_mount_out != NULL) { *next_mount_out = next_mnt; }
+    return 0;
+}
+
+static int resolve_start_dir(
     struct vfs_fd_table *table,
     const char *cwd,
+    int dirfd,
+    const char *path,
+    struct vfs_node **start_out,
+    int *mount_out
+)
+{
+    if (path[0] == '/') {
+        vfs_node_ref(root_vnode);
+        *start_out = root_vnode;
+        *mount_out = 0;
+        return 0;
+    }
+
+    if (dirfd == VFS_AT_FDCWD) {
+        const char *base_cwd = (cwd != NULL && cwd[0] == '/') ? cwd : "/";
+        char norm_cwd[VFS_PATH_MAX];
+        int rc = vfs_normalize_path("/", base_cwd, norm_cwd, sizeof(norm_cwd));
+        if (rc < 0) { return rc; }
+        return resolve_node_ex(norm_cwd, start_out, mount_out);
+    }
+
+    struct vfs_file *df = fd_get_file(table, dirfd);
+    if (df == NULL) { return -EBADF; }
+    if (df->node == NULL || df->node->type != VFS_TYPE_DIR) {
+        vfs_file_unref(df);
+        return -ENOTDIR;
+    }
+
+    struct vfs_node *node = df->node;
+    int mnt = (df->mount_id >= 0) ? df->mount_id : 0;
+    vfs_node_ref(node);
+    vfs_file_unref(df);
+
+    *start_out = node;
+    *mount_out = mnt;
+    return 0;
+}
+
+static int resolve_at_ex(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    struct vfs_node **out_node,
+    int *mount_id_out
+)
+{
+    if (!vfs_ready || path == NULL || out_node == NULL) { return -EINVAL; }
+    if (path[0] == '\0') { return -ENOENT; }
+
+    struct vfs_node *cur = NULL;
+    int cur_mnt = 0;
+    int rc = resolve_start_dir(table, cwd, dirfd, path, &cur, &cur_mnt);
+    if (rc < 0) { return rc; }
+
+    const char *p = path;
+    bool trailing_slash = false;
+    while (*p != '\0') {
+        while (*p == '/') { p++; }
+        if (*p == '\0') {
+            trailing_slash = true;
+            break;
+        }
+
+        const char *start = p;
+        while (*p != '\0' && *p != '/') { p++; }
+        size_t seg_len = (size_t)(p - start);
+        if (seg_len > VFS_NAME_MAX) {
+            vfs_node_unref(cur);
+            return -ENAMETOOLONG;
+        }
+
+        char comp[VFS_NAME_MAX + 1U];
+        memcpy(comp, start, seg_len);
+        comp[seg_len] = '\0';
+
+        struct vfs_node *next = NULL;
+        int next_mnt = cur_mnt;
+        rc = step_vnode(cur, cur_mnt, comp, &next, &next_mnt);
+        vfs_node_unref(cur);
+        if (rc < 0) { return rc; }
+
+        cur = next;
+        cur_mnt = next_mnt;
+
+        if (*p == '/') {
+            while (*p == '/') { p++; }
+            if (*p == '\0') { trailing_slash = true; }
+        }
+    }
+
+    if (trailing_slash && cur->type != VFS_TYPE_DIR) {
+        vfs_node_unref(cur);
+        return -ENOTDIR;
+    }
+
+    *out_node = cur;
+    if (mount_id_out != NULL) { *mount_id_out = cur_mnt; }
+    return 0;
+}
+
+static int resolve_parent_at_ex(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    struct vfs_node **parent_out,
+    char *leaf_out,
+    size_t leaf_cap,
+    int *mount_id_out,
+    bool *had_trailing_slash_out
+)
+{
+    if (!vfs_ready || path == NULL || parent_out == NULL || leaf_out == NULL || leaf_cap < 2U) {
+        return -EINVAL;
+    }
+    if (path[0] == '\0') { return -ENOENT; }
+
+    size_t len = strlen(path);
+    bool trailing_slash = false;
+    while (len > 0U && path[len - 1U] == '/') {
+        trailing_slash = true;
+        len--;
+    }
+    if (had_trailing_slash_out != NULL) { *had_trailing_slash_out = trailing_slash; }
+
+    /* Path consisted only of "/" characters -> refers to root itself, no parent/leaf. */
+    if (len == 0U) { return -EBUSY; }
+
+    /* Find the last slash before the final component. */
+    size_t last_slash = len;
+    for (size_t i = len; i > 0U; i--) {
+        if (path[i - 1U] == '/') {
+            last_slash = i - 1U;
+            break;
+        }
+    }
+
+    const char *leaf = (last_slash == len) ? path : (path + last_slash + 1U);
+    size_t leaf_len = (last_slash == len) ? len : (len - last_slash - 1U);
+    if (leaf_len == 0U || leaf_len > VFS_NAME_MAX || leaf_len >= leaf_cap) {
+        return -ENAMETOOLONG;
+    }
+
+    struct vfs_node *parent = NULL;
+    int parent_mnt = 0;
+    int rc = 0;
+
+    if (last_slash == len) {
+        /* Single relative component: parent is dirfd (or cwd). */
+        rc = resolve_start_dir(table, cwd, dirfd, path, &parent, &parent_mnt);
+    } else if (last_slash == 0U) {
+        /* "/leaf" -> parent is root. */
+        vfs_node_ref(root_vnode);
+        parent = root_vnode;
+        parent_mnt = 0;
+    } else {
+        if (last_slash >= VFS_PATH_MAX) { return -ENAMETOOLONG; }
+        char dir_prefix[VFS_PATH_MAX];
+        memcpy(dir_prefix, path, last_slash);
+        dir_prefix[last_slash] = '\0';
+        rc = resolve_at_ex(table, cwd, dirfd, dir_prefix, &parent, &parent_mnt);
+    }
+
+    if (rc < 0) { return rc; }
+    if (parent->type != VFS_TYPE_DIR) {
+        vfs_node_unref(parent);
+        return -ENOTDIR;
+    }
+
+    memcpy(leaf_out, leaf, leaf_len);
+    leaf_out[leaf_len] = '\0';
+    *parent_out = parent;
+    if (mount_id_out != NULL) { *mount_id_out = parent_mnt; }
+    return 0;
+}
+
+static bool is_vnode_ancestor(struct vfs_node *ancestor, struct vfs_node *desc, int desc_mnt)
+{
+    if (ancestor == NULL || desc == NULL) { return false; }
+    if (ancestor == desc) { return true; }
+
+    struct vfs_node *cur = desc;
+    int cur_mnt = desc_mnt;
+    vfs_node_ref(cur);
+
+    for (size_t depth = 0; depth < 64U; depth++) {
+        if (cur == root_vnode) {
+            vfs_node_unref(cur);
+            return (ancestor == root_vnode);
+        }
+        struct vfs_node *parent = NULL;
+        int pmnt = cur_mnt;
+        int rc = step_vnode(cur, cur_mnt, "..", &parent, &pmnt);
+        vfs_node_unref(cur);
+        if (rc < 0 || parent == NULL) { return false; }
+        if (parent == ancestor) {
+            vfs_node_unref(parent);
+            return true;
+        }
+        if (parent == cur) {
+            vfs_node_unref(parent);
+            return false;
+        }
+        cur = parent;
+        cur_mnt = pmnt;
+    }
+
+    vfs_node_unref(cur);
+    return false;
+}
+
+int vfs_openat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
     const char *path,
     uint32_t flags,
     uint32_t mode
 )
 {
     if (!vfs_ready || table == NULL || path == NULL) { return -EINVAL; }
-
-    char normalized[VFS_PATH_MAX];
-    int rc = vfs_normalize_path(cwd, path, normalized, sizeof(normalized));
-    if (rc < 0) { return rc; }
+    if (path[0] == '\0') { return -ENOENT; }
 
     struct vfs_node *node = NULL;
-    rc = resolve_node(normalized, &node);
+    int node_mnt = 0;
+    int rc = resolve_at_ex(table, cwd, dirfd, path, &node, &node_mnt);
 
     if (rc == 0) {
         if ((flags & VFS_O_CREAT) != 0 && (flags & VFS_O_EXCL) != 0) {
@@ -503,8 +833,14 @@ int vfs_open(
     } else if (rc == -ENOENT && (flags & VFS_O_CREAT) != 0) {
         struct vfs_node *parent = NULL;
         char leaf[VFS_NAME_MAX + 1U];
-        rc = resolve_parent(normalized, &parent, leaf, sizeof(leaf));
+        bool trailing_slash = false;
+        rc = resolve_parent_at_ex(table, cwd, dirfd, path, &parent, leaf, sizeof(leaf),
+                                  &node_mnt, &trailing_slash);
         if (rc < 0) { return rc; }
+        if (trailing_slash || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+            vfs_node_unref(parent);
+            return -EISDIR;
+        }
         if (parent->ops == NULL || parent->ops->create == NULL) {
             vfs_node_unref(parent);
             return -EROFS;
@@ -550,6 +886,7 @@ int vfs_open(
     file->offset = ((flags & VFS_O_APPEND) != 0) ? node->size : 0;
     file->flags = flags;
     file->refcount = 1U;
+    file->mount_id = node_mnt;
     spinlock_init(&file->lock);
 
     uint64_t irq = spinlock_irq_save(&table->lock);
@@ -566,6 +903,258 @@ int vfs_open(
 
     if (fd < 0) { vfs_file_unref(file); }
     return fd;
+}
+
+int vfs_fstatat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    struct vfs_stat *out,
+    uint32_t flags
+)
+{
+    if (!vfs_ready || path == NULL || out == NULL) { return -EINVAL; }
+
+    if (path[0] == '\0') {
+        if ((flags & VFS_AT_EMPTY_PATH) == 0U) { return -ENOENT; }
+        if (dirfd == VFS_AT_FDCWD) {
+            const char *base_cwd = (cwd != NULL && cwd[0] == '/') ? cwd : "/";
+            return vfs_stat("/", base_cwd, out);
+        }
+        return vfs_fstat(table, dirfd, out);
+    }
+
+    struct vfs_node *node = NULL;
+    int rc = resolve_at_ex(table, cwd, dirfd, path, &node, NULL);
+    if (rc < 0) { return rc; }
+
+    out->st_ino = node->ino;
+    out->st_mode = node->mode;
+    out->st_type = node->type;
+    out->st_size = node->size;
+    out->st_nlink = node->nlink;
+
+    vfs_node_unref(node);
+    return 0;
+}
+
+int vfs_mkdirat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    uint32_t mode
+)
+{
+    if (!vfs_ready || path == NULL) { return -EINVAL; }
+
+    struct vfs_node *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1U];
+    int rc = resolve_parent_at_ex(table, cwd, dirfd, path, &parent, leaf, sizeof(leaf), NULL, NULL);
+    if (rc == -EBUSY) { return -EEXIST; }
+    if (rc < 0) { return rc; }
+
+    if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        vfs_node_unref(parent);
+        return -EEXIST;
+    }
+    if (parent->ops == NULL || parent->ops->mkdir == NULL) {
+        vfs_node_unref(parent);
+        return -EROFS;
+    }
+
+    struct vfs_node *created = NULL;
+    rc = parent->ops->mkdir(parent, leaf, mode == 0 ? 0755U : mode, &created);
+    vfs_node_unref(parent);
+    if (rc == 0 && created != NULL) { vfs_node_unref(created); }
+    return rc;
+}
+
+int vfs_unlinkat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    uint32_t flags
+)
+{
+    if (!vfs_ready || path == NULL) { return -EINVAL; }
+    if ((flags & ~VFS_AT_REMOVEDIR) != 0U) { return -EINVAL; }
+
+    bool remove_dir = (flags & VFS_AT_REMOVEDIR) != 0U;
+    struct vfs_node *parent = NULL;
+    char leaf[VFS_NAME_MAX + 1U];
+    int parent_mnt = 0;
+    bool trailing_slash = false;
+    int rc = resolve_parent_at_ex(table, cwd, dirfd, path, &parent, leaf, sizeof(leaf),
+                                  &parent_mnt, &trailing_slash);
+    if (rc == -EBUSY) { return remove_dir ? -EBUSY : -EISDIR; }
+    if (rc < 0) { return rc; }
+
+    if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        vfs_node_unref(parent);
+        return remove_dir ? -EINVAL : -EISDIR;
+    }
+
+    if (remove_dir) {
+        struct vfs_node *target = NULL;
+        int target_mnt = parent_mnt;
+        if (step_vnode(parent, parent_mnt, leaf, &target, &target_mnt) == 0) {
+            bool busy = vfs_is_mount_vnode(target);
+            vfs_node_unref(target);
+            if (busy) {
+                vfs_node_unref(parent);
+                return -EBUSY;
+            }
+        }
+        if (parent->ops == NULL || parent->ops->rmdir == NULL) {
+            vfs_node_unref(parent);
+            return -EROFS;
+        }
+        rc = parent->ops->rmdir(parent, leaf);
+        vfs_node_unref(parent);
+        return rc;
+    }
+
+    if (trailing_slash) {
+        vfs_node_unref(parent);
+        return -EISDIR;
+    }
+    if (parent->ops == NULL || parent->ops->unlink == NULL) {
+        vfs_node_unref(parent);
+        return -EROFS;
+    }
+    rc = parent->ops->unlink(parent, leaf);
+    vfs_node_unref(parent);
+    return rc;
+}
+
+int vfs_faccessat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int dirfd,
+    const char *path,
+    int mode,
+    uint32_t flags
+)
+{
+    (void)mode;
+    struct vfs_stat st;
+    return vfs_fstatat(table, cwd, dirfd, path, &st, flags);
+}
+
+int vfs_renameat(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    int olddirfd,
+    const char *oldpath,
+    int newdirfd,
+    const char *newpath
+)
+{
+    if (!vfs_ready || oldpath == NULL || newpath == NULL) { return -EINVAL; }
+
+    struct vfs_node *old_parent = NULL;
+    struct vfs_node *new_parent = NULL;
+    char old_leaf[VFS_NAME_MAX + 1U];
+    char new_leaf[VFS_NAME_MAX + 1U];
+    int old_mount = -1;
+    int new_mount = -1;
+
+    int rc = resolve_parent_at_ex(table, cwd, olddirfd, oldpath, &old_parent,
+                                  old_leaf, sizeof(old_leaf), &old_mount, NULL);
+    if (rc < 0) { return rc; }
+
+    rc = resolve_parent_at_ex(table, cwd, newdirfd, newpath, &new_parent,
+                              new_leaf, sizeof(new_leaf), &new_mount, NULL);
+    if (rc < 0) {
+        vfs_node_unref(old_parent);
+        return rc;
+    }
+
+    if (strcmp(old_leaf, ".") == 0 || strcmp(old_leaf, "..") == 0 ||
+        strcmp(new_leaf, ".") == 0 || strcmp(new_leaf, "..") == 0) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -EINVAL;
+    }
+
+    if (old_mount != new_mount) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -EXDEV;
+    }
+
+    /* Probe source node to verify existence, mountpoint safety, and directory cycle safety. */
+    struct vfs_node *src_node = NULL;
+    int src_mnt = old_mount;
+    rc = step_vnode(old_parent, old_mount, old_leaf, &src_node, &src_mnt);
+    if (rc < 0) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return rc;
+    }
+
+    if (vfs_is_mount_vnode(src_node)) {
+        vfs_node_unref(src_node);
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -EBUSY;
+    }
+
+    if (old_parent == new_parent && strcmp(old_leaf, new_leaf) == 0) {
+        vfs_node_unref(src_node);
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return 0;
+    }
+
+    /* Reject renaming a directory into itself or any of its descendants. */
+    if (src_node->type == VFS_TYPE_DIR && is_vnode_ancestor(src_node, new_parent, new_mount)) {
+        vfs_node_unref(src_node);
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -EINVAL;
+    }
+
+    /* Also reject overwriting an active mountpoint. */
+    struct vfs_node *dst_node = NULL;
+    int dst_mnt = new_mount;
+    if (step_vnode(new_parent, new_mount, new_leaf, &dst_node, &dst_mnt) == 0) {
+        bool busy = vfs_is_mount_vnode(dst_node);
+        vfs_node_unref(dst_node);
+        if (busy) {
+            vfs_node_unref(src_node);
+            vfs_node_unref(new_parent);
+            vfs_node_unref(old_parent);
+            return -EBUSY;
+        }
+    }
+
+    vfs_node_unref(src_node);
+
+    if (old_parent->ops == NULL || old_parent->ops->rename == NULL) {
+        vfs_node_unref(new_parent);
+        vfs_node_unref(old_parent);
+        return -ENOTSUP;
+    }
+
+    rc = old_parent->ops->rename(old_parent, old_leaf, new_parent, new_leaf);
+    vfs_node_unref(new_parent);
+    vfs_node_unref(old_parent);
+    return rc;
+}
+
+int vfs_open(
+    struct vfs_fd_table *table,
+    const char *cwd,
+    const char *path,
+    uint32_t flags,
+    uint32_t mode
+)
+{
+    return vfs_openat(table, cwd, VFS_AT_FDCWD, path, flags, mode);
 }
 
 int vfs_close(struct vfs_fd_table *table, int fd)
@@ -894,88 +1483,9 @@ int vfs_ftruncate(struct vfs_fd_table *table, int fd, uint64_t new_size)
     return rc;
 }
 
-static bool vfs_is_mountpoint(const char *normalized)
-{
-    uint64_t irq = spinlock_irq_save(&mount_lock);
-    bool found = false;
-    for (size_t i = 0; i < VFS_MAX_MOUNTS; i++) {
-        if (mounts[i].active && strcmp(mounts[i].path, normalized) == 0) {
-            found = true;
-            break;
-        }
-    }
-    spinlock_irq_restore(&mount_lock, irq);
-    return found;
-}
-
 int vfs_rename(const char *cwd, const char *oldpath, const char *newpath)
 {
-    if (!vfs_ready || oldpath == NULL || newpath == NULL) { return -EINVAL; }
-
-    char old_norm[VFS_PATH_MAX];
-    char new_norm[VFS_PATH_MAX];
-    int rc = vfs_normalize_path(cwd, oldpath, old_norm, sizeof(old_norm));
-    if (rc < 0) { return rc; }
-    rc = vfs_normalize_path(cwd, newpath, new_norm, sizeof(new_norm));
-    if (rc < 0) { return rc; }
-
-    if ((old_norm[0] == '/' && old_norm[1] == '\0') ||
-        (new_norm[0] == '/' && new_norm[1] == '\0') ||
-        vfs_is_mountpoint(old_norm) ||
-        vfs_is_mountpoint(new_norm)) {
-        return -EBUSY;
-    }
-
-    size_t old_len = strlen(old_norm);
-    if (strncmp(new_norm, old_norm, old_len) == 0 && new_norm[old_len] == '/') {
-        return -EINVAL;
-    }
-
-    int old_mount = -1;
-    int new_mount = -1;
-    struct vfs_node *old_parent = NULL;
-    struct vfs_node *new_parent = NULL;
-    char old_leaf[VFS_NAME_MAX + 1U];
-    char new_leaf[VFS_NAME_MAX + 1U];
-
-    rc = resolve_parent_ex(old_norm, &old_parent, old_leaf, sizeof(old_leaf), &old_mount);
-    if (rc < 0) { return rc; }
-
-    rc = resolve_parent_ex(new_norm, &new_parent, new_leaf, sizeof(new_leaf), &new_mount);
-    if (rc < 0) {
-        vfs_node_unref(old_parent);
-        return rc;
-    }
-
-    if (old_mount != new_mount) {
-        vfs_node_unref(new_parent);
-        vfs_node_unref(old_parent);
-        return -EXDEV;
-    }
-
-    if (strcmp(old_norm, new_norm) == 0) {
-        struct vfs_node *probe = NULL;
-        if (old_parent->ops == NULL || old_parent->ops->lookup == NULL) {
-            rc = -ENOTSUP;
-        } else {
-            rc = old_parent->ops->lookup(old_parent, old_leaf, &probe);
-            if (rc == 0 && probe != NULL) { vfs_node_unref(probe); }
-        }
-        vfs_node_unref(new_parent);
-        vfs_node_unref(old_parent);
-        return rc;
-    }
-
-    if (old_parent->ops == NULL || old_parent->ops->rename == NULL) {
-        vfs_node_unref(new_parent);
-        vfs_node_unref(old_parent);
-        return -ENOTSUP;
-    }
-
-    rc = old_parent->ops->rename(old_parent, old_leaf, new_parent, new_leaf);
-    vfs_node_unref(new_parent);
-    vfs_node_unref(old_parent);
-    return rc;
+    return vfs_renameat(NULL, cwd, VFS_AT_FDCWD, oldpath, VFS_AT_FDCWD, newpath);
 }
 
 int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dirent *out)

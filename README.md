@@ -1,20 +1,19 @@
-# EagleOS v0.9.0-9.1A
+# EagleOS v0.9.0-9.1B
 
 EagleOS is an experimental, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.9.0-9.1A (Phase 9.1A — Kernel POSIX Core)
+## Highlights in v0.9.0-9.1B (Phase 9.1 Complete — Full Kernel POSIX ABI)
 
-- **Clean 3-Arg `SYS_EXECVE(path, argv, envp)`:** Removed hardcoded kernel `default_env[]` from `kernel/core/elf.c`. PID 1 (`/bin/init`) establishes the default environment (`PATH=/bin:/mnt/bin`, `HOME=/home/user`, `TERM=ansi`, `OS=EagleOS`), `/bin/sh` forwards its `envp`, and `mlibc::sys_execve` passes userspace `envp` through directly (supporting `env -i` and custom child environments).
-- **Raised Kernel Limits:** Bumped `ELF_MAX_ARGS` to `64`, added `ELF_MAX_ENVS = 64` with a compact 16 KiB exec string pool, raised initial user stack to 64 KiB, and raised `VFS_MAX_FDS` from `32` to `64`.
-- **`SYS_FTRUNCATE` (`45`):** Full shrink and zero-fill extend across VFS, `ramfs`, `ext2` (freeing tail direct/indirect/double-indirect blocks cleanly), and `mlibc`.
-- **`SYS_RENAME` (`46`):** Atomic in-place file overwrite, directory move (updating `".."` and parent `i_links_count` on `ext2`), empty target directory enforcement (`-ENOTEMPTY`), cycle prevention (`-EINVAL`), and cross-mount `-EXDEV` across VFS, `ramfs`, `ext2`, and `mlibc` (`sys_rename` + `sys_renameat`).
-- **One-Time Relocatable Toolchain Setup:** `./scripts/setup-toolchain.sh <old-eagleos-dir>` symlinks your existing compiler and generates sysroot-pinned wrappers in `toolchain/bin/` so GCC never silently links an older release's sysroot.
+- **Native Kernel `*at()` Syscalls (`47..52`):** Implemented `SYS_OPENAT`, `SYS_FSTATAT` (with `AT_EMPTY_PATH`), `SYS_MKDIRAT`, `SYS_UNLINKAT` (`AT_REMOVEDIR`), `SYS_FACCESSAT`, and `SYS_RENAMEAT` using mount-crossing vnode resolution (`step_vnode`). Open directory FDs survive `rename()` and cross `/` <-> `/mnt` mount boundaries cleanly. Completely retired the userspace `eagleos_fd_paths` shim in `mlibc`.
+- **Real Kernel Signal Masks (`SYS_SIGPROCMASK`, `53`):** Upgraded per-thread signal sets to 64-bit Linux/mlibc-compatible bitmasks (`pending_signals`, `ignored_signals`, `blocked_signals`), enforcing POSIX masked-signal deferral, immediate delivery on unblock, `fork`/`execve` mask inheritance, and uncatchable `SIGKILL`/`SIGSTOP`.
+- **Process Groups & Job Control (`SYS_SETPGID` `54`, `SYS_GETPGID` `55`):** Added per-process `pgid`, process-group signaling in `SYS_KILL` (`pid == 0`, `pid < -1`, `pid == -1`, `sig == 0` probe), foreground pipeline process groups in `/bin/sh`, and process-group `Ctrl+C` (`SIGINT`) delivery in `console.c`.
+- **Phase 9.1A Foundations Included:** Clean 3-arg `SYS_EXECVE(path, argv, envp)`, `ELF_MAX_ARGS = 64` / `ELF_MAX_ENVS = 64`, `VFS_MAX_FDS = 64`, `SYS_FTRUNCATE` (`45`), `SYS_RENAME` (`46`), and `scripts/setup-toolchain.sh`.
 
 ## Quick Start After Extracting on Fedora 45
 
 ```sh
-./scripts/setup-toolchain.sh ../EagleOS-v0.8.1-source/eagleos
+./scripts/setup-toolchain.sh ../EagleOS-v0.9.0-9.1A-source/eagleos
 ./toolchain/build-toolchain.sh --from=5
 make disk && make && make check && make run
 ```

@@ -474,8 +474,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.9.0-9.1A", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.9.0-9.1A x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.9.0-9.1B", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.9.0-9.1B x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -510,6 +510,90 @@ static int64_t sys_access(uint64_t user_path, int mode)
 
     struct vfs_stat st;
     return vfs_stat(sched_current_cwd(), path, &st);
+}
+
+
+static int64_t sys_openat(int dirfd, uint64_t user_path, uint32_t flags, uint32_t mode)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+    return vfs_openat(sched_current_fd_table(), sched_current_cwd(), dirfd, path, flags, mode);
+}
+
+static int64_t sys_fstatat(int dirfd, uint64_t user_path, uint64_t user_out, uint32_t flags)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+
+    struct vfs_stat vst;
+    rc = vfs_fstatat(sched_current_fd_table(), sched_current_cwd(), dirfd, path, &vst, flags);
+    if (rc < 0) { return rc; }
+
+    struct eagleos_stat est;
+    memset(&est, 0, sizeof(est));
+    est.st_ino = vst.st_ino;
+    est.st_mode = vst.st_mode;
+    est.st_type = (uint32_t)vst.st_type;
+    est.st_size = vst.st_size;
+    est.st_nlink = vst.st_nlink;
+
+    rc = copy_to_user(user_out, &est, sizeof(est));
+    return (rc < 0) ? rc : 0;
+}
+
+static int64_t sys_mkdirat(int dirfd, uint64_t user_path, uint32_t mode)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+    return vfs_mkdirat(sched_current_fd_table(), sched_current_cwd(), dirfd, path, mode);
+}
+
+static int64_t sys_unlinkat(int dirfd, uint64_t user_path, uint32_t flags)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+    return vfs_unlinkat(sched_current_fd_table(), sched_current_cwd(), dirfd, path, flags);
+}
+
+static int64_t sys_faccessat(int dirfd, uint64_t user_path, int mode, uint32_t flags)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+    return vfs_faccessat(sched_current_fd_table(), sched_current_cwd(), dirfd, path, mode, flags);
+}
+
+static int64_t sys_renameat(int olddirfd, uint64_t user_oldpath, int newdirfd, uint64_t user_newpath)
+{
+    char oldp[VFS_PATH_MAX];
+    char newp[VFS_PATH_MAX];
+    int rc = copy_user_string(oldp, sizeof(oldp), user_oldpath);
+    if (rc < 0) { return rc; }
+    rc = copy_user_string(newp, sizeof(newp), user_newpath);
+    if (rc < 0) { return rc; }
+    return vfs_renameat(sched_current_fd_table(), sched_current_cwd(), olddirfd, oldp, newdirfd, newp);
+}
+
+static int64_t sys_sigprocmask(int how, uint64_t user_set, uint64_t user_oldset)
+{
+    uint64_t new_mask = 0;
+    uint64_t old_mask = 0;
+    if (user_set != 0) {
+        int rc = copy_from_user(&new_mask, user_set, sizeof(new_mask));
+        if (rc < 0) { return rc; }
+    }
+    int rc = sched_sigprocmask(how, (user_set != 0) ? &new_mask : NULL,
+                               (user_oldset != 0) ? &old_mask : NULL);
+    if (rc < 0) { return rc; }
+    if (user_oldset != 0) {
+        rc = copy_to_user(user_oldset, &old_mask, sizeof(old_mask));
+        if (rc < 0) { return rc; }
+    }
+    return 0;
 }
 
 int64_t syscall_dispatch(struct syscall_frame *frame)
@@ -611,6 +695,15 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
             ret = (rc < 0) ? rc : vfs_rename(sched_current_cwd(), oldp, newp);
             break;
         }
+        case SYS_OPENAT:        ret = sys_openat((int)a1, a2, (uint32_t)a3, (uint32_t)a4); break;
+        case SYS_FSTATAT:       ret = sys_fstatat((int)a1, a2, a3, (uint32_t)a4); break;
+        case SYS_MKDIRAT:       ret = sys_mkdirat((int)a1, a2, (uint32_t)a3); break;
+        case SYS_UNLINKAT:      ret = sys_unlinkat((int)a1, a2, (uint32_t)a3); break;
+        case SYS_FACCESSAT:     ret = sys_faccessat((int)a1, a2, (int)a3, (uint32_t)a4); break;
+        case SYS_RENAMEAT:      ret = sys_renameat((int)a1, a2, (int)a3, a4); break;
+        case SYS_SIGPROCMASK:   ret = sys_sigprocmask((int)a1, a2, a3); break;
+        case SYS_SETPGID:       ret = sched_setpgid((int)a1, (int)a2); break;
+        case SYS_GETPGID:       ret = sched_getpgid((int)a1); break;
         default:                ret = -ENOSYS; break;
     }
 

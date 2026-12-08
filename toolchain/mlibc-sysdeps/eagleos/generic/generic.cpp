@@ -43,6 +43,16 @@ inline int64_t raw_syscall3(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3)
     return ret;
 }
 
+inline int64_t raw_syscall4(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    int64_t ret;
+    register uint64_t r10 asm("r10") = a4;
+    asm volatile("syscall"
+                 : "=a"(ret)
+                 : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
+                 : "rcx", "r11", "memory");
+    return ret;
+}
+
 inline int64_t raw_syscall6(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
                             uint64_t a4, uint64_t a5, uint64_t a6) {
     int64_t ret;
@@ -74,52 +84,6 @@ void translate_stat(const eagleos_stat &src, struct stat *dst) {
 } // namespace
 
 namespace mlibc {
-
-#ifndef AT_FDCWD
-#define AT_FDCWD -100
-#endif
-
-static constexpr int FD_PATH_MAX_FDS = 64;
-extern char eagleos_fd_paths[FD_PATH_MAX_FDS][256];
-
-static void fd_track_clear(int fd) {
-    if (fd >= 0 && fd < FD_PATH_MAX_FDS) {
-        eagleos_fd_paths[fd][0] = '\0';
-    }
-}
-
-static void fd_track_set(int fd, const char *path) {
-    if (fd < 0 || fd >= FD_PATH_MAX_FDS || !path || !path[0]) return;
-    size_t len = strlen(path);
-    if (len < sizeof(eagleos_fd_paths[fd])) {
-        memcpy(eagleos_fd_paths[fd], path, len + 1);
-    } else {
-        eagleos_fd_paths[fd][0] = '\0';
-    }
-}
-
-static int fd_resolve_at(int dirfd, const char *path, char *out, size_t out_sz) {
-    if (!path) return EFAULT;
-    if (path[0] == '/' || dirfd == AT_FDCWD) {
-        size_t len = strlen(path);
-        if (len >= out_sz) return ENAMETOOLONG;
-        memcpy(out, path, len + 1);
-        return 0;
-    }
-    if (dirfd < 0) return EBADF;
-    if (dirfd >= FD_PATH_MAX_FDS || eagleos_fd_paths[dirfd][0] == '\0') return ENOSYS;
-    const char *base = eagleos_fd_paths[dirfd];
-    size_t blen = strlen(base);
-    size_t plen = strlen(path);
-    bool need_slash = (blen > 0 && base[blen - 1] != '/');
-    if (blen + (need_slash ? 1 : 0) + plen >= out_sz) return ENAMETOOLONG;
-    memcpy(out, base, blen);
-    size_t pos = blen;
-    if (need_slash) out[pos++] = '/';
-    memcpy(out + pos, path, plen + 1);
-    return 0;
-}
-
 
 #if defined(MLIBC_BUILDING_RTLD) || defined(MLIBC_BUILDING_RTDL) || !defined(MLIBC_STATIC_BUILD)
 
@@ -201,14 +165,12 @@ int sys_vm_protect(void *pointer, size_t size, int prot) {
                               size, static_cast<uint64_t>(prot));
     return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
-char eagleos_fd_paths[FD_PATH_MAX_FDS][256];
 
 int sys_open(const char *pathname, int flags, mode_t mode, int *fd) {
     int64_t rc = raw_syscall3(SYS_OPEN, reinterpret_cast<uint64_t>(pathname),
                               static_cast<uint64_t>(flags), static_cast<uint64_t>(mode));
     if (rc < 0) return static_cast<int>(-rc);
     *fd = static_cast<int>(rc);
-    fd_track_set(*fd, pathname);
     return 0;
 }
 
@@ -217,10 +179,14 @@ int sys_open(const char *pathname, int flags, mode_t mode, int *fd) {
 #if !defined(MLIBC_BUILDING_RTLD) && !defined(MLIBC_BUILDING_RTDL)
 
 int sys_openat(int dirfd, const char *path, int flags, mode_t mode, int *fd) {
-    char resolved[512];
-    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
-    if (err != 0) return err;
-    return sys_open(resolved, flags, mode, fd);
+    int64_t rc = raw_syscall4(SYS_OPENAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(dirfd)),
+                              reinterpret_cast<uint64_t>(path),
+                              static_cast<uint64_t>(flags),
+                              static_cast<uint64_t>(mode));
+    if (rc < 0) return static_cast<int>(-rc);
+    *fd = static_cast<int>(rc);
+    return 0;
 }
 
 int sys_open_dir(const char *path, int *handle) {
@@ -261,7 +227,6 @@ int sys_read_entries(int handle, void *buffer, size_t max_size, size_t *bytes_re
 }
 
 int sys_close(int fd) {
-    fd_track_clear(fd);
     int64_t rc = raw_syscall1(SYS_CLOSE, static_cast<uint64_t>(fd));
     return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
@@ -290,7 +255,7 @@ int sys_seek(int fd, off_t offset, int whence, off_t *new_offset) {
     return 0;
 }
 
-int sys_stat(fsfd_target fsfdt, int fd, const char *path, int, struct stat *statbuf) {
+int sys_stat(fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
     eagleos_stat est;
     int64_t rc = -EINVAL;
     if (fsfdt == fsfd_target::fd) {
@@ -298,14 +263,11 @@ int sys_stat(fsfd_target fsfdt, int fd, const char *path, int, struct stat *stat
     } else if (fsfdt == fsfd_target::path) {
         rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(path), reinterpret_cast<uint64_t>(&est));
     } else if (fsfdt == fsfd_target::fd_path) {
-        if (!path || path[0] == '\0') {
-            rc = raw_syscall2(SYS_FSTAT, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&est));
-        } else {
-            char resolved[512];
-            int err = fd_resolve_at(fd, path, resolved, sizeof(resolved));
-            if (err != 0) return err;
-            rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(resolved), reinterpret_cast<uint64_t>(&est));
-        }
+        rc = raw_syscall4(SYS_FSTATAT,
+                          static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                          reinterpret_cast<uint64_t>(path ? path : ""),
+                          reinterpret_cast<uint64_t>(&est),
+                          static_cast<uint64_t>(flags));
     } else {
         return ENOSYS;
     }
@@ -313,7 +275,6 @@ int sys_stat(fsfd_target fsfdt, int fd, const char *path, int, struct stat *stat
     translate_stat(est, statbuf);
     return 0;
 }
-
 
 int sys_tcgetattr(int fd, struct termios *attr) {
     eagleos_termios et{};
@@ -413,6 +374,20 @@ uid_t sys_geteuid() { return static_cast<uid_t>(raw_syscall0(SYS_GETEUID)); }
 gid_t sys_getgid()  { return static_cast<gid_t>(raw_syscall0(SYS_GETGID)); }
 gid_t sys_getegid() { return static_cast<gid_t>(raw_syscall0(SYS_GETEGID)); }
 
+int sys_getpgid(pid_t pid, pid_t *pgid) {
+    int64_t rc = raw_syscall1(SYS_GETPGID, static_cast<uint64_t>(static_cast<int64_t>(pid)));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (pgid) *pgid = static_cast<pid_t>(rc);
+    return 0;
+}
+
+int sys_setpgid(pid_t pid, pid_t pgid) {
+    int64_t rc = raw_syscall2(SYS_SETPGID,
+                              static_cast<uint64_t>(static_cast<int64_t>(pid)),
+                              static_cast<uint64_t>(static_cast<int64_t>(pgid)));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
 int sys_getcwd(char *buffer, size_t size) {
     int64_t rc = raw_syscall2(SYS_GETCWD, reinterpret_cast<uint64_t>(buffer), size);
     return (rc < 0) ? static_cast<int>(-rc) : 0;
@@ -434,26 +409,28 @@ int sys_rmdir(const char *path) {
 }
 
 int sys_mkdirat(int dirfd, const char *path, mode_t mode) {
-    char resolved[512];
-    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
-    if (err != 0) return err;
-    return sys_mkdir(resolved, mode);
-}
-
-int sys_unlinkat(int dirfd, const char *path, int flags) {
-    char resolved[512];
-    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
-    if (err != 0) return err;
-    uint64_t num = (flags & AT_REMOVEDIR) ? SYS_RMDIR : SYS_UNLINK;
-    int64_t rc = raw_syscall1(num, reinterpret_cast<uint64_t>(resolved));
+    int64_t rc = raw_syscall3(SYS_MKDIRAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(dirfd)),
+                              reinterpret_cast<uint64_t>(path),
+                              static_cast<uint64_t>(mode));
     return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
-int sys_faccessat(int dirfd, const char *pathname, int mode, int) {
-    char resolved[512];
-    int err = fd_resolve_at(dirfd, pathname, resolved, sizeof(resolved));
-    if (err != 0) return err;
-    return sys_access(resolved, mode);
+int sys_unlinkat(int dirfd, const char *path, int flags) {
+    int64_t rc = raw_syscall3(SYS_UNLINKAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(dirfd)),
+                              reinterpret_cast<uint64_t>(path),
+                              static_cast<uint64_t>(flags));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    int64_t rc = raw_syscall4(SYS_FACCESSAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(dirfd)),
+                              reinterpret_cast<uint64_t>(pathname),
+                              static_cast<uint64_t>(static_cast<int64_t>(mode)),
+                              static_cast<uint64_t>(flags));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
 int sys_link(const char *old_path, const char *new_path) {
@@ -468,7 +445,9 @@ int sys_access(const char *path, int mode) {
 }
 
 int sys_kill(int pid, int sig) {
-    int64_t rc = raw_syscall2(SYS_KILL, static_cast<uint64_t>(pid), static_cast<uint64_t>(sig));
+    int64_t rc = raw_syscall2(SYS_KILL,
+                              static_cast<uint64_t>(static_cast<int64_t>(pid)),
+                              static_cast<uint64_t>(static_cast<int64_t>(sig)));
     return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
@@ -504,7 +483,6 @@ int sys_uname(struct utsname *buf) {
     return 0;
 }
 
-
 int sys_umask(mode_t mode, mode_t *old) {
     static mode_t current_umask = 022;
     if (old) {
@@ -527,12 +505,10 @@ int sys_sigaction(int signum, const struct sigaction *__restrict act,
         if (signum == SIGKILL || signum == SIGSTOP) {
             return EINVAL;
         }
-        if (signum < 32) {
-            uint64_t handler = (act->sa_handler == SIG_IGN) ? 1ULL : 0ULL;
-            int64_t rc = raw_syscall2(SYS_SIGACTION, static_cast<uint64_t>(signum), handler);
-            if (rc < 0) {
-                return static_cast<int>(-rc);
-            }
+        uint64_t handler = (act->sa_handler == SIG_IGN) ? 1ULL : 0ULL;
+        int64_t rc = raw_syscall2(SYS_SIGACTION, static_cast<uint64_t>(signum), handler);
+        if (rc < 0) {
+            return static_cast<int>(-rc);
         }
         saved_actions[signum] = *act;
     }
@@ -540,26 +516,19 @@ int sys_sigaction(int signum, const struct sigaction *__restrict act,
 }
 
 int sys_sigprocmask(int how, const sigset_t *__restrict set, sigset_t *__restrict retrieve) {
-    static sigset_t current_mask{};
-    if (retrieve) {
-        *retrieve = current_mask;
-    }
+    uint64_t new_mask = 0;
+    uint64_t old_mask = 0;
     if (set) {
-        auto *dst = reinterpret_cast<unsigned char *>(&current_mask);
-        const auto *src = reinterpret_cast<const unsigned char *>(set);
-        if (how == SIG_BLOCK) {
-            for (size_t i = 0; i < sizeof(sigset_t); i++) {
-                dst[i] |= src[i];
-            }
-        } else if (how == SIG_UNBLOCK) {
-            for (size_t i = 0; i < sizeof(sigset_t); i++) {
-                dst[i] &= static_cast<unsigned char>(~src[i]);
-            }
-        } else if (how == SIG_SETMASK) {
-            current_mask = *set;
-        } else {
-            return EINVAL;
-        }
+        new_mask = static_cast<uint64_t>(set->sig[0]);
+    }
+    int64_t rc = raw_syscall3(SYS_SIGPROCMASK,
+                              static_cast<uint64_t>(static_cast<int64_t>(how)),
+                              set ? reinterpret_cast<uint64_t>(&new_mask) : 0ULL,
+                              retrieve ? reinterpret_cast<uint64_t>(&old_mask) : 0ULL);
+    if (rc < 0) return static_cast<int>(-rc);
+    if (retrieve) {
+        memset(retrieve, 0, sizeof(*retrieve));
+        retrieve->sig[0] = static_cast<unsigned long>(old_mask);
     }
     return 0;
 }
@@ -577,25 +546,28 @@ int sys_rename(const char *path, const char *new_path) {
 }
 
 int sys_renameat(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
-    char old_resolved[512];
-    char new_resolved[512];
-    int err = fd_resolve_at(olddirfd, old_path, old_resolved, sizeof(old_resolved));
-    if (err != 0) return err;
-    err = fd_resolve_at(newdirfd, new_path, new_resolved, sizeof(new_resolved));
-    if (err != 0) return err;
-    return sys_rename(old_resolved, new_resolved);
+    int64_t rc = raw_syscall4(SYS_RENAMEAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(olddirfd)),
+                              reinterpret_cast<uint64_t>(old_path),
+                              static_cast<uint64_t>(static_cast<int64_t>(newdirfd)),
+                              reinterpret_cast<uint64_t>(new_path));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
-int sys_readlink(const char *path, void *, size_t, ssize_t *) {
+int sys_readlinkat(int dirfd, const char *path, void *, size_t, ssize_t *) {
     if (!path) return EFAULT;
+    eagleos_stat est;
+    int64_t rc = raw_syscall4(SYS_FSTATAT,
+                              static_cast<uint64_t>(static_cast<int64_t>(dirfd)),
+                              reinterpret_cast<uint64_t>(path),
+                              reinterpret_cast<uint64_t>(&est),
+                              EAGLEOS_AT_SYMLINK_NOFOLLOW);
+    if (rc < 0) return static_cast<int>(-rc);
     return EINVAL;
 }
 
-int sys_readlinkat(int dirfd, const char *path, void *buffer, size_t max_size, ssize_t *length) {
-    char resolved[512];
-    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
-    if (err != 0) return err;
-    return sys_readlink(resolved, buffer, max_size, length);
+int sys_readlink(const char *path, void *buffer, size_t max_size, ssize_t *length) {
+    return sys_readlinkat(AT_FDCWD, path, buffer, max_size, length);
 }
 
 #endif // !MLIBC_BUILDING_RTLD

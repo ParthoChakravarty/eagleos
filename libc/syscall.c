@@ -32,6 +32,19 @@ static inline int64_t syscall3(uint64_t num, uint64_t a1, uint64_t a2, uint64_t 
     return ret;
 }
 
+static inline int64_t syscall4(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    int64_t ret;
+    register uint64_t r10 __asm__("r10") = a4;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
 static inline int64_t syscall6(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
                                uint64_t a4, uint64_t a5, uint64_t a6)
 {
@@ -132,6 +145,58 @@ int sys_ftruncate(int fd, uint64_t length)
 int sys_rename(const char *oldpath, const char *newpath)
 {
     return (int)syscall2(SYS_RENAME, (uint64_t)(uintptr_t)oldpath, (uint64_t)(uintptr_t)newpath);
+}
+
+int sys_openat(int dirfd, const char *path, uint32_t flags, uint32_t mode)
+{
+    return (int)syscall4(SYS_OPENAT, (uint64_t)(int64_t)dirfd,
+                         (uint64_t)(uintptr_t)path, (uint64_t)flags, (uint64_t)mode);
+}
+
+int sys_fstatat(int dirfd, const char *path, struct eagleos_stat *out, uint32_t flags)
+{
+    return (int)syscall4(SYS_FSTATAT, (uint64_t)(int64_t)dirfd,
+                         (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)out, (uint64_t)flags);
+}
+
+int sys_mkdirat(int dirfd, const char *path, uint32_t mode)
+{
+    return (int)syscall3(SYS_MKDIRAT, (uint64_t)(int64_t)dirfd,
+                         (uint64_t)(uintptr_t)path, (uint64_t)mode);
+}
+
+int sys_unlinkat(int dirfd, const char *path, uint32_t flags)
+{
+    return (int)syscall3(SYS_UNLINKAT, (uint64_t)(int64_t)dirfd,
+                         (uint64_t)(uintptr_t)path, (uint64_t)flags);
+}
+
+int sys_faccessat(int dirfd, const char *path, int mode, uint32_t flags)
+{
+    return (int)syscall4(SYS_FACCESSAT, (uint64_t)(int64_t)dirfd,
+                         (uint64_t)(uintptr_t)path, (uint64_t)(int64_t)mode, (uint64_t)flags);
+}
+
+int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
+{
+    return (int)syscall4(SYS_RENAMEAT, (uint64_t)(int64_t)olddirfd, (uint64_t)(uintptr_t)oldpath,
+                         (uint64_t)(int64_t)newdirfd, (uint64_t)(uintptr_t)newpath);
+}
+
+int sys_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask)
+{
+    return (int)syscall3(SYS_SIGPROCMASK, (uint64_t)(int64_t)how,
+                         (uint64_t)(uintptr_t)new_mask, (uint64_t)(uintptr_t)old_mask);
+}
+
+int sys_setpgid(int pid, int pgid)
+{
+    return (int)syscall2(SYS_SETPGID, (uint64_t)(int64_t)pid, (uint64_t)(int64_t)pgid);
+}
+
+int sys_getpgid(int pid)
+{
+    return (int)syscall1(SYS_GETPGID, (uint64_t)(int64_t)pid);
 }
 
 int64_t sys_getcwd(char *buf, size_t size)

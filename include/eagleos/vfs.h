@@ -24,6 +24,14 @@
 #define VFS_O_DIRECTORY 0x10000U
 #define VFS_O_CLOEXEC 0x80000U
 
+/* POSIX *at() constants */
+#define VFS_AT_FDCWD            (-100)
+#define VFS_AT_SYMLINK_NOFOLLOW 0x100U
+#define VFS_AT_REMOVEDIR        0x200U
+#define VFS_AT_EACCESS          0x200U
+#define VFS_AT_SYMLINK_FOLLOW   0x400U
+#define VFS_AT_EMPTY_PATH       0x1000U
+
 /* Per-FD flags */
 #define VFS_FD_CLOEXEC 0x0001U
 
@@ -105,6 +113,7 @@ struct vfs_file {
     uint64_t offset;
     uint32_t flags;
     uint32_t refcount;
+    int mount_id;
     spinlock_t lock;
 };
 
@@ -162,5 +171,20 @@ int vfs_rmdir(const char *cwd, const char *path);
 int vfs_ftruncate(struct vfs_fd_table *table, int fd, uint64_t new_size);
 int vfs_rename(const char *cwd, const char *oldpath, const char *newpath);
 int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dirent *out);
+
+/* Native vnode-relative *at() operations (mount-crossing aware) */
+int vfs_openat(struct vfs_fd_table *table, const char *cwd, int dirfd,
+               const char *path, uint32_t flags, uint32_t mode);
+int vfs_fstatat(struct vfs_fd_table *table, const char *cwd, int dirfd,
+                const char *path, struct vfs_stat *out, uint32_t flags);
+int vfs_mkdirat(struct vfs_fd_table *table, const char *cwd, int dirfd,
+                const char *path, uint32_t mode);
+int vfs_unlinkat(struct vfs_fd_table *table, const char *cwd, int dirfd,
+                 const char *path, uint32_t flags);
+int vfs_faccessat(struct vfs_fd_table *table, const char *cwd, int dirfd,
+                  const char *path, int mode, uint32_t flags);
+int vfs_renameat(struct vfs_fd_table *table, const char *cwd,
+                 int olddirfd, const char *oldpath,
+                 int newdirfd, const char *newpath);
 
 #endif

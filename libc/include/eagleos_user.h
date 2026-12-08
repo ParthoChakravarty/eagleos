@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.9.0-9.1A ABI: 0..46) */
+/* Syscall wrappers (v0.9.0-9.1B ABI: 0..55) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -27,6 +27,15 @@ int sys_unlink(const char *path);
 int sys_rmdir(const char *path);
 int sys_ftruncate(int fd, uint64_t length);
 int sys_rename(const char *oldpath, const char *newpath);
+int sys_openat(int dirfd, const char *path, uint32_t flags, uint32_t mode);
+int sys_fstatat(int dirfd, const char *path, struct eagleos_stat *out, uint32_t flags);
+int sys_mkdirat(int dirfd, const char *path, uint32_t mode);
+int sys_unlinkat(int dirfd, const char *path, uint32_t flags);
+int sys_faccessat(int dirfd, const char *path, int mode, uint32_t flags);
+int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+int sys_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask);
+int sys_setpgid(int pid, int pgid);
+int sys_getpgid(int pid);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);

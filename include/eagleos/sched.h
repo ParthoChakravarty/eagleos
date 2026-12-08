@@ -27,6 +27,7 @@ enum kthread_state {
 struct kthread_info {
     uint32_t tid;
     uint32_t ppid;
+    uint32_t pgid;
     enum kthread_state state;
     bool is_user;
     uint64_t ticks;
@@ -63,6 +64,9 @@ uint64_t sched_get_fs_base(void);
 /* POSIX signals */
 int sched_send_signal(int pid, int sig);
 int sched_set_sigaction(int sig, uint64_t handler);
+int sched_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask);
+int sched_setpgid(int pid, int pgid);
+int sched_getpgid(int pid);
 bool sched_has_pending_fatal_signal(void);
 void sched_check_pending_signals(void);
 

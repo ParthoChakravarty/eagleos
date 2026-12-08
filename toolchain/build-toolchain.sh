@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.9.0-9.1A Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
+# EagleOS v0.9.0-9.1B Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
 # Target triple: x86_64-eagleos
 # Usage:
 #   ./toolchain/build-toolchain.sh            # Run all steps (1..5)
