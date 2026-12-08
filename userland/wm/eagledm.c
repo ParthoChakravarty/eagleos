@@ -174,7 +174,7 @@ static void mark_topbar_dirty(void)
 
 static void mark_sysmenu_dirty(void)
 {
-    mark_dirty(4, TOPBAR_H, 190, 6 * 26 + 16);
+    mark_dirty(4, TOPBAR_H, 190, 7 * 26 + 16);
 }
 
 static void get_dock_geometry(int *dx_out, int *dy_out, int *dw_out, int *item_w_out)
@@ -502,27 +502,43 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
     }
 }
 
+static bool dock_has_label_ci(const char *label)
+{
+    for (int i = 0; i < g_dm.dock_count; i++) {
+        const char *a = g_dm.dock[i].label;
+        const char *b = label;
+        bool same = true;
+        while (*a || *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+            if (ca != cb) { same = false; break; }
+            a++; b++;
+        }
+        if (same) { return true; }
+    }
+    return false;
+}
+
+static void add_dock_launcher(const char *label, const char *bundle_bin,
+                              const char *fallback_bin, uint32_t accent)
+{
+    if (g_dm.dock_count >= MAX_DOCK_APPS - 1) { return; }
+    const char *chosen = (bundle_bin && access(bundle_bin, X_OK) == 0) ? bundle_bin : fallback_bin;
+    snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "%.19s", label);
+    snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "%.255s", chosen);
+    g_dm.dock[g_dm.dock_count].accent_rgb = accent;
+    g_dm.dock[g_dm.dock_count].kind = 0;
+    g_dm.dock_count++;
+}
+
 static void scan_dock_apps(void)
 {
     g_dm.dock_count = 0;
 
-    snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "SysMon");
-    snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/sysmon");
-    g_dm.dock[g_dm.dock_count].accent_rgb = UI_COL_ACCENT_LIGHT;
-    g_dm.dock[g_dm.dock_count].kind = 0;
-    g_dm.dock_count++;
-
-    snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "FontView");
-    snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/fontview");
-    g_dm.dock[g_dm.dock_count].accent_rgb = 0xA855F7U;
-    g_dm.dock[g_dm.dock_count].kind = 0;
-    g_dm.dock_count++;
-
-    snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "HelloGUI");
-    snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path), "/bin/guihello");
-    g_dm.dock[g_dm.dock_count].accent_rgb = UI_COL_SUCCESS;
-    g_dm.dock[g_dm.dock_count].kind = 0;
-    g_dm.dock_count++;
+    add_dock_launcher("Terminal", "/mnt/Applications/Terminal.app/terminal", "/bin/terminal", UI_COL_ACCENT_LIGHT);
+    add_dock_launcher("Files",    "/mnt/Applications/Files.app/files",       "/bin/files",    UI_COL_WARN);
+    add_dock_launcher("SysMon",   NULL,                                      "/bin/sysmon",   UI_COL_SUCCESS);
+    add_dock_launcher("FontView", NULL,                                      "/bin/fontview", 0xA855F7U);
 
     /* Auto-discover installed .app bundles in /mnt/Applications */
     DIR *d = opendir("/mnt/Applications");
@@ -564,7 +580,7 @@ static void scan_dock_apps(void)
             }
             fclose(fp);
 
-            if (name[0] != '\0' && bin[0] != '\0') {
+            if (name[0] != '\0' && bin[0] != '\0' && !dock_has_label_ci(name)) {
                 snprintf(g_dm.dock[g_dm.dock_count].label, sizeof(g_dm.dock[0].label), "%.15s", name);
                 snprintf(g_dm.dock[g_dm.dock_count].exec_path, sizeof(g_dm.dock[0].exec_path),
                          "/mnt/Applications/%.120s/%.60s", ent->d_name, bin);
@@ -681,16 +697,17 @@ static void draw_topbar(void)
 static void draw_sys_menu_dropdown(void)
 {
     if (!g_dm.sys_menu_open) { return; }
-    static const char *items[6] = {
+    static const char *items[7] = {
+        "Terminal",
+        "Files",
         "System Monitor",
         "Font & Widget View",
-        "HelloGUI Studio",
         "Exit to Shell",
         "Reboot",
         "Shutdown"
     };
     int mx = 6, my = TOPBAR_H + 2, mw = 176, row_h = 26;
-    int mh = 6 * row_h + 8;
+    int mh = 7 * row_h + 8;
     if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
                          mx, my, mx + mw + 6, my + mh + 6)) {
         return;
@@ -702,12 +719,12 @@ static void draw_sys_menu_dropdown(void)
     ui_draw_outline(s, mx, my, mw, mh, 0x475569U);
 
     int lh = ui_font_line_height(g_dm.ui_font);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         int ry = my + 4 + i * row_h;
         bool hover = (g_dm.mx >= mx && g_dm.mx < mx + mw &&
                       g_dm.my >= ry && g_dm.my < ry + row_h);
         if (hover) { ui_fill_rect(s, mx + 3, ry, mw - 6, row_h, UI_COL_SURFACE); }
-        uint32_t col = (i >= 4) ? 0xFCA5A5U : UI_COL_TEXT_DIM;
+        uint32_t col = (i >= 5) ? 0xFCA5A5U : UI_COL_TEXT_DIM;
         ui_draw_text(s, g_dm.ui_font, mx + 12, ry + (row_h - lh) / 2, items[i], col);
     }
 }
@@ -860,19 +877,24 @@ static bool handle_topbar_click(int mx, int my)
 static bool handle_sys_menu_click(int mx, int my)
 {
     if (!g_dm.sys_menu_open) { return false; }
-    int x0 = 6, y0 = TOPBAR_H + 2, mw = 176, row_h = 26, mh = 6 * row_h + 8;
+    int x0 = 6, y0 = TOPBAR_H + 2, mw = 176, row_h = 26, mh = 7 * row_h + 8;
     g_dm.sys_menu_open = false;
     mark_topbar_dirty();
     mark_sysmenu_dirty();
     if (mx < x0 || mx >= x0 + mw || my < y0 || my >= y0 + mh) { return false; }
 
     int idx = (my - (y0 + 4)) / row_h;
-    if (idx == 0) { spawn_detached("/bin/sysmon"); }
-    else if (idx == 1) { spawn_detached("/bin/fontview"); }
-    else if (idx == 2) { spawn_detached("/bin/guihello"); }
-    else if (idx == 3) { g_dm.running = false; }
-    else if (idx == 4) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
-    else if (idx == 5) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
+    if (idx == 0) {
+        spawn_detached(access("/mnt/Applications/Terminal.app/terminal", X_OK) == 0
+                           ? "/mnt/Applications/Terminal.app/terminal" : "/bin/terminal");
+    } else if (idx == 1) {
+        spawn_detached(access("/mnt/Applications/Files.app/files", X_OK) == 0
+                           ? "/mnt/Applications/Files.app/files" : "/bin/files");
+    } else if (idx == 2) { spawn_detached("/bin/sysmon"); }
+    else if (idx == 3) { spawn_detached("/bin/fontview"); }
+    else if (idx == 4) { g_dm.running = false; }
+    else if (idx == 5) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
+    else if (idx == 6) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
     return true;
 }
 
@@ -927,7 +949,7 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
 
     int dock_top = (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B;
     if (old_my >= dock_top - 4 || g_dm.my >= dock_top - 4) { mark_dock_dirty(); }
-    if (g_dm.sys_menu_open && (old_mx < 190 || g_dm.mx < 190) && (old_my < 220 || g_dm.my < 220)) {
+    if (g_dm.sys_menu_open && (old_mx < 190 || g_dm.mx < 190) && (old_my < 250 || g_dm.my < 250)) {
         mark_sysmenu_dirty();
     }
 
@@ -1119,8 +1141,10 @@ int main(int argc, char **argv)
     mark_dirty_all();
 
     if (demo_mode) {
-        spawn_detached("/bin/sysmon");
-        spawn_detached("/bin/fontview");
+        spawn_detached(access("/mnt/Applications/Terminal.app/terminal", X_OK) == 0
+                           ? "/mnt/Applications/Terminal.app/terminal" : "/bin/terminal");
+        spawn_detached(access("/mnt/Applications/Files.app/files", X_OK) == 0
+                           ? "/mnt/Applications/Files.app/files" : "/bin/files");
     }
 
     while (g_dm.running) {

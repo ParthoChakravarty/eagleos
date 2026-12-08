@@ -108,11 +108,17 @@ open-source software compiles cleanly for EagleOS.
   - Built the Ring 3 compositor and desktop shell **`/bin/eagledm`** over `/run/eagle-wm.sock` (`include/eagleos/wm.h` 128-byte IPC frames) + `/dev/shm/wm_<id>` zero-copy client surfaces: translucent dark-slate Top Panel (System Menu with `eagled` Reboot/Shutdown, focused-app Global Menu bar, live RTC clock), floating Bottom Dock (built-in launchers + auto-discovered `/mnt/Applications/*.app` bundles + minimized window tiles), Z-order/focus/drag/minimize/close chrome, and crisp 9×18 anti-aliased text (`include/eagleos/font_aa.h`).
   - Shipped two separate-process GUI clients (**`/bin/sysmon`** live kernel/NIC telemetry + **`/bin/guihello`** interactive paint & keyboard-focus studio) and `eagledm --demo` launcher.
 
-- **v0.11.0-11.3 (Current — Phase 11.3: Dirty-Rect Compositor, `/lib/libeagleui.so`, & Runtime TrueType Typography)**:
+- **v0.11.0-11.3 (Phase 11.3: Dirty-Rect Compositor, `/lib/libeagleui.so`, & Runtime TrueType Typography)**:
   - Upgraded **`/bin/eagledm`** with pre-rendered wallpaper caching and **dirty-rectangle compositing** (cursor moves, window drags, 1 Hz RTC clock updates, and client `WM_MSG_DAMAGE` boxes only redraw and copy changed scanline segments to VRAM).
   - Built the shared GUI toolkit **`/lib/libeagleui.so`** (`include/eagleos/ui.h`, `userland/libeagleui/ttf.c`, `eagleui.c`) with a self-contained pure-C runtime TrueType (`.ttf`) outline rasterizer (4×4 supersampled non-zero winding AA, simple & compound glyphs, 256-slot LRU glyph cache, and built-in 9×18 AA fallback), clipped 2D rounded-rect primitives, and reusable Dark Slate widgets (`ui_card`, `ui_button`, `ui_progressbar`, `ui_textbox`, `ui_scrollbox`).
   - Bundled `LiberationSans-Regular.ttf` and `LiberationMono-Regular.ttf` in `/usr/share/fonts/` (available even on RAMFS-only bare-metal USB boots) and added optional `ports/freetype.sh`.
   - Refactored `eagledm`, `sysmon`, and `guihello` to link dynamically against `-leagleui` (eliminating per-app font/widget duplication) and added **`/bin/fontview`** (multi-size TrueType & widget showcase).
+
+- **v0.11.0 (Current — Phase 11.4 Complete: `Terminal.app`, `Files.app`, GUI `HelloApp.app`, & Non-Blocking Desktop IPC)**:
+  - Baked in non-blocking `AF_UNIX` (`F_SETFL`/`F_GETFL` `O_NONBLOCK` + 16 KiB `UNIX_RING_CAP`), non-blocking `VFS_TYPE_PIPE` reads, `/bin/sh` EOF exit on closed pipes, `eagledm` non-blocking atomic TX queues (`POLLOUT`), and mouse/scroll burst coalescing in both `eagledm` and `libeagleui.so`.
+  - Shipped **`Terminal.app`** (`userland/wm/terminal.c` -> `/mnt/Applications/Terminal.app` + `/bin/terminal`): interactive GUI terminal emulator running `/bin/sh` over pipes with ANSI SGR colors, cursor movement, arrow keys, Tab completion, `Ctrl+C`, and 240-line mouse-wheel scrollback.
+  - Shipped **`Files.app`** (`userland/wm/files.c` -> `/mnt/Applications/Files.app` + `/bin/files`): native GUI file manager with quick navigation (`Up`, `/`, `/mnt`, `Apps`, `Trash`), sorted scrollable directory list, live text preview, double-click `.app` bundle launching, and `/mnt/.Trash` Move-to-Trash + Empty Trash.
+  - Upgraded **`HelloApp.app`** (`userland/examples/helloapp.c`) into a hybrid native GUI + headless CLI `.app` bundle dynamically linked to `/lib/libeagleui.so`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

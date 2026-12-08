@@ -1,0 +1,487 @@
+/*
+ * EagleOS v0.11.0 Terminal.app (/mnt/Applications/Terminal.app/terminal, /bin/terminal)
+ * Interactive GUI terminal emulator running /bin/sh over bidirectional pipes:
+ *   - Multiplexes /run/eagle-wm.sock and shell stdout/stderr via poll() + O_NONBLOCK
+ *   - Renders in LiberationMono-Regular.ttf (13px) via /lib/libeagleui.so
+ *   - Supports ANSI SGR colors, cursor movement (\b, \r, \x1b[C/D, \x1b[K, \x1b[2J),
+ *     Tab completion, Up/Down history arrows, Ctrl+C, and mouse-wheel scrollback.
+ */
+#include <eagleos/ui.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define TERM_MAX_ROWS   240
+#define TERM_MAX_COLS   96
+#define TERM_VIS_ROWS   17
+#define TERM_VIS_COLS   48
+#define TERM_PAD_X      8
+#define TERM_PAD_Y      6
+
+struct term_cell {
+    char ch;
+    uint32_t fg;
+};
+
+struct term_line {
+    struct term_cell cells[TERM_MAX_COLS];
+    int len;
+};
+
+enum ansi_state {
+    ANSI_NORM = 0,
+    ANSI_ESC,
+    ANSI_CSI
+};
+
+struct terminal {
+    struct term_line lines[TERM_MAX_ROWS];
+    int total_lines; /* number of active lines [1..TERM_MAX_ROWS] */
+    int cur_row;     /* 0-based index into lines[] */
+    int cur_col;     /* 0-based column */
+    int scroll_back; /* 0 = pinned to bottom, >0 = lines scrolled up */
+
+    uint32_t cur_fg;
+    bool bold;
+    enum ansi_state esc;
+    int csi_params[4];
+    int csi_n;
+    int csi_val;
+    bool csi_has_digit;
+
+    pid_t shell_pid;
+    int in_fd;       /* write to child shell stdin */
+    int out_fd;      /* read from child shell stdout/stderr (O_NONBLOCK) */
+};
+
+static uint32_t ansi_color(int code, bool bright)
+{
+    static const uint32_t norm[8] = {
+        0x1E293BU, 0xF87171U, 0x4ADE80U, 0xFBBF24U,
+        0x60A5FAU, 0xC084FCU, 0x22D3EEU, 0xE2E8F0U
+    };
+    static const uint32_t hi[8] = {
+        0x64748BU, 0xFCA5A5U, 0x86EFACU, 0xFDE68AU,
+        0x93C5FDU, 0xD8B4FEU, 0x67E8F9U, 0xF8FAFCU
+    };
+    if (code >= 30 && code <= 37) { return bright ? hi[code - 30] : norm[code - 30]; }
+    if (code >= 90 && code <= 97) { return hi[code - 90]; }
+    return UI_COL_TEXT;
+}
+
+static void term_clear_line(struct term_line *ln)
+{
+    for (int i = 0; i < TERM_MAX_COLS; i++) {
+        ln->cells[i].ch = ' ';
+        ln->cells[i].fg = UI_COL_TEXT;
+    }
+    ln->len = 0;
+}
+
+static void term_reset_buffer(struct terminal *t)
+{
+    for (int i = 0; i < TERM_MAX_ROWS; i++) { term_clear_line(&t->lines[i]); }
+    t->total_lines = 1;
+    t->cur_row = 0;
+    t->cur_col = 0;
+    t->scroll_back = 0;
+    t->cur_fg = UI_COL_TEXT;
+    t->bold = false;
+    t->esc = ANSI_NORM;
+}
+
+static void term_newline(struct terminal *t)
+{
+    t->cur_col = 0;
+    if (t->cur_row + 1 < TERM_MAX_ROWS) {
+        t->cur_row++;
+        if (t->cur_row + 1 > t->total_lines) {
+            t->total_lines = t->cur_row + 1;
+            term_clear_line(&t->lines[t->cur_row]);
+        }
+    } else {
+        memmove(&t->lines[0], &t->lines[1], (size_t)(TERM_MAX_ROWS - 1) * sizeof(struct term_line));
+        term_clear_line(&t->lines[TERM_MAX_ROWS - 1]);
+        t->cur_row = TERM_MAX_ROWS - 1;
+        t->total_lines = TERM_MAX_ROWS;
+    }
+    t->scroll_back = 0;
+}
+
+static void term_apply_csi(struct terminal *t, char final_ch)
+{
+    if (t->csi_has_digit && t->csi_n < 4) {
+        t->csi_params[t->csi_n++] = t->csi_val;
+    }
+    int p0 = (t->csi_n > 0) ? t->csi_params[0] : 0;
+
+    if (final_ch == 'm') {
+        if (t->csi_n == 0) {
+            t->cur_fg = UI_COL_TEXT;
+            t->bold = false;
+        } else {
+            for (int i = 0; i < t->csi_n; i++) {
+                int p = t->csi_params[i];
+                if (p == 0) { t->cur_fg = UI_COL_TEXT; t->bold = false; }
+                else if (p == 1) { t->bold = true; }
+                else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) {
+                    t->cur_fg = ansi_color(p, t->bold);
+                } else if (p == 39) {
+                    t->cur_fg = UI_COL_TEXT;
+                }
+            }
+        }
+    } else if (final_ch == 'K') {
+        struct term_line *ln = &t->lines[t->cur_row];
+        for (int c = t->cur_col; c < TERM_MAX_COLS; c++) {
+            ln->cells[c].ch = ' ';
+            ln->cells[c].fg = UI_COL_TEXT;
+        }
+        if (ln->len > t->cur_col) { ln->len = t->cur_col; }
+    } else if (final_ch == 'J') {
+        if (p0 == 2 || p0 == 3) { term_reset_buffer(t); }
+    } else if (final_ch == 'H' || final_ch == 'f') {
+        t->cur_col = 0;
+    } else if (final_ch == 'D') {
+        int n = (p0 > 0) ? p0 : 1;
+        t->cur_col -= n;
+        if (t->cur_col < 0) { t->cur_col = 0; }
+    } else if (final_ch == 'C') {
+        int n = (p0 > 0) ? p0 : 1;
+        t->cur_col += n;
+        if (t->cur_col >= TERM_VIS_COLS) { t->cur_col = TERM_VIS_COLS - 1; }
+    }
+}
+
+static void term_feed_char(struct terminal *t, char ch)
+{
+    if (t->esc == ANSI_ESC) {
+        if (ch == '[') {
+            t->esc = ANSI_CSI;
+            t->csi_n = 0;
+            t->csi_val = 0;
+            t->csi_has_digit = false;
+        } else {
+            t->esc = ANSI_NORM;
+        }
+        return;
+    }
+    if (t->esc == ANSI_CSI) {
+        if (ch >= '0' && ch <= '9') {
+            t->csi_val = t->csi_val * 10 + (ch - '0');
+            t->csi_has_digit = true;
+            return;
+        }
+        if (ch == ';') {
+            if (t->csi_n < 4) { t->csi_params[t->csi_n++] = t->csi_has_digit ? t->csi_val : 0; }
+            t->csi_val = 0;
+            t->csi_has_digit = false;
+            return;
+        }
+        if (ch == '?') { return; }
+        term_apply_csi(t, ch);
+        t->esc = ANSI_NORM;
+        return;
+    }
+
+    if (ch == 0x1B) { t->esc = ANSI_ESC; return; }
+    if (ch == '\r') { t->cur_col = 0; return; }
+    if (ch == '\n') { term_newline(t); return; }
+    if (ch == '\b') {
+        if (t->cur_col > 0) { t->cur_col--; }
+        return;
+    }
+    if (ch == '\t') {
+        int next_tab = (t->cur_col + 4) & ~3;
+        while (t->cur_col < next_tab && t->cur_col < TERM_VIS_COLS) {
+            term_feed_char(t, ' ');
+        }
+        return;
+    }
+    if ((uint8_t)ch < 0x20U || (uint8_t)ch == 0x7FU) { return; }
+
+    if (t->cur_col >= TERM_VIS_COLS) {
+        term_newline(t);
+    }
+    struct term_line *ln = &t->lines[t->cur_row];
+    ln->cells[t->cur_col].ch = ch;
+    ln->cells[t->cur_col].fg = t->cur_fg;
+    t->cur_col++;
+    if (t->cur_col > ln->len) { ln->len = t->cur_col; }
+    t->scroll_back = 0;
+}
+
+static void term_feed_str(struct terminal *t, const char *s)
+{
+    while (*s != '\0') { term_feed_char(t, *s++); }
+}
+
+static void term_stop_shell(struct terminal *t)
+{
+    if (t->in_fd >= 0)  { close(t->in_fd);  t->in_fd = -1; }
+    if (t->out_fd >= 0) { close(t->out_fd); t->out_fd = -1; }
+    if (t->shell_pid > 0) {
+        (void)kill(t->shell_pid, SIGTERM);
+        (void)waitpid(t->shell_pid, NULL, WNOHANG);
+        t->shell_pid = -1;
+    }
+}
+
+static bool term_start_shell(struct terminal *t, int wm_sock_fd, int wm_shm_fd)
+{
+    term_stop_shell(t);
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0) { return false; }
+    if (pipe(out_p) != 0) {
+        close(in_p[0]); close(in_p[1]);
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        return false;
+    }
+    if (pid == 0) {
+        (void)dup2(in_p[0], 0);
+        (void)dup2(out_p[1], 1);
+        (void)dup2(out_p[1], 2);
+        close(in_p[0]); close(in_p[1]);
+        close(out_p[0]); close(out_p[1]);
+        if (wm_sock_fd > 2) { close(wm_sock_fd); }
+        if (wm_shm_fd > 2)  { close(wm_shm_fd); }
+
+        char *argv[2] = { "/bin/sh", NULL };
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+
+    close(in_p[0]);
+    close(out_p[1]);
+
+    int fl = fcntl(out_p[0], F_GETFL, 0);
+    if (fl >= 0) { (void)fcntl(out_p[0], F_SETFL, fl | O_NONBLOCK); }
+
+    t->shell_pid = pid;
+    t->in_fd = in_p[1];
+    t->out_fd = out_p[0];
+    return true;
+}
+
+static void term_send_bytes(struct terminal *t, const char *data, size_t len)
+{
+    if (t->in_fd < 0 || !data || len == 0U) { return; }
+    (void)write(t->in_fd, data, len);
+}
+
+static void term_render(struct ui_window *w, struct terminal *t, ui_font_t *mono)
+{
+    ui_win_begin_frame(w);
+    struct ui_surface *s = &w->surf;
+    ui_fill_rect(s, 0, 0, s->width, s->height, 0x0B1120U);
+
+    int cell_w = ui_text_width(mono, "M");
+    if (cell_w < 6) { cell_w = 8; }
+    int line_h = ui_font_line_height(mono);
+    if (line_h < 14) { line_h = 16; }
+
+    int vis_rows = (s->height - TERM_PAD_Y * 2) / line_h;
+    if (vis_rows < 1) { vis_rows = 1; }
+    if (vis_rows > TERM_VIS_ROWS) { vis_rows = TERM_VIS_ROWS; }
+
+    int max_scroll = (t->total_lines > vis_rows) ? (t->total_lines - vis_rows) : 0;
+    if (t->scroll_back < 0) { t->scroll_back = 0; }
+    if (t->scroll_back > max_scroll) { t->scroll_back = max_scroll; }
+
+    int top_row = (t->total_lines > vis_rows) ? (t->total_lines - vis_rows - t->scroll_back) : 0;
+    if (top_row < 0) { top_row = 0; }
+
+    /* Draw visible rows in runs of matching color for fast TTF rendering */
+    char run_buf[TERM_MAX_COLS + 1];
+    for (int vr = 0; vr < vis_rows; vr++) {
+        int r = top_row + vr;
+        if (r >= t->total_lines) { break; }
+        int py = TERM_PAD_Y + vr * line_h;
+        const struct term_line *ln = &t->lines[r];
+
+        int c = 0;
+        while (c < ln->len) {
+            if (ln->cells[c].ch == ' ') { c++; continue; }
+            uint32_t fg = ln->cells[c].fg;
+            int start_c = c;
+            int n = 0;
+            while (c < ln->len && ln->cells[c].fg == fg && n < TERM_MAX_COLS) {
+                run_buf[n++] = ln->cells[c++].ch;
+            }
+            run_buf[n] = '\0';
+            ui_draw_text(s, mono, TERM_PAD_X + start_c * cell_w, py, run_buf, fg);
+        }
+
+        /* Draw cursor block on active line when not scrolled back */
+        if (r == t->cur_row && t->scroll_back == 0) {
+            int cx = TERM_PAD_X + t->cur_col * cell_w;
+            if (w->input.focused) {
+                ui_fill_rect(s, cx, py + 1, cell_w, line_h - 2, UI_COL_ACCENT_LIGHT);
+                if (t->cur_col < ln->len && ln->cells[t->cur_col].ch != ' ') {
+                    char cstr[2] = { ln->cells[t->cur_col].ch, '\0' };
+                    ui_draw_text(s, mono, cx, py, cstr, 0x0B1120U);
+                }
+            } else {
+                ui_draw_outline(s, cx, py + 1, cell_w, line_h - 2, UI_COL_MUTED);
+            }
+        }
+    }
+
+    /* Subtle scrollback indicator bar on right edge */
+    if (max_scroll > 0) {
+        int track_x = s->width - 6;
+        int track_h = s->height - 8;
+        ui_fill_rect(s, track_x, 4, 4, track_h, 0x1E293BU);
+        int thumb_h = (track_h * vis_rows) / t->total_lines;
+        if (thumb_h < 18) { thumb_h = 18; }
+        int pos = max_scroll - t->scroll_back;
+        int thumb_y = 4 + ((track_h - thumb_h) * pos) / max_scroll;
+        ui_fill_rect(s, track_x, thumb_y, 4, thumb_h, UI_COL_ACCENT_LIGHT);
+    }
+
+    ui_win_end_frame(w);
+}
+
+int main(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+
+    struct ui_window w;
+    if (!ui_win_create(&w, "Terminal", 408, 286, 16, 42)) {
+        fprintf(stderr, "terminal: cannot connect to %s (start eagledm first)\n", EAGLE_WM_SOCK_PATH);
+        return 1;
+    }
+    (void)ui_win_set_menu(&w, "Clear|Restart|Quit");
+
+    ui_font_t *mono = ui_font_load(UI_FONT_MONO_PATH, 13);
+    struct terminal *term = (struct terminal *)calloc(1U, sizeof(*term));
+    if (!term) { ui_font_free(mono); ui_win_destroy(&w); return 1; }
+    term->in_fd = -1;
+    term->out_fd = -1;
+    term->shell_pid = -1;
+    term_reset_buffer(term);
+
+    if (!term_start_shell(term, w.sock_fd, w.shm_fd)) {
+        term_feed_str(term, "\x1b[31mFailed to spawn /bin/sh\x1b[0m\n");
+    }
+
+    bool running = true;
+    bool dirty = true;
+
+    while (running) {
+        if (dirty) {
+            term_render(&w, term, mono);
+            dirty = false;
+        }
+
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        pfds[nfds].fd = w.sock_fd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+
+        if (term->out_fd >= 0) {
+            pfds[nfds].fd = term->out_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(pfds, nfds, 100);
+        if (pr < 0) {
+            if (errno == EINTR) { continue; }
+            break;
+        }
+
+        /* 1. Drain child shell output (non-blocking burst) */
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            char buf[512];
+            for (int burst = 0; burst < 16; burst++) {
+                ssize_t n = read(term->out_fd, buf, sizeof(buf));
+                if (n > 0) {
+                    for (ssize_t i = 0; i < n; i++) { term_feed_char(term, buf[i]); }
+                    dirty = true;
+                } else if (n == 0) {
+                    term_feed_str(term, "\n\x1b[90m[shell exited — click Restart in Top Panel]\x1b[0m\n");
+                    term_stop_shell(term);
+                    dirty = true;
+                    break;
+                } else {
+                    break; /* EAGAIN */
+                }
+            }
+        }
+
+        /* 2. Drain compositor events */
+        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            struct eagle_wm_msg ev;
+            int rc = ui_win_poll(&w, &ev, 0);
+            if (rc < 0) { break; }
+            if (rc > 0) {
+                if (ev.type == WM_MSG_CLOSE_REQ) {
+                    running = false;
+                } else if (ev.type == WM_MSG_FOCUS) {
+                    dirty = true;
+                } else if (ev.type == WM_MSG_MENU_ACT) {
+                    if (ev.a == 0) {
+                        term_reset_buffer(term);
+                        term_send_bytes(term, "\n", 1U);
+                        dirty = true;
+                    } else if (ev.a == 1) {
+                        term_reset_buffer(term);
+                        (void)term_start_shell(term, w.sock_fd, w.shm_fd);
+                        dirty = true;
+                    } else if (ev.a == 2) {
+                        running = false;
+                    }
+                } else if (ev.type == WM_MSG_MOUSE && w.input.wheel_dz != 0) {
+                    term->scroll_back += (int)w.input.wheel_dz * 3;
+                    dirty = true;
+                } else if (ev.type == WM_MSG_KEY && w.input.key_pressed) {
+                    uint16_t sc = w.input.key_scancode;
+                    uint32_t cp = w.input.key_cp;
+                    if (sc == 0x148U) { term_send_bytes(term, "\x1b[A", 3U); }
+                    else if (sc == 0x150U) { term_send_bytes(term, "\x1b[B", 3U); }
+                    else if (sc == 0x14DU) { term_send_bytes(term, "\x1b[C", 3U); }
+                    else if (sc == 0x14BU) { term_send_bytes(term, "\x1b[D", 3U); }
+                    else if (sc == 0x147U) { term_send_bytes(term, "\x1b[H", 3U); }
+                    else if (sc == 0x14FU) { term_send_bytes(term, "\x1b[F", 3U); }
+                    else if (sc == 0x153U) { term_send_bytes(term, "\x1b[3~", 4U); }
+                    else if (cp == 0x03U) {
+                        char c = 0x03;
+                        term_send_bytes(term, &c, 1U);
+                    } else if (cp > 0U && cp < 0x80U) {
+                        char c = (char)cp;
+                        term_send_bytes(term, &c, 1U);
+                    }
+                    term->scroll_back = 0;
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    term_stop_shell(term);
+    free(term);
+    ui_font_free(mono);
+    ui_win_destroy(&w);
+    return 0;
+}

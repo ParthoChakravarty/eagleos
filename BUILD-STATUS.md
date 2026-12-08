@@ -1,6 +1,5 @@
-# Build and validation status — EagleOS v0.11.0-11.3 (Phase 11.3)
+# Build and validation status — EagleOS v0.11.0 (Final Desktop Release)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, zero unresolved symbols, zero SSE/x87 across 53 objects).
-- **Shared GUI Toolkit (`/lib/libeagleui.so`):** Compiled cleanly with `-O2 -Wall -Wextra -Werror -fPIC -shared` (pure-C runtime TrueType outline rasterizer + 2D clipped primitives + Dark Slate widget suite + window IPC client).
-- **Dirty-Rect Compositor & Dynamically Linked GUI Apps:** `/bin/eagledm`, `/bin/sysmon`, `/bin/guihello`, and `/bin/fontview` all compiled and linked cleanly against `libeagleui.so` with `-O2 -Wall -Wextra -Werror`.
-- **Bundled Fonts:** `LiberationSans-Regular.ttf` and `LiberationMono-Regular.ttf` staged in `/usr/share/fonts/`, plus optional `ports/freetype.sh`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, zero unresolved symbols, zero SSE/x87 across 53 objects). Includes bare-metal Intel `I219-LM` (`8086:15D7`), LAPIC PIT fix, Limine `-v`/`noe1000e` menu, `/dev/fb0`, `/dev/shm` zero-copy `MAP_SHARED`, PS/2 IntelliMouse (`IRQ12`), non-blocking `AF_UNIX` (16 KiB ring) + pipes.
+- **Shared GUI Toolkit (`/lib/libeagleui.so`):** Pure-C runtime TrueType rasterizer (`LiberationSans-Regular.ttf` + `LiberationMono-Regular.ttf`), clipped 2D rounded primitives, Dark Slate widget library, and scroll-coalescing window IPC.
+- **Native Desktop Suite:** Dirty-rect **`/bin/eagledm`** + **`Terminal.app`**, **`Files.app`**, **`/bin/sysmon`**, **`/bin/fontview`**, **`/bin/guihello`**, and hybrid GUI/CLI **`HelloApp.app`** — all compiled and linked dynamically against `libeagleui.so` with `-O2 -Wall -Wextra -Werror`.

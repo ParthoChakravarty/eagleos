@@ -17,7 +17,7 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 
 INDEX_FILE="${OUT_DIR}/INDEX.toml"
 cat > "${INDEX_FILE}" <<'EOF'
-# EagleOS v0.10.1 Package Repository Index
+# EagleOS v0.11.0 Package Repository Index
 format = "eagleos-repo-v1"
 arch = "x86_64"
 EOF
@@ -74,7 +74,8 @@ if [ -x "${REPO_ROOT}/toolchain/prefix/bin/x86_64-eagleos-gcc" ]; then
     SYSROOT="${REPO_ROOT}/toolchain/prefix/sysroot"
     "${REPO_ROOT}/toolchain/prefix/bin/x86_64-eagleos-gcc" --sysroot="${SYSROOT}" \
         -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
-        "${REPO_ROOT}/userland/examples/helloapp.c" -o "${HELLOAPP_BIN}"
+        -I"${REPO_ROOT}/include" \
+        "${REPO_ROOT}/userland/examples/helloapp.c" -leagleui -o "${HELLOAPP_BIN}"
     "${REPO_ROOT}/toolchain/prefix/bin/x86_64-eagleos-strip" --strip-all "${HELLOAPP_BIN}"
 
     cat > "${STAGE_DIR}/helloapp-icon.txt" <<'EOF'

@@ -1195,7 +1195,7 @@ int64_t vfs_read(struct vfs_fd_table *table, int fd, void *buf, size_t count)
     spinlock_irq_restore(&file->lock, irq);
 
     if ((fl & VFS_O_NONBLOCK) != 0U &&
-        file->node->type == VFS_TYPE_CHARDEV &&
+        (file->node->type == VFS_TYPE_CHARDEV || file->node->type == VFS_TYPE_PIPE) &&
         file->node->ops->poll != NULL) {
         int rev = file->node->ops->poll(file->node, 0x0001U);
         if ((rev & (0x0001 | 0x0010 | 0x0008)) == 0) {

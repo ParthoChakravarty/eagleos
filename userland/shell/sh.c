@@ -294,7 +294,9 @@ static bool read_line_interactive(char *buf, size_t cap)
 
     for (;;) {
         char ch = '\0';
-        if (sys_read(0, &ch, 1U) <= 0) { continue; }
+        int64_t r = sys_read(0, &ch, 1U);
+        if (r == 0) { return false; }
+        if (r < 0) { continue; }
         if (ch == '\r') { ch = '\n'; }
 
         if (ch == '\n') {
