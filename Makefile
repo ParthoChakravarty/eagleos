@@ -31,6 +31,7 @@ SOURCES := \
     kernel/drivers/lapic.c \
     kernel/drivers/pci.c \
     kernel/drivers/pic.c \
+    kernel/drivers/rtc.c \
     kernel/drivers/serial.c \
     kernel/drivers/virtio_blk.c \
     kernel/core/console.c \
@@ -90,8 +91,10 @@ USER_BINS := \
     $(USER_BUILD)/bin/grep \
     $(USER_BUILD)/bin/wc \
     $(USER_BUILD)/bin/ln \
+    $(USER_BUILD)/bin/date \
     $(USER_BUILD)/bin/sleep \
     $(USER_BUILD)/bin/forktest \
+    $(USER_BUILD)/bin/abitest \
     $(USER_BUILD)/bin/faulttest
 
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
@@ -141,23 +144,28 @@ USER_LDFLAGS := \
     -Wl,-m,elf_x86_64 \
     -Wl,-T,userland/user.ld
 
-QEMU_DISK_ARGS := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
+QEMU_VIDEO_ARGS := -vga none -device VGA,edid=on,xres=800,yres=600 -display gtk,zoom-to-fit=on
+QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device virtio-blk-pci,drive=disk0,disable-legacy=off
 
-.PHONY: all kernel userland initramfs disk image iso run run-iso run-bios font check clean help
+.PHONY: all kernel userland initramfs disk image iso run run-iso run-bios font toolchain check clean help
 
 all: image
 
 help:
-	@echo "Targets: all image kernel userland initramfs disk iso run run-iso run-bios font check clean"
+	@echo "Targets: all image kernel userland initramfs disk iso run run-iso run-bios font toolchain check clean"
 	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release | FONT_TTF=/path/to/FiraCode.ttf"
 	@echo "  font      Regenerate anti-aliased console_font.h (auto-detects Fira Code on Fedora)"
+	@echo "  toolchain Build x86_64-eagleos Binutils + GCC + static mlibc + mlibc_hello"
 	@echo "  disk      Create a persistent 16 MiB ext2 disk image at build/disk.img"
 	@echo "  image     Build kernel, Ring 3 userland, initramfs, and UEFI ESP directory"
 	@echo "  iso       Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
-	@echo "  run       Boot UEFI image in QEMU with persistent VirtIO-blk ext2 disk"
+	@echo "  run       Boot UEFI image in QEMU (auto 800x600 EDID + persistent ext2 disk)"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
+
+toolchain:
+	./toolchain/build-toolchain.sh
 
 kernel: $(KERNEL)
 userland: $(USER_BINS)
@@ -213,6 +221,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed
+	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
 	@printf "Hello from persistent ext2 storage on /dev/vda!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 16M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
@@ -253,6 +262,7 @@ iso: $(KERNEL) $(INITRAMFS) $(BUILD)/limine
 run: image $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_DISK_ARGS) \
 	    -serial stdio -monitor none
@@ -260,17 +270,18 @@ run: image $(DISK_IMG)
 run-iso: iso $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
 	    -cdrom $(ISO) -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
 
 run-bios: iso $(DISK_IMG)
-	$(QEMU) -machine q35 -m 512M -cpu qemu64 -cdrom $(ISO) \
+	$(QEMU) -machine q35 -m 512M -cpu qemu64 $(QEMU_VIDEO_ARGS) -cdrom $(ISO) \
 	    -boot d $(QEMU_DISK_ARGS) -serial stdio -monitor none
 
 check: $(KERNEL) $(USER_BINS)
 	@echo "Checking kernel ELF (must have zero unresolved symbols and zero SSE/x87)..."
 	readelf -h $(KERNEL) | grep -E 'Class:|Machine:|Entry point'
 	@! nm -u $(KERNEL) | grep . || { echo "Unresolved symbols found in kernel."; exit 1; }
-	@! objdump -d $(KERNEL) | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 instructions in kernel."; exit 1; }
+	@! objdump -d $(KERNEL) | grep -E '%xmm|%ymm|%mm[0-7]|[[:blank:]](fld|fst)[a-z]*[[:blank:]]' || { echo "Unexpected SSE/x87 instructions in kernel."; exit 1; }
 	@echo "Checking Ring 3 userland ELF64 binaries..."
 	@for bin in $(USER_BINS); do \
 	    ! nm -u "$$bin" | grep . || { echo "Unresolved symbols in $$bin"; exit 1; }; \

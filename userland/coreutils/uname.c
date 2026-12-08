@@ -1,20 +1,5 @@
 #include <eagleos_user.h>
 
-static void read_hostname(char *out, size_t cap)
-{
-    strlcpy(out, "eagleos", cap);
-    int fd = sys_open("/etc/hostname", EAGLEOS_O_RDONLY, 0);
-    if (fd < 0) { return; }
-    int64_t n = sys_read(fd, out, cap - 1U);
-    (void)sys_close(fd);
-    if (n > 0) {
-        out[n] = '\0';
-        for (size_t i = 0; out[i] != '\0'; i++) {
-            if (out[i] == '\n' || out[i] == '\r') { out[i] = '\0'; break; }
-        }
-    }
-}
-
 int main(int argc, char **argv, char **envp)
 {
     (void)envp;
@@ -40,14 +25,14 @@ int main(int argc, char **argv, char **envp)
         }
     }
 
-    char host[64];
-    read_hostname(host, sizeof(host));
+    struct eagleos_utsname u;
+    if (sys_uname(&u) < 0) { return 1; }
 
     bool sp = false;
-    if (show_s) { print("EagleOS"); sp = true; }
-    if (show_n) { if (sp) { putc_fd(1, ' '); } print(host); sp = true; }
-    if (show_r) { if (sp) { putc_fd(1, ' '); } print("0.7.0"); sp = true; }
-    if (show_m) { if (sp) { putc_fd(1, ' '); } print("x86_64"); }
+    if (show_s) { print(u.sysname); sp = true; }
+    if (show_n) { if (sp) { putc_fd(1, ' '); } print(u.nodename); sp = true; }
+    if (show_r) { if (sp) { putc_fd(1, ' '); } print(u.release); sp = true; }
+    if (show_m) { if (sp) { putc_fd(1, ' '); } print(u.machine); }
     putc_fd(1, '\n');
     return 0;
 }

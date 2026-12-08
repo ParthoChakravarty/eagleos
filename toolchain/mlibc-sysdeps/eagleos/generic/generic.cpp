@@ -1,0 +1,543 @@
+#include <signal.h>
+#include <bits/ensure.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mlibc/all-sysdeps.hpp>
+#include <mlibc/debug.hpp>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <eagleos/syscall.h>
+
+namespace {
+
+inline int64_t raw_syscall0(uint64_t num) {
+    int64_t ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(num) : "rcx", "r11", "memory");
+    return ret;
+}
+
+inline int64_t raw_syscall1(uint64_t num, uint64_t a1) {
+    int64_t ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(num), "D"(a1) : "rcx", "r11", "memory");
+    return ret;
+}
+
+inline int64_t raw_syscall2(uint64_t num, uint64_t a1, uint64_t a2) {
+    int64_t ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(num), "D"(a1), "S"(a2) : "rcx", "r11", "memory");
+    return ret;
+}
+
+inline int64_t raw_syscall3(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
+    int64_t ret;
+    asm volatile("syscall" : "=a"(ret) : "a"(num), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+    return ret;
+}
+
+inline int64_t raw_syscall6(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5, uint64_t a6) {
+    int64_t ret;
+    register uint64_t r10 asm("r10") = a4;
+    register uint64_t r8 asm("r8") = a5;
+    register uint64_t r9 asm("r9") = a6;
+    asm volatile("syscall"
+                 : "=a"(ret)
+                 : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+                 : "rcx", "r11", "memory");
+    return ret;
+}
+
+void translate_stat(const eagleos_stat &src, struct stat *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->st_ino = src.st_ino;
+    dst->st_nlink = src.st_nlink;
+    dst->st_size = static_cast<off_t>(src.st_size);
+    dst->st_blksize = 4096;
+    dst->st_blocks = (dst->st_size + 511) / 512;
+
+    mode_t ftype = S_IFREG;
+    if (src.st_type == EAGLEOS_TYPE_DIR) ftype = S_IFDIR;
+    else if (src.st_type == EAGLEOS_TYPE_CHARDEV) ftype = S_IFCHR;
+    else if (src.st_type == EAGLEOS_TYPE_PIPE) ftype = S_IFIFO;
+    dst->st_mode = ftype | (src.st_mode & 07777U);
+}
+
+} // namespace
+
+namespace mlibc {
+
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
+#endif
+
+static constexpr int FD_PATH_MAX_FDS = 64;
+extern char eagleos_fd_paths[FD_PATH_MAX_FDS][256];
+
+static void fd_track_clear(int fd) {
+    if (fd >= 0 && fd < FD_PATH_MAX_FDS) {
+        eagleos_fd_paths[fd][0] = '\0';
+    }
+}
+
+static void fd_track_set(int fd, const char *path) {
+    if (fd < 0 || fd >= FD_PATH_MAX_FDS || !path || !path[0]) return;
+    size_t len = strlen(path);
+    if (len < sizeof(eagleos_fd_paths[fd])) {
+        memcpy(eagleos_fd_paths[fd], path, len + 1);
+    } else {
+        eagleos_fd_paths[fd][0] = '\0';
+    }
+}
+
+static int fd_resolve_at(int dirfd, const char *path, char *out, size_t out_sz) {
+    if (!path) return EFAULT;
+    if (path[0] == '/' || dirfd == AT_FDCWD) {
+        size_t len = strlen(path);
+        if (len >= out_sz) return ENAMETOOLONG;
+        memcpy(out, path, len + 1);
+        return 0;
+    }
+    if (dirfd < 0) return EBADF;
+    if (dirfd >= FD_PATH_MAX_FDS || eagleos_fd_paths[dirfd][0] == '\0') return ENOSYS;
+    const char *base = eagleos_fd_paths[dirfd];
+    size_t blen = strlen(base);
+    size_t plen = strlen(path);
+    bool need_slash = (blen > 0 && base[blen - 1] != '/');
+    if (blen + (need_slash ? 1 : 0) + plen >= out_sz) return ENAMETOOLONG;
+    memcpy(out, base, blen);
+    size_t pos = blen;
+    if (need_slash) out[pos++] = '/';
+    memcpy(out + pos, path, plen + 1);
+    return 0;
+}
+
+
+#if defined(MLIBC_BUILDING_RTLD) || defined(MLIBC_BUILDING_RTDL) || !defined(MLIBC_STATIC_BUILD)
+
+void sys_libc_log(const char *message) {
+    size_t len = 0;
+    while (message[len] != '\0') len++;
+    raw_syscall3(SYS_WRITE, 2, reinterpret_cast<uint64_t>(message), len);
+    const char nl = '\n';
+    raw_syscall3(SYS_WRITE, 2, reinterpret_cast<uint64_t>(&nl), 1);
+}
+
+[[noreturn]] void sys_libc_panic() {
+    sys_libc_log("mlibc: fatal panic in EagleOS process");
+    raw_syscall1(SYS_EXIT, 127);
+    __builtin_unreachable();
+}
+
+[[noreturn]] void sys_exit(int status) {
+    raw_syscall1(SYS_EXIT, static_cast<uint64_t>(static_cast<int64_t>(status)));
+    __builtin_unreachable();
+}
+
+int sys_tcb_set(void *pointer) {
+    int64_t rc = raw_syscall1(SYS_TCB_SET, reinterpret_cast<uint64_t>(pointer));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_futex_tid() {
+    return static_cast<int>(raw_syscall0(SYS_GETPID));
+}
+
+int sys_futex_wait(int *, int, const struct timespec *) {
+    return ENOSYS;
+}
+
+int sys_futex_wake(int *) {
+    return 0;
+}
+
+int sys_anon_allocate(size_t size, void **pointer) {
+    int64_t rc = raw_syscall6(
+        SYS_MMAP, 0, size,
+        EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+        EAGLEOS_MAP_PRIVATE | EAGLEOS_MAP_ANONYMOUS,
+        static_cast<uint64_t>(-1LL), 0
+    );
+    if (rc < 0) return static_cast<int>(-rc);
+    *pointer = reinterpret_cast<void *>(rc);
+    return 0;
+}
+
+int sys_anon_free(void *pointer, size_t size) {
+    int64_t rc = raw_syscall2(SYS_MUNMAP, reinterpret_cast<uint64_t>(pointer), size);
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_vm_map(void *hint, size_t size, int prot, int flags, int fd, off_t offset, void **window) {
+    int64_t rc = raw_syscall6(
+        SYS_MMAP,
+        reinterpret_cast<uint64_t>(hint),
+        size,
+        static_cast<uint64_t>(prot),
+        static_cast<uint64_t>(flags),
+        static_cast<uint64_t>(static_cast<int64_t>(fd)),
+        static_cast<uint64_t>(offset)
+    );
+    if (rc < 0) return static_cast<int>(-rc);
+    *window = reinterpret_cast<void *>(rc);
+    return 0;
+}
+
+int sys_vm_unmap(void *pointer, size_t size) {
+    int64_t rc = raw_syscall2(SYS_MUNMAP, reinterpret_cast<uint64_t>(pointer), size);
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_vm_protect(void *pointer, size_t size, int prot) {
+    int64_t rc = raw_syscall3(SYS_MPROTECT, reinterpret_cast<uint64_t>(pointer),
+                              size, static_cast<uint64_t>(prot));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+char eagleos_fd_paths[FD_PATH_MAX_FDS][256];
+
+int sys_open(const char *pathname, int flags, mode_t mode, int *fd) {
+    int64_t rc = raw_syscall3(SYS_OPEN, reinterpret_cast<uint64_t>(pathname),
+                              static_cast<uint64_t>(flags), static_cast<uint64_t>(mode));
+    if (rc < 0) return static_cast<int>(-rc);
+    *fd = static_cast<int>(rc);
+    fd_track_set(*fd, pathname);
+    return 0;
+}
+
+#endif // MLIBC_BUILDING_RTLD || !MLIBC_STATIC_BUILD
+
+#if !defined(MLIBC_BUILDING_RTLD) && !defined(MLIBC_BUILDING_RTDL)
+
+int sys_openat(int dirfd, const char *path, int flags, mode_t mode, int *fd) {
+    char resolved[512];
+    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
+    if (err != 0) return err;
+    return sys_open(resolved, flags, mode, fd);
+}
+
+int sys_open_dir(const char *path, int *handle) {
+    return sys_open(path, EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0, handle);
+}
+
+int sys_read_entries(int handle, void *buffer, size_t max_size, size_t *bytes_read) {
+    if (max_size < sizeof(struct dirent)) {
+        return EINVAL;
+    }
+
+    eagleos_dirent kent;
+    int64_t n = raw_syscall3(SYS_GETDENTS, static_cast<uint64_t>(handle),
+                             reinterpret_cast<uint64_t>(&kent), 1);
+    if (n < 0) return static_cast<int>(-n);
+    if (n == 0) {
+        *bytes_read = 0;
+        return 0;
+    }
+
+    auto *out = reinterpret_cast<struct dirent *>(buffer);
+    memset(out, 0, sizeof(*out));
+    out->d_ino = kent.ino;
+    out->d_off = 0;
+    out->d_reclen = static_cast<unsigned short>(sizeof(struct dirent));
+    if (kent.type == EAGLEOS_TYPE_DIR) out->d_type = DT_DIR;
+    else if (kent.type == EAGLEOS_TYPE_CHARDEV) out->d_type = DT_CHR;
+    else if (kent.type == EAGLEOS_TYPE_PIPE) out->d_type = DT_FIFO;
+    else out->d_type = DT_REG;
+
+    size_t nlen = strlen(kent.name);
+    if (nlen >= sizeof(out->d_name)) nlen = sizeof(out->d_name) - 1;
+    memcpy(out->d_name, kent.name, nlen);
+    out->d_name[nlen] = '\0';
+
+    *bytes_read = sizeof(struct dirent);
+    return 0;
+}
+
+int sys_close(int fd) {
+    fd_track_clear(fd);
+    int64_t rc = raw_syscall1(SYS_CLOSE, static_cast<uint64_t>(fd));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_read(int fd, void *buf, size_t count, ssize_t *bytes_read) {
+    int64_t rc = raw_syscall3(SYS_READ, static_cast<uint64_t>(fd),
+                              reinterpret_cast<uint64_t>(buf), count);
+    if (rc < 0) return static_cast<int>(-rc);
+    *bytes_read = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+int sys_write(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
+    int64_t rc = raw_syscall3(SYS_WRITE, static_cast<uint64_t>(fd),
+                              reinterpret_cast<uint64_t>(buf), count);
+    if (rc < 0) return static_cast<int>(-rc);
+    *bytes_written = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+int sys_seek(int fd, off_t offset, int whence, off_t *new_offset) {
+    int64_t rc = raw_syscall3(SYS_LSEEK, static_cast<uint64_t>(fd),
+                              static_cast<uint64_t>(offset), static_cast<uint64_t>(whence));
+    if (rc < 0) return static_cast<int>(-rc);
+    *new_offset = static_cast<off_t>(rc);
+    return 0;
+}
+
+int sys_stat(fsfd_target fsfdt, int fd, const char *path, int, struct stat *statbuf) {
+    eagleos_stat est;
+    int64_t rc = -EINVAL;
+    if (fsfdt == fsfd_target::fd) {
+        rc = raw_syscall2(SYS_FSTAT, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&est));
+    } else if (fsfdt == fsfd_target::path) {
+        rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(path), reinterpret_cast<uint64_t>(&est));
+    } else if (fsfdt == fsfd_target::fd_path) {
+        if (!path || path[0] == '\0') {
+            rc = raw_syscall2(SYS_FSTAT, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&est));
+        } else {
+            char resolved[512];
+            int err = fd_resolve_at(fd, path, resolved, sizeof(resolved));
+            if (err != 0) return err;
+            rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(resolved), reinterpret_cast<uint64_t>(&est));
+        }
+    } else {
+        return ENOSYS;
+    }
+    if (rc < 0) return static_cast<int>(-rc);
+    translate_stat(est, statbuf);
+    return 0;
+}
+
+
+int sys_tcgetattr(int fd, struct termios *attr) {
+    eagleos_termios et{};
+    int64_t rc = raw_syscall3(SYS_IOCTL, static_cast<uint64_t>(fd),
+                              EAGLEOS_TCGETS, reinterpret_cast<uint64_t>(&et));
+    if (rc < 0) return static_cast<int>(-rc);
+    memset(attr, 0, sizeof(*attr));
+    if (et.c_lflag & EAGLEOS_ISIG)   attr->c_lflag |= ISIG;
+    if (et.c_lflag & EAGLEOS_ICANON) attr->c_lflag |= ICANON;
+    if (et.c_lflag & EAGLEOS_ECHO)   attr->c_lflag |= ECHO;
+    return 0;
+}
+
+int sys_tcsetattr(int fd, int, const struct termios *attr) {
+    eagleos_termios et{};
+    if (attr->c_lflag & ISIG)   et.c_lflag |= EAGLEOS_ISIG;
+    if (attr->c_lflag & ICANON) et.c_lflag |= EAGLEOS_ICANON;
+    if (attr->c_lflag & ECHO)   et.c_lflag |= EAGLEOS_ECHO;
+    int64_t rc = raw_syscall3(SYS_IOCTL, static_cast<uint64_t>(fd),
+                              EAGLEOS_TCSETS, reinterpret_cast<uint64_t>(&et));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_ioctl(int fd, unsigned long request, void *arg, int *result) {
+    int64_t rc = raw_syscall3(SYS_IOCTL, static_cast<uint64_t>(fd),
+                              static_cast<uint64_t>(request), reinterpret_cast<uint64_t>(arg));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (result) *result = static_cast<int>(rc);
+    return 0;
+}
+
+int sys_isatty(int fd) {
+    int64_t rc = raw_syscall1(SYS_ISATTY, static_cast<uint64_t>(fd));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_fcntl(int fd, int request, va_list args, int *result) {
+    uint64_t arg = 0;
+    if (request == F_DUPFD || request == F_DUPFD_CLOEXEC ||
+        request == F_SETFD || request == F_SETFL) {
+        arg = static_cast<uint64_t>(va_arg(args, int));
+    }
+    int64_t rc = raw_syscall3(SYS_FCNTL, static_cast<uint64_t>(fd),
+                              static_cast<uint64_t>(request), arg);
+    if (rc < 0) return static_cast<int>(-rc);
+    if (result) *result = static_cast<int>(rc);
+    return 0;
+}
+
+int sys_dup(int fd, int, int *newfd) {
+    int64_t rc = raw_syscall1(SYS_DUP, static_cast<uint64_t>(fd));
+    if (rc < 0) return static_cast<int>(-rc);
+    *newfd = static_cast<int>(rc);
+    return 0;
+}
+
+int sys_dup2(int fd, int, int newfd) {
+    int64_t rc = raw_syscall2(SYS_DUP2, static_cast<uint64_t>(fd), static_cast<uint64_t>(newfd));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_pipe(int *fds, int) {
+    int64_t rc = raw_syscall1(SYS_PIPE, reinterpret_cast<uint64_t>(fds));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_fork(pid_t *child) {
+    int64_t rc = raw_syscall0(SYS_FORK);
+    if (rc < 0) return static_cast<int>(-rc);
+    *child = static_cast<pid_t>(rc);
+    return 0;
+}
+
+int sys_execve(const char *path, char *const argv[], char *const[]) {
+    int64_t rc = raw_syscall2(SYS_EXECVE, reinterpret_cast<uint64_t>(path),
+                              reinterpret_cast<uint64_t>(argv));
+    return static_cast<int>(-rc);
+}
+
+int sys_waitpid(pid_t pid, int *status, int flags, struct rusage *, pid_t *ret_pid) {
+    int raw_status = 0;
+    int64_t rc = raw_syscall3(SYS_WAITPID, static_cast<uint64_t>(static_cast<int64_t>(pid)),
+                              reinterpret_cast<uint64_t>(&raw_status), static_cast<uint64_t>(flags));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (status) {
+        *status = (raw_status > 128) ? (raw_status - 128) : ((raw_status & 0xFF) << 8);
+    }
+    *ret_pid = static_cast<pid_t>(rc);
+    return 0;
+}
+
+pid_t sys_getpid()  { return static_cast<pid_t>(raw_syscall0(SYS_GETPID)); }
+pid_t sys_getppid() { return static_cast<pid_t>(raw_syscall0(SYS_GETPPID)); }
+uid_t sys_getuid()  { return static_cast<uid_t>(raw_syscall0(SYS_GETUID)); }
+uid_t sys_geteuid() { return static_cast<uid_t>(raw_syscall0(SYS_GETEUID)); }
+gid_t sys_getgid()  { return static_cast<gid_t>(raw_syscall0(SYS_GETGID)); }
+gid_t sys_getegid() { return static_cast<gid_t>(raw_syscall0(SYS_GETEGID)); }
+
+int sys_getcwd(char *buffer, size_t size) {
+    int64_t rc = raw_syscall2(SYS_GETCWD, reinterpret_cast<uint64_t>(buffer), size);
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_chdir(const char *path) {
+    int64_t rc = raw_syscall1(SYS_CHDIR, reinterpret_cast<uint64_t>(path));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_mkdir(const char *path, mode_t mode) {
+    int64_t rc = raw_syscall2(SYS_MKDIR, reinterpret_cast<uint64_t>(path), static_cast<uint64_t>(mode));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_rmdir(const char *path) {
+    int64_t rc = raw_syscall1(SYS_RMDIR, reinterpret_cast<uint64_t>(path));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_mkdirat(int dirfd, const char *path, mode_t mode) {
+    char resolved[512];
+    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
+    if (err != 0) return err;
+    return sys_mkdir(resolved, mode);
+}
+
+int sys_unlinkat(int dirfd, const char *path, int flags) {
+    char resolved[512];
+    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
+    if (err != 0) return err;
+    uint64_t num = (flags & AT_REMOVEDIR) ? SYS_RMDIR : SYS_UNLINK;
+    int64_t rc = raw_syscall1(num, reinterpret_cast<uint64_t>(resolved));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_faccessat(int dirfd, const char *pathname, int mode, int) {
+    char resolved[512];
+    int err = fd_resolve_at(dirfd, pathname, resolved, sizeof(resolved));
+    if (err != 0) return err;
+    return sys_access(resolved, mode);
+}
+
+int sys_link(const char *old_path, const char *new_path) {
+    int64_t rc = raw_syscall2(SYS_LINK, reinterpret_cast<uint64_t>(old_path),
+                              reinterpret_cast<uint64_t>(new_path));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_access(const char *path, int mode) {
+    int64_t rc = raw_syscall2(SYS_ACCESS, reinterpret_cast<uint64_t>(path), static_cast<uint64_t>(mode));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_kill(int pid, int sig) {
+    int64_t rc = raw_syscall2(SYS_KILL, static_cast<uint64_t>(pid), static_cast<uint64_t>(sig));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_clock_get(int clock, time_t *secs, long *nanos) {
+    eagleos_timespec ts;
+    int64_t rc = raw_syscall2(SYS_CLOCK_GETTIME, static_cast<uint64_t>(clock),
+                              reinterpret_cast<uint64_t>(&ts));
+    if (rc < 0) return static_cast<int>(-rc);
+    *secs = static_cast<time_t>(ts.tv_sec);
+    *nanos = static_cast<long>(ts.tv_nsec);
+    return 0;
+}
+
+int sys_sleep(time_t *secs, long *nanos) {
+    uint64_t ms = static_cast<uint64_t>(*secs) * 1000ULL +
+                  static_cast<uint64_t>(*nanos) / 1000000ULL;
+    raw_syscall1(SYS_SLEEP_MS, ms);
+    *secs = 0;
+    *nanos = 0;
+    return 0;
+}
+
+int sys_uname(struct utsname *buf) {
+    eagleos_utsname u;
+    int64_t rc = raw_syscall1(SYS_UNAME, reinterpret_cast<uint64_t>(&u));
+    if (rc < 0) return static_cast<int>(-rc);
+    memset(buf, 0, sizeof(*buf));
+    memcpy(buf->sysname, u.sysname, sizeof(buf->sysname) < sizeof(u.sysname) ? sizeof(buf->sysname) : sizeof(u.sysname));
+    memcpy(buf->nodename, u.nodename, sizeof(buf->nodename) < sizeof(u.nodename) ? sizeof(buf->nodename) : sizeof(u.nodename));
+    memcpy(buf->release, u.release, sizeof(buf->release) < sizeof(u.release) ? sizeof(buf->release) : sizeof(u.release));
+    memcpy(buf->version, u.version, sizeof(buf->version) < sizeof(u.version) ? sizeof(buf->version) : sizeof(u.version));
+    memcpy(buf->machine, u.machine, sizeof(buf->machine) < sizeof(u.machine) ? sizeof(buf->machine) : sizeof(u.machine));
+    return 0;
+}
+
+#endif // !MLIBC_BUILDING_RTLD
+
+
+int sys_umask(mode_t mode, mode_t *old) {
+    static mode_t current_umask = 022;
+    if (old) {
+        *old = current_umask;
+    }
+    current_umask = mode & 0777;
+    return 0;
+}
+
+int sys_sigaction(int signum, const struct sigaction *__restrict act,
+                  struct sigaction *__restrict oldact) {
+    static struct sigaction saved_actions[65] = {};
+    if (signum < 1 || signum >= 65) {
+        return EINVAL;
+    }
+    if (oldact) {
+        *oldact = saved_actions[signum];
+    }
+    if (act) {
+        if (signum == SIGKILL || signum == SIGSTOP) {
+            return EINVAL;
+        }
+        if (signum < 32) {
+            uint64_t handler = (act->sa_handler == SIG_IGN) ? 1ULL : 0ULL;
+            long rc = raw_syscall2(SYS_SIGACTION, static_cast<uint64_t>(signum), handler);
+            if (rc < 0) {
+                return static_cast<int>(-rc);
+            }
+        }
+        saved_actions[signum] = *act;
+    }
+    return 0;
+}
+
+} // namespace mlibc

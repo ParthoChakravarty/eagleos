@@ -19,13 +19,14 @@
 #define ET_EXEC         2U
 #define EM_X86_64       62U
 #define PT_LOAD         1U
+#define PT_PHDR         6U
 
 #define PF_X            0x1U
 #define PF_W            0x2U
 
 #define ELF_USER_MIN_VA 0x0000000000001000ULL
 #define ELF_USER_MAX_VA 0x00007FFFF0000000ULL
-#define ELF_MAX_FILE    (4U * 1024U * 1024U)
+#define ELF_MAX_FILE    (16U * 1024U * 1024U)
 
 struct elf64_ehdr {
     uint8_t  e_ident[16];
@@ -89,6 +90,7 @@ static int build_initial_user_stack(
     const char *const *argv,
     size_t argc,
     const struct elf64_ehdr *ehdr,
+    uint64_t phdr_vaddr,
     uint64_t *user_rsp_out
 )
 {
@@ -108,7 +110,7 @@ static int build_initial_user_stack(
     }
 
     static const char *const default_env[] = {
-        "PATH=/bin", "HOME=/home/user", "TERM=ansi", "OS=EagleOS"
+        "PATH=/bin:/mnt/bin", "HOME=/home/user", "TERM=ansi", "OS=EagleOS"
     };
     const size_t envc = sizeof(default_env) / sizeof(default_env[0]);
 
@@ -141,17 +143,29 @@ static int build_initial_user_stack(
         if (!write_to_space(space, sp, s, len)) { return -EFAULT; }
     }
 
+    /* Place 16 bytes for AT_RANDOM (used by mlibc startup & stack canary). */
     sp &= ~15ULL;
+    if (sp - 16ULL < stack_bottom + 512U) { return -E2BIG; }
+    sp -= 16ULL;
+    uint64_t random_user_ptr = sp;
+    const uint64_t random_seed[2] = {
+        0x51A7E05864C0FFEEULL ^ ehdr->e_entry ^ phdr_vaddr,
+        0x9E3779B97F4A7C15ULL ^ execfn_user_ptr
+    };
+    if (!write_to_space(space, sp, random_seed, sizeof(random_seed))) { return -EFAULT; }
 
-    const uint64_t auxv[12] = {
+    const uint64_t auxv[18] = {
+        AT_PHDR,   phdr_vaddr,
         AT_PHENT,  (uint64_t)ehdr->e_phentsize,
         AT_PHNUM,  (uint64_t)ehdr->e_phnum,
         AT_PAGESZ, VMM_PAGE_SIZE,
         AT_ENTRY,  ehdr->e_entry,
+        AT_SECURE, 0ULL,
+        AT_RANDOM, random_user_ptr,
         AT_EXECFN, execfn_user_ptr,
         AT_NULL,   0ULL
     };
-    const size_t total_qwords = 1U + argc + 1U + envc + 1U + 12U;
+    const size_t total_qwords = 1U + argc + 1U + envc + 1U + 18U;
     if ((total_qwords & 1U) != 0U) { sp -= 8ULL; }
 
     uint64_t frame_bytes = (uint64_t)total_qwords * sizeof(uint64_t);
@@ -221,12 +235,22 @@ int elf_load_image(
 
     size_t loaded_segments = 0;
     uint64_t highest_va_end = 0x0000000000400000ULL;
+    uint64_t phdr_vaddr = 0ULL;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
         const struct elf64_phdr *ph = (const struct elf64_phdr *)(
             image + ehdr->e_phoff + (uint64_t)i * (uint64_t)ehdr->e_phentsize
         );
+        if (ph->p_type == PT_PHDR) {
+            phdr_vaddr = ph->p_vaddr;
+            continue;
+        }
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) { continue; }
+        if (phdr_vaddr == 0ULL &&
+            ehdr->e_phoff >= ph->p_offset &&
+            ehdr->e_phoff < ph->p_offset + ph->p_filesz) {
+            phdr_vaddr = ph->p_vaddr + (ehdr->e_phoff - ph->p_offset);
+        }
 
         if (ph->p_filesz > ph->p_memsz || ph->p_offset > image_size ||
             ph->p_filesz > image_size - ph->p_offset ||
@@ -284,7 +308,7 @@ int elf_load_image(
     if (loaded_segments == 0) { return -ENOEXEC; }
 
     uint64_t user_rsp = 0;
-    int rc = build_initial_user_stack(space, exec_path, argv, argc, ehdr, &user_rsp);
+    int rc = build_initial_user_stack(space, exec_path, argv, argc, ehdr, phdr_vaddr, &user_rsp);
     if (rc < 0) { return rc; }
 
     out->entry_rip = ehdr->e_entry;

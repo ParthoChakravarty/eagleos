@@ -13,6 +13,7 @@
 #include <eagleos/panic.h>
 #include <eagleos/pipe.h>
 #include <eagleos/pmm.h>
+#include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/spinlock.h>
@@ -26,7 +27,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.7.0"
+#define VERSION_STRING "0.8.0"
 
 static void write_u64(uint64_t value)
 {
@@ -590,8 +591,36 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
+    /* 10. v0.8.0 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    bool abi_ok = false;
+    {
+        int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
+        rtc_get_realtime(&rsec, &rnsec);
+        rtc_get_monotonic(&msec, &mnsec);
+        bool rtc_ok = (rsec >= 1704067200LL) && (rnsec >= 0 && rnsec < 1000000000LL) && (msec >= 0);
+
+        struct vfs_fd_table *fds = vfs_kernel_fd_table();
+        int dfd = vfs_open(fds, "/", "/bin", VFS_O_RDONLY | VFS_O_DIRECTORY | VFS_O_CLOEXEC, 0);
+        bool fd_ok = false;
+        if (dfd >= 0) {
+            struct vfs_stat fst;
+            struct vfs_dirent ents[4];
+            int fflags = vfs_fcntl(fds, dfd, VFS_F_GETFD, 0);
+            int dupfd = vfs_fcntl(fds, dfd, VFS_F_DUPFD, 10U);
+            int dflags = (dupfd >= 0) ? vfs_fcntl(fds, dupfd, VFS_F_GETFD, 0) : -1;
+            int nents = vfs_getdents(fds, dfd, ents, 4U);
+            fd_ok = (vfs_fstat(fds, dfd, &fst) == 0) && (fst.st_type == VFS_TYPE_DIR) &&
+                    (fflags == (int)VFS_FD_CLOEXEC) && (dupfd >= 10) && (dflags == 0) && (nents > 0);
+            if (dupfd >= 0) { (void)vfs_close(fds, dupfd); }
+            (void)vfs_close(fds, dfd);
+        }
+        abi_ok = rtc_ok && fd_ok;
+    }
+    console_write(abi_ok ? "  [PASS] v0.8.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.8.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+
     console_write("Self-test summary: ");
-    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok)
+    console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
                       ? "ALL PASSED\n" : "FAILED\n");
 }
 

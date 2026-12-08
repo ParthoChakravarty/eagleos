@@ -14,6 +14,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define IA32_FS_BASE_MSR 0xC0000100U
+
+static inline void write_fs_base_msr(uint64_t value)
+{
+    uint32_t low = (uint32_t)(value & 0xFFFFFFFFU);
+    uint32_t high = (uint32_t)(value >> 32);
+    __asm__ volatile ("wrmsr" : : "c"(IA32_FS_BASE_MSR), "a"(low), "d"(high) : "memory");
+}
+
 #define KTHREAD_STACK_SIZE  16384U
 #define USER_BRK_MAX_SPAN   (64ULL * 1024ULL * 1024ULL)
 #define USER_MMAP_BASE      0x0000400000000000ULL
@@ -41,6 +50,7 @@ struct kthread {
     uint32_t ignored_signals;
     uint64_t user_entry_rip;
     uint64_t user_initial_rsp;
+    uint64_t user_fs_base;
     uint64_t brk_base;
     uint64_t brk_end;
     uint64_t mmap_next;
@@ -90,6 +100,7 @@ static void user_process_entry(void *arg)
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     vmm_switch_address_space(cur->addr_space);
+    write_fs_base_msr(cur->user_fs_base);
     fpu_restore_state(cur->fpu_state);
     enter_usermode(cur->user_entry_rip, cur->user_initial_rsp);
 }
@@ -101,6 +112,7 @@ static void fork_child_entry(void *arg)
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     vmm_switch_address_space(cur->addr_space);
+    write_fs_base_msr(cur->user_fs_base);
     fpu_restore_state(cur->fpu_state);
     fork_child_return(&cur->fork_frame);
 }
@@ -146,7 +158,10 @@ static void activate_thread_hw_state(struct kthread *prev, const struct kthread 
     }
 
     if (next->is_user) {
+        write_fs_base_msr(next->user_fs_base);
         fpu_restore_state(next->fpu_state);
+    } else {
+        write_fs_base_msr(0ULL);
     }
 }
 
@@ -456,6 +471,7 @@ int process_fork(const struct syscall_frame *parent_frame)
     child->joinable = true;
     child->is_user = true;
     child->ignored_signals = parent->ignored_signals;
+    child->user_fs_base = parent->user_fs_base;
     child->brk_base = parent->brk_base;
     child->brk_end = parent->brk_end;
     child->mmap_next = parent->mmap_next;
@@ -506,6 +522,7 @@ int process_execve(const char *path, const char *const *argv, size_t argc, void 
     cur->addr_space = new_space;
     cur->user_entry_rip = loaded.entry_rip;
     cur->user_initial_rsp = loaded.user_rsp;
+    cur->user_fs_base = 0ULL;
     cur->brk_base = loaded.brk_start;
     cur->brk_end = loaded.brk_start;
     cur->mmap_next = USER_MMAP_BASE;
@@ -519,8 +536,10 @@ int process_execve(const char *path, const char *const *argv, size_t argc, void 
         kfree(old_space);
     }
 
+    if (cur->fd_table != NULL) { vfs_close_cloexec(cur->fd_table); }
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
+    write_fs_base_msr(0ULL);
     fpu_restore_state(cur->fpu_state);
 
     if (free_before_jump != NULL) { kfree(free_before_jump); }
@@ -713,10 +732,20 @@ int64_t process_brk(uint64_t new_brk)
     return (int64_t)cur->brk_end;
 }
 
-int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags)
+int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset)
 {
-    if (!sched_ready || !threads[current_slot].is_user) { return -EINVAL; }
-    if (len == 0 || (flags & EAGLEOS_MAP_ANONYMOUS) == 0U) { return -EINVAL; }
+    if (!sched_ready || !threads[current_slot].is_user || len == 0) { return -EINVAL; }
+
+    bool is_anon = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
+    if (!is_anon) {
+        if (fd < 0 || offset < 0 || ((uint64_t)offset & (VMM_PAGE_SIZE - 1ULL)) != 0) {
+            return -EINVAL;
+        }
+        struct vfs_stat st;
+        int src = vfs_fstat(threads[current_slot].fd_table, fd, &st);
+        if (src < 0) { return src; }
+        if (st.st_type != VFS_TYPE_FILE) { return -ENODEV; }
+    }
 
     struct kthread *cur = &threads[current_slot];
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
@@ -724,12 +753,28 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags)
         return -ENOMEM;
     }
 
-    uint64_t base = (addr != 0 && (addr & (VMM_PAGE_SIZE - 1ULL)) == 0 &&
-                     addr >= USER_MMAP_BASE && addr < USER_MMAP_LIMIT - aligned_len)
-                        ? addr
-                        : cur->mmap_next;
+    uint64_t base;
+    if ((flags & EAGLEOS_MAP_FIXED) != 0U) {
+        if (addr == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
+            addr >= 0x00007F0000000000ULL || aligned_len > 0x00007F0000000000ULL - addr) {
+            return -EINVAL;
+        }
+        base = addr;
+        for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
+            uint64_t old_phys = 0;
+            if (vmm_unmap_page_in(cur->addr_space, base + off, &old_phys)) {
+                void *pv = pmm_phys_to_virt(old_phys);
+                if (pv != NULL) { (void)pmm_free_page(pv); }
+            }
+        }
+    } else if (addr != 0 && (addr & (VMM_PAGE_SIZE - 1ULL)) == 0 &&
+               addr >= USER_MMAP_BASE && addr < USER_MMAP_LIMIT - aligned_len) {
+        base = addr;
+    } else {
+        base = cur->mmap_next;
+    }
 
-    if (base + aligned_len > USER_MMAP_LIMIT) {
+    if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > USER_MMAP_LIMIT) {
         return -ENOMEM;
     }
 
@@ -748,6 +793,13 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags)
             }
             return -ENOMEM;
         }
+
+        if (!is_anon && off < (uint64_t)len) {
+            size_t want = (size_t)VMM_PAGE_SIZE;
+            if (off + want > (uint64_t)len) { want = (size_t)((uint64_t)len - off); }
+            (void)vfs_pread(cur->fd_table, fd, page, want, (uint64_t)offset + off);
+        }
+
         uint64_t phys = pmm_virt_to_phys(page);
         if (!vmm_map_page_in(cur->addr_space, base + off, phys, vmm_flags)) {
             (void)pmm_free_page(page);
@@ -761,10 +813,37 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags)
         }
     }
 
-    if (base + aligned_len > cur->mmap_next) {
+    if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->mmap_next) {
         cur->mmap_next = base + aligned_len;
     }
     return (int64_t)base;
+}
+
+int process_mprotect(uint64_t addr, size_t len, uint32_t prot)
+{
+    if (!sched_ready || !threads[current_slot].is_user || len == 0 ||
+        (addr & (VMM_PAGE_SIZE - 1ULL)) != 0) {
+        return -EINVAL;
+    }
+    bool writable = (prot & EAGLEOS_PROT_WRITE) != 0U;
+    bool executable = (prot & EAGLEOS_PROT_EXEC) != 0U;
+    return vmm_protect_range(threads[current_slot].addr_space, addr, len, writable, executable)
+               ? 0 : -ENOMEM;
+}
+
+int sched_set_fs_base(uint64_t fs_base)
+{
+    if (!sched_ready || !threads[current_slot].is_user) { return -EINVAL; }
+    if (fs_base >= 0x0000800000000000ULL) { return -EINVAL; }
+    threads[current_slot].user_fs_base = fs_base;
+    write_fs_base_msr(fs_base);
+    return 0;
+}
+
+uint64_t sched_get_fs_base(void)
+{
+    if (!sched_ready || !threads[current_slot].is_user) { return 0ULL; }
+    return threads[current_slot].user_fs_base;
 }
 
 int process_munmap(uint64_t addr, size_t len)

@@ -1,15 +1,16 @@
-EagleOS v0.7.0 — Persistent Storage & Hardware Acceleration
-===========================================================
+EagleOS v0.8.0 — mlibc Kernel ABI & x86_64-eagleos Cross-Toolchain
+==================================================================
 Key features active right now:
-  • PCI bus enumeration (pci / lspci) + VirtIO-blk block driver (/dev/vda)
-  • VFS mount table: / (ramfs), /dev (devfs: tty, null, zero), /mnt (ext2)
-  • Full read/write ext2 filesystem with POSIX hardlinks (/bin/ln)
-  • RAM shadow framebuffer backbuffer (zero slow VRAM reads when scrolling)
-  • Fixed piped ls (-1 auto-mode) and child SIGINT Ctrl+C delivery
+  • IA32_FS_BASE Thread-Local Storage (SYS_TCB_SET) across sleep & fork
+  • CMOS RTC wall clock & monotonic clock (SYS_CLOCK_GETTIME, /bin/date)
+  • fstat, fcntl (F_DUPFD, F_GETFD/F_SETFD, O_CLOEXEC on execve), getdents
+  • SYS_UNAME, SYS_ACCESS, SYS_ISATTY, SYS_GETUID/GID, file-backed mmap, mprotect
+  • Automatic resolution: native UEFI GOP on laptops, 800x600 EDID in QEMU
+  • Complete sysdeps/eagleos/ + automated Binutils 2.43.1 + GCC 14.4.0 + mlibc 5.0.0 scripts
 
-Try persistent storage across reboots:
-  echo "Persisted on ext2!" > /mnt/note.txt
-  ln /mnt/note.txt /mnt/note_hardlink.txt
-  stat /mnt/note.txt
-  reboot
-  (after reboot: cat /mnt/note_hardlink.txt)
+Try inside EagleOS:
+  abitest
+  date
+  uname -a
+  selftest
+  forktest

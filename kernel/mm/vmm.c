@@ -746,6 +746,76 @@ void *vmm_map_ro(uint64_t phys, size_t size)
     return vmm_map_physical(phys, size, VMM_FLAG_NO_EXECUTE);
 }
 
+bool vmm_protect_range(
+    struct vmm_address_space *space,
+    uint64_t virt,
+    size_t len,
+    bool writable,
+    bool executable
+)
+{
+    if (!vmm_ready || space == NULL || space->pml4_phys == 0 ||
+        len == 0 || (virt & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
+        virt >= 0x0000800000000000ULL) {
+        return false;
+    }
+
+    uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+    if (aligned_len == 0 || aligned_len > 0x0000800000000000ULL - virt) {
+        return false;
+    }
+
+    bool active = ((read_cr3() & VMM_ADDR_MASK) == space->pml4_phys);
+
+    for (uint64_t addr = virt; addr < virt + aligned_len; addr += VMM_PAGE_SIZE) {
+        if (writable) {
+            (void)vmm_handle_cow_fault(space, addr);
+        }
+
+        uint64_t irq = spinlock_irq_save(&space->lock);
+        const uint64_t *pml4 = phys_to_table(space->pml4_phys);
+        size_t pml4_i = (size_t)((addr >> 39) & 0x1FFU);
+        size_t pdpt_i = (size_t)((addr >> 30) & 0x1FFU);
+        size_t pd_i   = (size_t)((addr >> 21) & 0x1FFU);
+        size_t pt_i   = (size_t)((addr >> 12) & 0x1FFU);
+
+        if ((pml4[pml4_i] & VMM_FLAG_PRESENT) == 0) { spinlock_irq_restore(&space->lock, irq); return false; }
+        const uint64_t *pdpt = phys_to_table(pml4[pml4_i]);
+        if ((pdpt[pdpt_i] & VMM_FLAG_PRESENT) == 0 || (pdpt[pdpt_i] & VMM_FLAG_HUGE_PAGE) != 0) {
+            spinlock_irq_restore(&space->lock, irq); return false;
+        }
+        const uint64_t *pd = phys_to_table(pdpt[pdpt_i]);
+        if ((pd[pd_i] & VMM_FLAG_PRESENT) == 0 || (pd[pd_i] & VMM_FLAG_HUGE_PAGE) != 0) {
+            spinlock_irq_restore(&space->lock, irq); return false;
+        }
+        uint64_t *pt = phys_to_table(pd[pd_i]);
+        uint64_t pte = pt[pt_i];
+        if ((pte & (VMM_FLAG_PRESENT | VMM_FLAG_USER)) != (VMM_FLAG_PRESENT | VMM_FLAG_USER)) {
+            spinlock_irq_restore(&space->lock, irq); return false;
+        }
+
+        if (writable) {
+            pte = (pte & ~VMM_FLAG_COW) | VMM_FLAG_WRITABLE;
+        } else {
+            pte &= ~VMM_FLAG_WRITABLE;
+        }
+
+        if (executable) {
+            pte &= ~VMM_FLAG_NO_EXECUTE;
+        } else {
+            pte |= VMM_FLAG_NO_EXECUTE;
+        }
+
+        pt[pt_i] = pte;
+        if (active) {
+            invlpg(addr);
+        }
+        spinlock_irq_restore(&space->lock, irq);
+    }
+
+    return true;
+}
+
 bool vmm_check_user_range(
     struct vmm_address_space *space,
     uint64_t virt,

@@ -11,10 +11,13 @@
 #define ELF_USER_STACK_PAGES 8U /* 32 KiB */
 
 #define AT_NULL   0ULL
+#define AT_PHDR   3ULL
 #define AT_PHENT  4ULL
 #define AT_PHNUM  5ULL
 #define AT_PAGESZ 6ULL
 #define AT_ENTRY  9ULL
+#define AT_SECURE 23ULL
+#define AT_RANDOM 25ULL
 #define AT_EXECFN 31ULL
 
 struct elf_load_result {

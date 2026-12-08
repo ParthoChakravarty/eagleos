@@ -52,6 +52,8 @@ static void set_tty_fg(int pid, bool enable_isig)
     (void)sys_ioctl(0, EAGLEOS_TIOCSPGRP, &pid);
 }
 
+static const char *sh_path = "/bin:/mnt/bin";
+
 static void print_prompt(void)
 {
     char cwd[EAGLEOS_PATH_MAX];
@@ -422,10 +424,10 @@ static bool is_builtin_name(const char *cmd)
 
 static void cmd_help(void)
 {
-    println("\x1b[1;36mEagleOS v0.7.0 Ring 3 Shell (/bin/sh)\x1b[0m");
+    println("\x1b[1;36mEagleOS v0.8.0 Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
     println("  hello, ls [-la1], cat [FILE...], uname [-a], grep [-inv c] PAT");
-    println("  wc [-lwc] [FILE], ln TARGET LINK, sleep MS, forktest, faulttest");
+    println("  wc [-lwc] [FILE], ln TARGET LINK, date, sleep MS, forktest, abitest, faulttest");
     println("Shell built-ins:");
     println("  pwd, cd, mkdir, touch, write, rm, rmdir, stat, echo, kill PID [SIG]");
     println("  ps, uptime, mem, heap, apic, cpu, pci, mount, alloc, selftest, clear, exit, reboot, halt");
@@ -439,7 +441,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
     if (strcmp(cmd, "about") == 0) {
-        println("EagleOS v0.7.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("EagleOS v0.8.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
         println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
         return 0;
     }
@@ -629,15 +631,29 @@ static int run_pipeline(const struct simple_cmd *cmds, size_t ncmds, bool *shoul
             }
 
             char exec_path[EAGLEOS_PATH_MAX];
+            int erc = -ENOENT;
             if (strchr(cmds[i].argv[0], '/') != NULL) {
                 strlcpy(exec_path, cmds[i].argv[0], sizeof(exec_path));
+                erc = sys_execve(exec_path, (const char *const *)cmds[i].argv);
             } else {
-                strlcpy(exec_path, "/bin/", sizeof(exec_path));
-                size_t blen = strlen(exec_path);
-                strlcpy(exec_path + blen, cmds[i].argv[0], sizeof(exec_path) - blen);
+                const char *p = sh_path;
+                while (*p != '\0') {
+                    const char *colon = strchr(p, ':');
+                    size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+                    if (dlen > 0U && dlen + 1U < sizeof(exec_path)) {
+                        memcpy(exec_path, p, dlen);
+                        if (exec_path[dlen - 1U] != '/') {
+                            exec_path[dlen++] = '/';
+                        }
+                        strlcpy(exec_path + dlen, cmds[i].argv[0], sizeof(exec_path) - dlen);
+                        erc = sys_execve(exec_path, (const char *const *)cmds[i].argv);
+                        if (erc != -ENOENT) { break; }
+                    }
+                    if (!colon) { break; }
+                    p = colon + 1;
+                }
             }
 
-            int erc = sys_execve(exec_path, (const char *const *)cmds[i].argv);
             if (erc == -ENOENT) {
                 write_str_fd(2, "sh: command not found: ");
                 write_str_fd(2, cmds[i].argv[0]);
@@ -767,7 +783,16 @@ static int execute_line(const char *line, bool *should_exit)
 
 int main(int argc, char **argv, char **envp)
 {
-    (void)argc; (void)argv; (void)envp;
+    (void)argc; (void)argv;
+    if (envp != NULL) {
+        for (size_t i = 0; envp[i] != NULL; i++) {
+            const char *e = envp[i];
+            if (e[0] == 'P' && e[1] == 'A' && e[2] == 'T' && e[3] == 'H' && e[4] == '=' && e[5] != '\0') {
+                sh_path = e + 5;
+                break;
+            }
+        }
+    }
     (void)sys_sigaction(SIGINT, SIG_IGN);
 
     char line[LINE_CAP];

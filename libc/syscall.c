@@ -32,14 +32,17 @@ static inline int64_t syscall3(uint64_t num, uint64_t a1, uint64_t a2, uint64_t 
     return ret;
 }
 
-static inline int64_t syscall4(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+static inline int64_t syscall6(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5, uint64_t a6)
 {
     int64_t ret;
     register uint64_t r10 __asm__("r10") = a4;
+    register uint64_t r8  __asm__("r8")  = a5;
+    register uint64_t r9  __asm__("r9")  = a6;
     __asm__ volatile (
         "syscall"
         : "=a"(ret)
-        : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10)
+        : "a"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
         : "rcx", "r11", "memory"
     );
     return ret;
@@ -93,9 +96,19 @@ int sys_stat(const char *path, struct eagleos_stat *out)
     return (int)syscall2(SYS_STAT, (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)out);
 }
 
+int sys_fstat(int fd, struct eagleos_stat *out)
+{
+    return (int)syscall2(SYS_FSTAT, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)out);
+}
+
 int sys_readdir(const char *path, size_t index, struct eagleos_dirent *out)
 {
     return (int)syscall3(SYS_READDIR, (uint64_t)(uintptr_t)path, (uint64_t)index, (uint64_t)(uintptr_t)out);
+}
+
+int sys_getdents(int fd, struct eagleos_dirent *out, size_t max_entries)
+{
+    return (int)syscall3(SYS_GETDENTS, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)out, (uint64_t)max_entries);
 }
 
 int sys_mkdir(const char *path, uint32_t mode)
@@ -107,6 +120,7 @@ int sys_link(const char *oldpath, const char *newpath)
 {
     return (int)syscall2(SYS_LINK, (uint64_t)(uintptr_t)oldpath, (uint64_t)(uintptr_t)newpath);
 }
+
 int sys_unlink(const char *path) { return (int)syscall1(SYS_UNLINK, (uint64_t)(uintptr_t)path); }
 int sys_rmdir(const char *path)  { return (int)syscall1(SYS_RMDIR, (uint64_t)(uintptr_t)path); }
 
@@ -118,6 +132,10 @@ int64_t sys_getcwd(char *buf, size_t size)
 int sys_chdir(const char *path) { return (int)syscall1(SYS_CHDIR, (uint64_t)(uintptr_t)path); }
 int sys_getpid(void)  { return (int)syscall0(SYS_GETPID); }
 int sys_getppid(void) { return (int)syscall0(SYS_GETPPID); }
+int sys_getuid(void)  { return (int)syscall0(SYS_GETUID); }
+int sys_geteuid(void) { return (int)syscall0(SYS_GETEUID); }
+int sys_getgid(void)  { return (int)syscall0(SYS_GETGID); }
+int sys_getegid(void) { return (int)syscall0(SYS_GETEGID); }
 int sys_sleep_ms(uint64_t ms) { return (int)syscall1(SYS_SLEEP_MS, ms); }
 
 int sys_spawn(const char *path, const char *const *argv)
@@ -153,15 +171,27 @@ void *sys_brk(void *addr)
     return (ret < 0) ? NULL : (void *)(uintptr_t)ret;
 }
 
+void *sys_mmap_file(void *addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset)
+{
+    int64_t ret = syscall6(SYS_MMAP, (uint64_t)(uintptr_t)addr, (uint64_t)len,
+                           (uint64_t)prot, (uint64_t)flags,
+                           (uint64_t)(int64_t)fd, (uint64_t)offset);
+    return (ret < 0) ? NULL : (void *)(uintptr_t)ret;
+}
+
 void *sys_mmap(void *addr, size_t len, uint32_t prot, uint32_t flags)
 {
-    int64_t ret = syscall4(SYS_MMAP, (uint64_t)(uintptr_t)addr, (uint64_t)len, (uint64_t)prot, (uint64_t)flags);
-    return (ret < 0) ? NULL : (void *)(uintptr_t)ret;
+    return sys_mmap_file(addr, len, prot, flags, -1, 0);
 }
 
 int sys_munmap(void *addr, size_t len)
 {
     return (int)syscall2(SYS_MUNMAP, (uint64_t)(uintptr_t)addr, (uint64_t)len);
+}
+
+int sys_mprotect(void *addr, size_t len, uint32_t prot)
+{
+    return (int)syscall3(SYS_MPROTECT, (uint64_t)(uintptr_t)addr, (uint64_t)len, (uint64_t)prot);
 }
 
 int sys_kill(int pid, int sig)
@@ -177,6 +207,36 @@ int sys_sigaction(int sig, uint64_t handler)
 int sys_ioctl(int fd, uint32_t req, void *arg)
 {
     return (int)syscall3(SYS_IOCTL, (uint64_t)(int64_t)fd, (uint64_t)req, (uint64_t)(uintptr_t)arg);
+}
+
+int sys_fcntl(int fd, int cmd, uint64_t arg)
+{
+    return (int)syscall3(SYS_FCNTL, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)cmd, arg);
+}
+
+int sys_tcb_set(void *pointer)
+{
+    return (int)syscall1(SYS_TCB_SET, (uint64_t)(uintptr_t)pointer);
+}
+
+int sys_clock_gettime(int clock_id, struct eagleos_timespec *ts)
+{
+    return (int)syscall2(SYS_CLOCK_GETTIME, (uint64_t)(int64_t)clock_id, (uint64_t)(uintptr_t)ts);
+}
+
+int sys_uname(struct eagleos_utsname *out)
+{
+    return (int)syscall1(SYS_UNAME, (uint64_t)(uintptr_t)out);
+}
+
+int sys_access(const char *path, int mode)
+{
+    return (int)syscall2(SYS_ACCESS, (uint64_t)(uintptr_t)path, (uint64_t)(int64_t)mode);
+}
+
+int sys_isatty(int fd)
+{
+    return (int)syscall1(SYS_ISATTY, (uint64_t)(int64_t)fd);
 }
 
 uint64_t sys_uptime_ms(void) { return (uint64_t)syscall0(SYS_UPTIME_MS); }

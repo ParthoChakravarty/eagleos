@@ -1,12 +1,9 @@
-# EagleOS Architecture (v0.7.0)
+# EagleOS Architecture (v0.8.0)
 
-## Storage Stack (`PCI -> VirtIO-blk -> blkdev -> ext2 -> VFS`)
+## `mlibc` Kernel ABI & Cross-Toolchain
 
-- **PCI (`kernel/drivers/pci.c`):** Enumerates buses `0..255` via Configuration Mechanism #1 (`0xCF8`/`0xCFC`), records BARs/classes/IRQs, and enables PCI Bus Mastering + I/O/Memory decoding.
-- **VirtIO-blk (`kernel/drivers/virtio_blk.c`):** Drives VirtIO PCI `0x1AF4:0x1001` via BAR0 I/O registers using physically contiguous low-32 DMA virtqueues and a 4 KiB DMA bounce buffer (`pmm_alloc_contiguous_low32()`), exposing `/dev/vda` through `kernel/drivers/blkdev.c`.
-- **VFS Mount Table (`kernel/fs/vfs.c`):** Supports up to 8 concurrent mounts resolved via longest-prefix matching (`/` RAMFS, `/dev` devfs, `/mnt` ext2), enforces `-EXDEV` on cross-mount `vfs_link()`, and blocks `rmdir` on active mountpoints (`-EBUSY`).
-- **Read/Write `ext2` (`kernel/fs/ext2.c`):** Supports 1/2/4 KiB blocks, dynamic revision inodes, direct + single + double indirect block pointers, block/inode bitmap allocation and freeing, directory entry splitting/coalescing, inode caching for consistent hardlinks & deferred unlink, and clean metadata writeback verified by `e2fsck -fn`.
-
-## Bare-Metal Framebuffer Acceleration
-
-- `framebuffer_enable_backbuffer()` allocates a cached RAM shadow buffer once `heap_init()` is online. All glyph draws and `memmove()` scroll operations execute in system RAM and flush forward to VRAM with 64-bit stores—completely eliminating uncached MMIO VRAM reads on real laptop GPUs.
+- **Thread-Local Storage (`IA32_FS_BASE`):** `SYS_TCB_SET` (`32`) writes `IA32_FS_BASE` (`0xC0000100`) and stores `user_fs_base` in `struct kthread`. The scheduler saves/restores `IA32_FS_BASE` on Ring 3 transitions, preserves it across `fork()`, and clears it on `execve()`.
+- **CMOS RTC & POSIX Clocks (`kernel/drivers/rtc.c`):** Reads CMOS registers (`0x70`/`0x71`) at boot using double-read consistency and Howard Hinnant's civil calendar conversion, serving `CLOCK_REALTIME` and `CLOCK_MONOTONIC` via `SYS_CLOCK_GETTIME` (`35`).
+- **Descriptor Flags & Directory Streaming (`kernel/fs/vfs.c`):** Tracks per-FD `VFS_FD_CLOEXEC` flags (`O_CLOEXEC`, `F_DUPFD_CLOEXEC`, `F_SETFD`) automatically closed on `process_execve()`, provides `vfs_fstat()`, `vfs_fcntl()`, `vfs_getdents()`, `vfs_is_tty()`, and `vfs_pread()`.
+- **Memory Protection & File-Backed `mmap`:** `process_mmap()` supports `MAP_ANONYMOUS`, `MAP_PRIVATE` file mappings via `vfs_pread()`, and `MAP_FIXED`; `process_mprotect()` updates PTE write/NX flags via `vmm_protect_range()`, splitting CoW pages when granting write permissions.
+- **Cross-Toolchain (`toolchain/`):** `build-toolchain.sh` fetches and patches Binutils 2.43.1, GCC 14.4.0, and `mlibc` 5.0.0 with `toolchain/mlibc-sysdeps/eagleos/`, compiling a full `x86_64-eagleos` sysroot and linking standard C11 programs (`userland/examples/mlibc_hello.c`).

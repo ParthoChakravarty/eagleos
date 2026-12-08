@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers */
+/* Syscall wrappers (v0.8.0 ABI: 0..44) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -18,7 +18,9 @@ int sys_open(const char *path, uint32_t flags, uint32_t mode);
 int sys_close(int fd);
 int64_t sys_lseek(int fd, int64_t offset, int whence);
 int sys_stat(const char *path, struct eagleos_stat *out);
+int sys_fstat(int fd, struct eagleos_stat *out);
 int sys_readdir(const char *path, size_t index, struct eagleos_dirent *out);
+int sys_getdents(int fd, struct eagleos_dirent *out, size_t max_entries);
 int sys_mkdir(const char *path, uint32_t mode);
 int sys_link(const char *oldpath, const char *newpath);
 int sys_unlink(const char *path);
@@ -27,6 +29,10 @@ int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);
 int sys_getppid(void);
+int sys_getuid(void);
+int sys_geteuid(void);
+int sys_getgid(void);
+int sys_getegid(void);
 int sys_sleep_ms(uint64_t ms);
 int sys_spawn(const char *path, const char *const *argv);
 int sys_fork(void);
@@ -36,10 +42,18 @@ int sys_waitpid_flags(int pid, int *status_out, uint32_t flags);
 int sys_pipe(int fds[2]);
 void *sys_brk(void *addr);
 void *sys_mmap(void *addr, size_t len, uint32_t prot, uint32_t flags);
+void *sys_mmap_file(void *addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset);
 int sys_munmap(void *addr, size_t len);
+int sys_mprotect(void *addr, size_t len, uint32_t prot);
 int sys_kill(int pid, int sig);
 int sys_sigaction(int sig, uint64_t handler);
 int sys_ioctl(int fd, uint32_t req, void *arg);
+int sys_fcntl(int fd, int cmd, uint64_t arg);
+int sys_tcb_set(void *pointer);
+int sys_clock_gettime(int clock_id, struct eagleos_timespec *ts);
+int sys_uname(struct eagleos_utsname *out);
+int sys_access(const char *path, int mode);
+int sys_isatty(int fd);
 uint64_t sys_uptime_ms(void);
 int sys_dup(int oldfd);
 int sys_dup2(int oldfd, int newfd);

@@ -21,6 +21,7 @@
 #include <eagleos/pic.h>
 #include <eagleos/pmm.h>
 #include <eagleos/ramfs.h>
+#include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/shell.h>
@@ -31,7 +32,7 @@
 #include <eagleos/virtio_blk.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.7.0"
+#define EAGLEOS_VERSION "0.8.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -220,6 +221,9 @@ void kmain(void)
         (void)timer_init(false);
         serial_write("[OK] Legacy 8259 PIC + 100 Hz PIT timer fallback online.\n");
     }
+
+    (void)rtc_init();
+    serial_write("[OK] CMOS RTC wall-clock initialized.\n");
 
     bool keyboard_ready = keyboard_init();
     console_set_keyboard_available(keyboard_ready);

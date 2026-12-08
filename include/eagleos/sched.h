@@ -50,8 +50,13 @@ __attribute__((noreturn)) void sched_exit_current(int exit_code);
 
 /* User memory management (brk / mmap / munmap) */
 int64_t process_brk(uint64_t new_brk);
-int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags);
+int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset);
 int process_munmap(uint64_t addr, size_t len);
+int process_mprotect(uint64_t addr, size_t len, uint32_t prot);
+
+/* Thread-Local Storage (IA32_FS_BASE for mlibc / errno / TLS) */
+int sched_set_fs_base(uint64_t fs_base);
+uint64_t sched_get_fs_base(void);
 
 /* POSIX signals */
 int sched_send_signal(int pid, int sig);

@@ -163,6 +163,7 @@ void vfs_fd_table_init(struct vfs_fd_table *table)
 {
     if (table == NULL) { return; }
     memset(table->entries, 0, sizeof(table->entries));
+    memset(table->fd_flags, 0, sizeof(table->fd_flags));
     spinlock_init(&table->lock);
 }
 
@@ -206,6 +207,7 @@ bool vfs_fd_table_clone(struct vfs_fd_table *dst, struct vfs_fd_table *src)
         if (f != NULL) {
             vfs_file_ref(f);
             dst->entries[i] = f;
+            dst->fd_flags[i] = src->fd_flags[i];
         }
     }
     spinlock_irq_restore(&src->lock, irq);
@@ -231,6 +233,7 @@ int vfs_install_vnode_fd(struct vfs_fd_table *table, struct vfs_node *node, uint
     for (size_t i = 0; i < VFS_MAX_FDS; i++) {
         if (table->entries[i] == NULL) {
             table->entries[i] = file;
+            table->fd_flags[i] = ((flags & VFS_O_CLOEXEC) != 0U) ? VFS_FD_CLOEXEC : 0U;
             fd = (int)i;
             break;
         }
@@ -514,6 +517,11 @@ int vfs_open(
     }
 
     uint32_t acc = flags & VFS_O_ACCMODE;
+    if ((flags & VFS_O_DIRECTORY) != 0 && node->type != VFS_TYPE_DIR) {
+        vfs_node_unref(node);
+        return -ENOTDIR;
+    }
+
     if (node->type == VFS_TYPE_DIR &&
         (acc == VFS_O_WRONLY || acc == VFS_O_RDWR || (flags & VFS_O_TRUNC) != 0)) {
         vfs_node_unref(node);
@@ -549,6 +557,7 @@ int vfs_open(
     for (size_t i = 0; i < VFS_MAX_FDS; i++) {
         if (table->entries[i] == NULL) {
             table->entries[i] = file;
+            table->fd_flags[i] = ((flags & VFS_O_CLOEXEC) != 0U) ? VFS_FD_CLOEXEC : 0U;
             fd = (int)i;
             break;
         }
@@ -566,6 +575,7 @@ int vfs_close(struct vfs_fd_table *table, int fd)
     uint64_t irq = spinlock_irq_save(&table->lock);
     struct vfs_file *file = table->entries[fd];
     table->entries[fd] = NULL;
+    table->fd_flags[fd] = 0U;
     spinlock_irq_restore(&table->lock, irq);
 
     if (file == NULL) { return -EBADF; }
@@ -666,6 +676,7 @@ int vfs_dup(struct vfs_fd_table *table, int oldfd)
         if (table->entries[i] == NULL) {
             vfs_file_ref(file);
             table->entries[i] = file;
+            table->fd_flags[i] = 0U;
             newfd = (int)i;
             break;
         }
@@ -688,6 +699,7 @@ int vfs_dup2(struct vfs_fd_table *table, int oldfd, int newfd)
     struct vfs_file *replaced = table->entries[newfd];
     vfs_file_ref(src);
     table->entries[newfd] = src;
+    table->fd_flags[newfd] = 0U;
     spinlock_irq_restore(&table->lock, irq);
 
     if (replaced != NULL) { vfs_file_unref(replaced); }
@@ -861,4 +873,155 @@ int vfs_readdir(const char *cwd, const char *path, size_t index, struct vfs_dire
     rc = node->ops->readdir(node, index, out);
     vfs_node_unref(node);
     return rc;
+}
+
+void vfs_close_cloexec(struct vfs_fd_table *table)
+{
+    if (!vfs_ready || table == NULL) { return; }
+    for (size_t i = 0; i < VFS_MAX_FDS; i++) {
+        uint64_t irq = spinlock_irq_save(&table->lock);
+        bool close_it = (table->entries[i] != NULL) &&
+                        ((table->fd_flags[i] & VFS_FD_CLOEXEC) != 0U);
+        spinlock_irq_restore(&table->lock, irq);
+        if (close_it) {
+            (void)vfs_close(table, (int)i);
+        }
+    }
+}
+
+int vfs_fstat(struct vfs_fd_table *table, int fd, struct vfs_stat *out)
+{
+    if (!vfs_ready || out == NULL) { return -EINVAL; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return -EBADF; }
+
+    struct vfs_node *node = file->node;
+    out->st_ino = node->ino;
+    out->st_mode = node->mode;
+    out->st_type = node->type;
+    out->st_size = node->size;
+    out->st_nlink = node->nlink;
+
+    vfs_file_unref(file);
+    return 0;
+}
+
+int vfs_fcntl(struct vfs_fd_table *table, int fd, int cmd, uint64_t arg)
+{
+    if (!vfs_ready || table == NULL || fd < 0 || (size_t)fd >= VFS_MAX_FDS) {
+        return -EBADF;
+    }
+
+    uint64_t irq = spinlock_irq_save(&table->lock);
+    struct vfs_file *file = table->entries[fd];
+    if (file == NULL) {
+        spinlock_irq_restore(&table->lock, irq);
+        return -EBADF;
+    }
+
+    int rc = 0;
+    switch (cmd) {
+        case VFS_F_DUPFD:
+        case VFS_F_DUPFD_CLOEXEC: {
+            if (arg >= VFS_MAX_FDS) {
+                rc = -EINVAL;
+                break;
+            }
+            rc = -EMFILE;
+            for (size_t i = (size_t)arg; i < VFS_MAX_FDS; i++) {
+                if (table->entries[i] == NULL) {
+                    vfs_file_ref(file);
+                    table->entries[i] = file;
+                    table->fd_flags[i] = (cmd == VFS_F_DUPFD_CLOEXEC) ? VFS_FD_CLOEXEC : 0U;
+                    rc = (int)i;
+                    break;
+                }
+            }
+            break;
+        }
+        case VFS_F_GETFD:
+            rc = (int)(table->fd_flags[fd] & VFS_FD_CLOEXEC);
+            break;
+        case VFS_F_SETFD:
+            table->fd_flags[fd] = ((arg & VFS_FD_CLOEXEC) != 0U) ? VFS_FD_CLOEXEC : 0U;
+            rc = 0;
+            break;
+        case VFS_F_GETFL:
+            rc = (int)(file->flags & (VFS_O_ACCMODE | VFS_O_APPEND));
+            break;
+        case VFS_F_SETFL: {
+            uint64_t firq = spinlock_irq_save(&file->lock);
+            file->flags = (file->flags & ~VFS_O_APPEND) | ((uint32_t)arg & VFS_O_APPEND);
+            spinlock_irq_restore(&file->lock, firq);
+            rc = 0;
+            break;
+        }
+        default:
+            rc = -EINVAL;
+            break;
+    }
+
+    spinlock_irq_restore(&table->lock, irq);
+    return rc;
+}
+
+int vfs_getdents(struct vfs_fd_table *table, int fd, struct vfs_dirent *out, size_t max_entries)
+{
+    if (!vfs_ready || out == NULL || max_entries == 0U) { return -EINVAL; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return -EBADF; }
+
+    if (file->node->type != VFS_TYPE_DIR) {
+        vfs_file_unref(file);
+        return -ENOTDIR;
+    }
+    if (file->node->ops == NULL || file->node->ops->readdir == NULL) {
+        vfs_file_unref(file);
+        return -ENOTSUP;
+    }
+
+    size_t count = 0;
+    uint64_t irq = spinlock_irq_save(&file->lock);
+    while (count < max_entries) {
+        int rc = file->node->ops->readdir(file->node, (size_t)file->offset, &out[count]);
+        if (rc < 0) {
+            break;
+        }
+        file->offset++;
+        count++;
+    }
+    spinlock_irq_restore(&file->lock, irq);
+
+    vfs_file_unref(file);
+    return (int)count;
+}
+
+int vfs_is_tty(struct vfs_fd_table *table, int fd, const struct vfs_node *tty_vnode)
+{
+    if (!vfs_ready) { return -EBADF; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return -EBADF; }
+
+    bool is_tty = (file->node == tty_vnode);
+    vfs_file_unref(file);
+    return is_tty ? 0 : -ENOTTY;
+}
+
+int64_t vfs_pread(struct vfs_fd_table *table, int fd, void *buf, size_t count, uint64_t offset)
+{
+    if (!vfs_ready || (count > 0 && buf == NULL)) { return -EINVAL; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return -EBADF; }
+
+    uint32_t acc = file->flags & VFS_O_ACCMODE;
+    if (acc == VFS_O_WRONLY) { vfs_file_unref(file); return -EBADF; }
+    if (file->node->type == VFS_TYPE_DIR) { vfs_file_unref(file); return -EISDIR; }
+    if (file->node->ops == NULL || file->node->ops->read == NULL) {
+        vfs_file_unref(file);
+        return -EINVAL;
+    }
+
+    int64_t n = file->node->ops->read(file->node, offset, buf, count);
+    vfs_file_unref(file);
+    return n;
 }

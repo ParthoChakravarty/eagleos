@@ -58,6 +58,14 @@ void *vmm_map_physical(uint64_t phys, size_t size, uint64_t flags);
 void *vmm_map_mmio(uint64_t phys, size_t size);
 void *vmm_map_ro(uint64_t phys, size_t size);
 
+bool vmm_protect_range(
+    struct vmm_address_space *space,
+    uint64_t virt,
+    size_t len,
+    bool writable,
+    bool executable
+);
+
 bool vmm_check_user_range(
     struct vmm_address_space *space,
     uint64_t virt,

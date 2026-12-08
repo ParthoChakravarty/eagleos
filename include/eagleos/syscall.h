@@ -3,39 +3,52 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.6.0 x86-64 SYSCALL numbers (Path A / POSIX-oriented). */
-#define SYS_EXIT      0ULL
-#define SYS_READ      1ULL
-#define SYS_WRITE     2ULL
-#define SYS_OPEN      3ULL
-#define SYS_CLOSE     4ULL
-#define SYS_LSEEK     5ULL
-#define SYS_STAT      6ULL
-#define SYS_READDIR   7ULL
-#define SYS_MKDIR     8ULL
-#define SYS_UNLINK    9ULL
-#define SYS_RMDIR     10ULL
-#define SYS_GETCWD    11ULL
-#define SYS_CHDIR     12ULL
-#define SYS_GETPID    13ULL
-#define SYS_SLEEP_MS  14ULL
-#define SYS_SPAWN     15ULL
-#define SYS_WAITPID   16ULL
-#define SYS_UPTIME_MS 17ULL
-#define SYS_DUP       18ULL
-#define SYS_DUP2      19ULL
-#define SYS_SYSCTL    20ULL
-#define SYS_FORK      21ULL
-#define SYS_EXECVE    22ULL
-#define SYS_PIPE      23ULL
-#define SYS_BRK       24ULL
-#define SYS_MMAP      25ULL
-#define SYS_MUNMAP    26ULL
-#define SYS_KILL      27ULL
-#define SYS_SIGACTION 28ULL
-#define SYS_IOCTL     29ULL
-#define SYS_GETPPID   30ULL
-#define SYS_LINK      31ULL
+/* Native EagleOS v0.8.0 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+#define SYS_EXIT          0ULL
+#define SYS_READ          1ULL
+#define SYS_WRITE         2ULL
+#define SYS_OPEN          3ULL
+#define SYS_CLOSE         4ULL
+#define SYS_LSEEK         5ULL
+#define SYS_STAT          6ULL
+#define SYS_READDIR       7ULL
+#define SYS_MKDIR         8ULL
+#define SYS_UNLINK        9ULL
+#define SYS_RMDIR         10ULL
+#define SYS_GETCWD        11ULL
+#define SYS_CHDIR         12ULL
+#define SYS_GETPID        13ULL
+#define SYS_SLEEP_MS      14ULL
+#define SYS_SPAWN         15ULL
+#define SYS_WAITPID       16ULL
+#define SYS_UPTIME_MS     17ULL
+#define SYS_DUP           18ULL
+#define SYS_DUP2          19ULL
+#define SYS_SYSCTL        20ULL
+#define SYS_FORK          21ULL
+#define SYS_EXECVE        22ULL
+#define SYS_PIPE          23ULL
+#define SYS_BRK           24ULL
+#define SYS_MMAP          25ULL
+#define SYS_MUNMAP        26ULL
+#define SYS_KILL          27ULL
+#define SYS_SIGACTION     28ULL
+#define SYS_IOCTL         29ULL
+#define SYS_GETPPID       30ULL
+#define SYS_LINK          31ULL
+#define SYS_TCB_SET       32ULL
+#define SYS_FSTAT         33ULL
+#define SYS_FCNTL         34ULL
+#define SYS_CLOCK_GETTIME 35ULL
+#define SYS_GETDENTS      36ULL
+#define SYS_UNAME         37ULL
+#define SYS_GETUID        38ULL
+#define SYS_GETEUID       39ULL
+#define SYS_GETGID        40ULL
+#define SYS_GETEGID       41ULL
+#define SYS_ACCESS        42ULL
+#define SYS_ISATTY        43ULL
+#define SYS_MPROTECT      44ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -67,16 +80,50 @@
 #define SIG_IGN  1ULL
 
 /* mmap protection & flags */
-#define EAGLEOS_PROT_NONE   0x0U
-#define EAGLEOS_PROT_READ   0x1U
-#define EAGLEOS_PROT_WRITE  0x2U
-#define EAGLEOS_PROT_EXEC   0x4U
+#define EAGLEOS_PROT_NONE     0x0U
+#define EAGLEOS_PROT_READ     0x1U
+#define EAGLEOS_PROT_WRITE    0x2U
+#define EAGLEOS_PROT_EXEC     0x4U
 
+#define EAGLEOS_MAP_SHARED    0x01U
 #define EAGLEOS_MAP_PRIVATE   0x02U
+#define EAGLEOS_MAP_FIXED     0x10U
 #define EAGLEOS_MAP_ANONYMOUS 0x20U
 
 /* waitpid flags */
 #define EAGLEOS_WNOHANG 1U
+
+/* clock_gettime IDs */
+#define EAGLEOS_CLOCK_REALTIME  0
+#define EAGLEOS_CLOCK_MONOTONIC 1
+
+struct eagleos_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+struct eagleos_utsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+};
+
+/* fcntl commands & flags */
+#define EAGLEOS_F_DUPFD         0
+#define EAGLEOS_F_GETFD         1
+#define EAGLEOS_F_SETFD         2
+#define EAGLEOS_F_GETFL         3
+#define EAGLEOS_F_SETFL         4
+#define EAGLEOS_F_DUPFD_CLOEXEC 1030
+#define EAGLEOS_FD_CLOEXEC      1U
+
+/* access() modes */
+#define EAGLEOS_F_OK 0
+#define EAGLEOS_X_OK 1
+#define EAGLEOS_W_OK 2
+#define EAGLEOS_R_OK 4
 
 /* TTY / termios ioctls */
 #define EAGLEOS_TCGETS     0x5401U
@@ -105,13 +152,15 @@ struct eagleos_winsize {
 #define EAGLEOS_NAME_MAX 63U
 #define EAGLEOS_PATH_MAX 256U
 
-#define EAGLEOS_O_RDONLY  0x0000U
-#define EAGLEOS_O_WRONLY  0x0001U
-#define EAGLEOS_O_RDWR    0x0002U
-#define EAGLEOS_O_CREAT   0x0040U
-#define EAGLEOS_O_EXCL    0x0080U
-#define EAGLEOS_O_TRUNC   0x0200U
-#define EAGLEOS_O_APPEND  0x0400U
+#define EAGLEOS_O_RDONLY    0x0000U
+#define EAGLEOS_O_WRONLY    0x0001U
+#define EAGLEOS_O_RDWR      0x0002U
+#define EAGLEOS_O_CREAT     0x0040U
+#define EAGLEOS_O_EXCL      0x0080U
+#define EAGLEOS_O_TRUNC     0x0200U
+#define EAGLEOS_O_APPEND    0x0400U
+#define EAGLEOS_O_DIRECTORY 0x10000U
+#define EAGLEOS_O_CLOEXEC   0x80000U
 
 #define EAGLEOS_SEEK_SET  0
 #define EAGLEOS_SEEK_CUR  1

@@ -21,6 +21,19 @@
 #define VFS_O_EXCL    0x0080U
 #define VFS_O_TRUNC   0x0200U
 #define VFS_O_APPEND  0x0400U
+#define VFS_O_DIRECTORY 0x10000U
+#define VFS_O_CLOEXEC 0x80000U
+
+/* Per-FD flags */
+#define VFS_FD_CLOEXEC 0x0001U
+
+/* fcntl commands */
+#define VFS_F_DUPFD         0
+#define VFS_F_GETFD         1
+#define VFS_F_SETFD         2
+#define VFS_F_GETFL         3
+#define VFS_F_SETFL         4
+#define VFS_F_DUPFD_CLOEXEC 1030
 
 /* POSIX lseek(2) whence */
 #define VFS_SEEK_SET 0
@@ -95,6 +108,7 @@ struct vfs_file {
 
 struct vfs_fd_table {
     struct vfs_file *entries[VFS_MAX_FDS];
+    uint32_t fd_flags[VFS_MAX_FDS];
     spinlock_t lock;
 };
 
@@ -112,6 +126,7 @@ void vfs_node_unref(struct vfs_node *node);
 
 void vfs_fd_table_init(struct vfs_fd_table *table);
 void vfs_fd_table_destroy(struct vfs_fd_table *table);
+void vfs_close_cloexec(struct vfs_fd_table *table);
 bool vfs_fd_table_attach_stdio(struct vfs_fd_table *table, struct vfs_node *console_node);
 bool vfs_fd_table_clone(struct vfs_fd_table *dst, struct vfs_fd_table *src);
 int vfs_install_vnode_fd(struct vfs_fd_table *table, struct vfs_node *node, uint32_t flags);
@@ -131,6 +146,11 @@ int64_t vfs_write(struct vfs_fd_table *table, int fd, const void *buf, size_t co
 int64_t vfs_lseek(struct vfs_fd_table *table, int fd, int64_t offset, int whence);
 int vfs_dup(struct vfs_fd_table *table, int oldfd);
 int vfs_dup2(struct vfs_fd_table *table, int oldfd, int newfd);
+int vfs_fstat(struct vfs_fd_table *table, int fd, struct vfs_stat *out);
+int vfs_fcntl(struct vfs_fd_table *table, int fd, int cmd, uint64_t arg);
+int vfs_getdents(struct vfs_fd_table *table, int fd, struct vfs_dirent *out, size_t max_entries);
+int vfs_is_tty(struct vfs_fd_table *table, int fd, const struct vfs_node *tty_vnode);
+int64_t vfs_pread(struct vfs_fd_table *table, int fd, void *buf, size_t count, uint64_t offset);
 
 int vfs_stat(const char *cwd, const char *path, struct vfs_stat *out);
 int vfs_mkdir(const char *cwd, const char *path, uint32_t mode);

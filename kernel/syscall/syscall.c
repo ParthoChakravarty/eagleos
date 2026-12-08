@@ -5,6 +5,7 @@
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
 #include <eagleos/pipe.h>
+#include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/shell.h>
 #include <eagleos/string.h>
@@ -353,6 +354,119 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
     }
 }
 
+static int64_t sys_fstat(int fd, uint64_t user_out)
+{
+    struct vfs_stat vst;
+    int rc = vfs_fstat(sched_current_fd_table(), fd, &vst);
+    if (rc < 0) { return rc; }
+
+    struct eagleos_stat est;
+    memset(&est, 0, sizeof(est));
+    est.st_ino = vst.st_ino;
+    est.st_mode = vst.st_mode;
+    est.st_type = (uint32_t)vst.st_type;
+    est.st_size = vst.st_size;
+    est.st_nlink = vst.st_nlink;
+
+    rc = copy_to_user(user_out, &est, sizeof(est));
+    return (rc < 0) ? rc : 0;
+}
+
+static int64_t sys_clock_gettime(int clock_id, uint64_t user_ts)
+{
+    struct eagleos_timespec ts;
+    memset(&ts, 0, sizeof(ts));
+
+    if (clock_id == EAGLEOS_CLOCK_REALTIME) {
+        rtc_get_realtime(&ts.tv_sec, &ts.tv_nsec);
+    } else if (clock_id == EAGLEOS_CLOCK_MONOTONIC) {
+        rtc_get_monotonic(&ts.tv_sec, &ts.tv_nsec);
+    } else {
+        return -EINVAL;
+    }
+
+    int rc = copy_to_user(user_ts, &ts, sizeof(ts));
+    return (rc < 0) ? rc : 0;
+}
+
+static int64_t sys_getdents(int fd, uint64_t user_buf, size_t max_entries)
+{
+    if (max_entries == 0U) { return 0; }
+    if (max_entries > 16U) { max_entries = 16U; }
+
+    struct vfs_dirent *kents = (struct vfs_dirent *)kcalloc(max_entries, sizeof(struct vfs_dirent));
+    if (kents == NULL) { return -ENOMEM; }
+
+    int count = vfs_getdents(sched_current_fd_table(), fd, kents, max_entries);
+    if (count <= 0) {
+        kfree(kents);
+        return count;
+    }
+
+    for (int i = 0; i < count; i++) {
+        struct eagleos_dirent ede;
+        memset(&ede, 0, sizeof(ede));
+        ede.ino = kents[i].ino;
+        ede.type = (uint32_t)kents[i].type;
+        ede.mode = kents[i].mode;
+        ede.size = kents[i].size;
+        strlcpy(ede.name, kents[i].name, sizeof(ede.name));
+
+        int rc = copy_to_user(user_buf + (uint64_t)i * sizeof(ede), &ede, sizeof(ede));
+        if (rc < 0) {
+            kfree(kents);
+            return rc;
+        }
+    }
+
+    kfree(kents);
+    return count;
+}
+
+static int64_t sys_uname(uint64_t user_out)
+{
+    struct eagleos_utsname u;
+    memset(&u, 0, sizeof(u));
+    strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
+    strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
+    strlcpy(u.release, "0.8.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.8.0 x86_64", sizeof(u.version));
+    strlcpy(u.machine, "x86_64", sizeof(u.machine));
+
+    struct vfs_fd_table *kfds = vfs_kernel_fd_table();
+    if (kfds != NULL) {
+        int hfd = vfs_open(kfds, "/", "/etc/hostname", VFS_O_RDONLY, 0);
+        if (hfd >= 0) {
+            char hbuf[64];
+            int64_t n = vfs_read(kfds, hfd, hbuf, sizeof(hbuf) - 1U);
+            (void)vfs_close(kfds, hfd);
+            if (n > 0) {
+                hbuf[n] = '\0';
+                for (int64_t i = 0; i < n; i++) {
+                    if (hbuf[i] == '\n' || hbuf[i] == '\r') { hbuf[i] = '\0'; break; }
+                }
+                if (hbuf[0] != '\0') {
+                    strlcpy(u.nodename, hbuf, sizeof(u.nodename));
+                }
+            }
+        }
+    }
+
+    int rc = copy_to_user(user_out, &u, sizeof(u));
+    return (rc < 0) ? rc : 0;
+}
+
+static int64_t sys_access(uint64_t user_path, int mode)
+{
+    (void)mode;
+    char path[VFS_PATH_MAX];
+    int rc = copy_user_string(path, sizeof(path), user_path);
+    if (rc < 0) { return rc; }
+
+    struct vfs_stat st;
+    return vfs_stat(sched_current_cwd(), path, &st);
+}
+
 int64_t syscall_dispatch(struct syscall_frame *frame)
 {
     uint64_t num = frame->rax;
@@ -360,6 +474,8 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
     uint64_t a2 = frame->rsi;
     uint64_t a3 = frame->rdx;
     uint64_t a4 = frame->r10;
+    uint64_t a5 = frame->r8;
+    uint64_t a6 = frame->r9;
     int64_t ret = -ENOSYS;
 
     switch (num) {
@@ -409,7 +525,7 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_EXECVE:    ret = sys_execve(a1, a2); break;
         case SYS_PIPE:      ret = sys_pipe(a1); break;
         case SYS_BRK:       ret = process_brk(a1); break;
-        case SYS_MMAP:      ret = process_mmap(a1, (size_t)a2, (uint32_t)a3, (uint32_t)a4); break;
+        case SYS_MMAP:      ret = process_mmap(a1, (size_t)a2, (uint32_t)a3, (uint32_t)a4, (int)a5, (int64_t)a6); break;
         case SYS_MUNMAP:    ret = process_munmap(a1, (size_t)a2); break;
         case SYS_KILL:      ret = sched_send_signal((int)a1, (int)a2); break;
         case SYS_SIGACTION: ret = sched_set_sigaction((int)a1, a2); break;
@@ -422,7 +538,20 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
             ret = (rc < 0) ? rc : vfs_link(sched_current_cwd(), oldp, newp);
             break;
         }
-        default:            ret = -ENOSYS; break;
+        case SYS_TCB_SET:       ret = sched_set_fs_base(a1); break;
+        case SYS_FSTAT:         ret = sys_fstat((int)a1, a2); break;
+        case SYS_FCNTL:         ret = vfs_fcntl(sched_current_fd_table(), (int)a1, (int)a2, a3); break;
+        case SYS_CLOCK_GETTIME: ret = sys_clock_gettime((int)a1, a2); break;
+        case SYS_GETDENTS:      ret = sys_getdents((int)a1, a2, (size_t)a3); break;
+        case SYS_UNAME:         ret = sys_uname(a1); break;
+        case SYS_GETUID:
+        case SYS_GETEUID:
+        case SYS_GETGID:
+        case SYS_GETEGID:       ret = 0; break;
+        case SYS_ACCESS:        ret = sys_access(a1, (int)a2); break;
+        case SYS_ISATTY:        ret = vfs_is_tty(sched_current_fd_table(), (int)a1, console_get_vnode()); break;
+        case SYS_MPROTECT:      ret = process_mprotect(a1, (size_t)a2, (uint32_t)a3); break;
+        default:                ret = -ENOSYS; break;
     }
 
     sched_check_pending_signals();

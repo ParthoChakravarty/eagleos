@@ -9,24 +9,21 @@ open-source software compiles cleanly for EagleOS.
 
 ## Completed & Current Milestones
 
-- **v0.1.0** — Limine boot, GDT/TSS/IDT, framebuffer console, PMM, early shell.
-- **v0.2.0** — Minimal VMM, ACPI MADT parser, Local APIC + 100 Hz LAPIC timer, IOAPIC, IRQ-driven PS/2 keyboard & COM1 serial.
-- **v0.3.0** — Spinlocks, `kpanic()`/`KASSERT()`, freestanding string/memory utilities, full 4-level VMM (unmap + per-process address spaces), kernel heap (`kmalloc`/`kcalloc`/`krealloc`/`kfree`), debug/release builds.
-- **v0.4.0** — Preemptive kernel threads (`kernel/sched/`, `context_switch.S`, timer sleep/join), thread-safe console, hardware-safe COM1 probe, POSIX-layered VFS, writable RAMFS, Limine-loaded USTAR initramfs, fixed hybrid `make iso`.
-- **v0.5.0** — Ring 3 user mode, `SYSCALL`/`SYSRET` + `SWAPGS` + `TSS.rsp0`, Ring 3 fault isolation, ELF64 static loader (`AT_EXECFN`), blocking console `CHARDEV`, static `libc`, first `/bin/` userland.
-- **v0.6.0** — POSIX PID 1 `/bin/init`, `fork()` with Copy-on-Write (CoW) paging + `execve()`, `pipe()`, `brk()`/`malloc()`, `mmap()`/`munmap()`, `FXSAVE`/`FXRSTOR`, POSIX signals, TTY `termios`/`winsize`, full-screen dark-slate UTF-8 anti-aliased console (`make font` supports Fira Code), upgraded `/bin/sh` (`;`, `&&`, `||`, `|`, redirection).
-- **v0.7.0 (Current — Persistent Storage & Hardware Acceleration)**:
-  - PCI bus enumeration (`kernel/drivers/pci.c`) with `pci` / `lspci` inspection.
-  - Block device abstraction (`blkdev`) and legacy **VirtIO-blk PCI** driver (`/dev/vda`) using low-32 physically contiguous DMA pages.
-  - Multi-mount **VFS mount table** (`/` RAMFS, `/dev` devfs with `/dev/tty`, `/dev/null`, `/dev/zero`, `/mnt` persistent `ext2`) + `mount` inspection.
-  - Full read/write **`ext2` filesystem** (12 direct + single/double indirect blocks, bitmap allocation/freeing, directories, truncation, deferred unlink, and **POSIX hardlinks** via `SYS_LINK` / `/bin/ln` — verified with `e2fsck -fn`).
-  - **RAM shadow framebuffer backbuffer** (`framebuffer_enable_backbuffer()`) eliminating slow uncached VRAM reads when scrolling on real laptops.
-  - Baked-in `/bin/ls` TTY pipe detection (`-1` auto-mode) and child `SIGINT` `Ctrl+C` restoration.
+- **v0.1.0 – v0.5.0** — Limine boot, GDT/TSS/IDT, LAPIC/IOAPIC, spinlocks, 4-level VMM, kernel heap, preemptive scheduler, VFS/RAMFS/initramfs, Ring 3 isolation, `SYSCALL`/`SYSRET`/`SWAPGS`, ELF64 loader (`AT_EXECFN`), initial `/bin/*` userland.
+- **v0.6.0** — PID 1 `/bin/init`, `fork()` + CoW paging, `execve()`, `pipe()`, `brk()`/`malloc()`, `mmap()`/`munmap()`, `FXSAVE`/`FXRSTOR`, POSIX signals, TTY `termios`/`winsize`, full-screen dark-slate UTF-8 anti-aliased console (`make font` supports Fira Code), upgraded `/bin/sh`.
+- **v0.7.0** — PCI enumeration (`pci`/`lspci`), `VirtIO-blk` (`/dev/vda`), VFS mount table (`/` RAMFS, `/dev` devfs, `/mnt` `ext2`), full read/write `ext2` with POSIX hardlinks (`/bin/ln`, verified with `e2fsck -fn`), RAM shadow backbuffer for instant bare-metal scrolling.
+- **v0.8.0 (Current — `mlibc` Kernel ABI & `x86_64-eagleos` Cross-Toolchain)**:
+  - Per-thread Thread-Local Storage (`SYS_TCB_SET` saving/restoring `IA32_FS_BASE` across context switches and `fork()`).
+  - CMOS RTC driver (`kernel/drivers/rtc.c`) powering `SYS_CLOCK_GETTIME` (`CLOCK_REALTIME` & `CLOCK_MONOTONIC`) and `/bin/date`.
+  - Full `mlibc` POSIX ABI extensions: `SYS_FSTAT`, `SYS_FCNTL` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, `O_CLOEXEC` enforced in `execve`), `SYS_GETDENTS`, `SYS_UNAME`, `SYS_GETUID`/`GETEUID`/`GETGID`/`GETEGID`, `SYS_ACCESS`, `SYS_ISATTY`, `SYS_MPROTECT`, and 6-argument file-backed `SYS_MMAP`.
+  - Automatic display resolution: `limine.conf` auto-detects native UEFI GOP (`1366x768` on laptops) while QEMU advertises `800x600` EDID with `zoom-to-fit=on`.
+  - Complete `toolchain/mlibc-sysdeps/eagleos/` backend + automated `./toolchain/build-toolchain.sh` building Binutils 2.43.1, GCC 14.4.0 (`c,c++` + `libgcc`), static `mlibc` 5.0.0, and the standard C11 verification binary `userland/examples/mlibc_hello.c`.
+  - Ring 3 `/bin/abitest` suite verifying all v0.8.0 kernel primitives.
 
 ---
 
 ## Upcoming Milestones
 
-- **v0.8.0 – v0.9.0 (`mlibc` + Cross-Toolchain + Native `eagled` Init + Self-Hosting)** — Port `mlibc` (`sysdeps/eagleos`), build the `x86_64-eagleos` Binutils + GCC cross-toolchain, enable dynamic linking (`ld.so` with `$ORIGIN` RPATH support), add POSIX threads (`pthreads`) + Unix domain sockets + shared-memory `mmap` + VFS directory watches, add AHCI/NVMe drivers for bare-metal disk persistence, build declarative TOML init (`eagled`), and cross-compile real upstream C tools (`dash`, `tcc`, coreutils/Toybox).
-- **v0.10.0 (Networking & Unified Package Manager `pkg`)** — VirtIO-net/Ethernet, ARP, IPv4, UDP, TCP, DNS, BSD sockets, and the native `pkg` package manager (`.epkg` format supporting both Unix CLI tools and relocatable `.app` GUI bundles).
-- **v0.11.0+ (Graphical Environment, Hybrid `.app` Desktop, & JVM Target)** — User-space **EagleOS Compositor**, vector font shaping (**FreeType + HarfBuzz** with Fira Code ligatures), native GUI toolkit with built-in **Global Menu IPC**, **Top Panel**, **Dock**, drag-and-drop `/Applications` management (with hardlink/reflink dedup & ID-scoped Trash hygiene), and long-term **Java / OpenJDK (Zero -> HotSpot)** port.
+- **v0.9.0 (Dynamic Linking `ld.so`, `pthreads`, SATA AHCI, `eagled` Init, & First Real Ports)** — Enable dynamic `mlibc` (`ld.so` + `$ORIGIN` RPATH for `.app` bundles), add POSIX threads (`clone`/futexes) + Unix domain sockets + shared `mmap` + VFS watches, add SATA AHCI (`01:06` — covers both QEMU `q35` `8086:2922` and Intel Sunrise Point-LP `8086:9D03` bare metal), build declarative TOML init `eagled`, and cross-compile real C tools (`dash`, `tcc`, Toybox/coreutils).
+- **v0.10.0 (Networking & Unified Package Manager `pkg`)** — VirtIO-net & Intel e1000e (`8086:15D7`), ARP/IPv4/UDP/TCP/DNS/BSD sockets, and the native `pkg` package manager (`.epkg` format supporting both Unix CLI tools and `.app` GUI bundles).
+- **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.
