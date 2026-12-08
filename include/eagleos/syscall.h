@@ -82,6 +82,9 @@
 #define SYS_GETPEERNAME   75ULL
 #define SYS_SETSOCKOPT    76ULL
 #define SYS_GETSOCKOPT    77ULL
+#define SYS_UMOUNT        78ULL
+
+#define VFS_UMOUNT_FORCE  1U
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U

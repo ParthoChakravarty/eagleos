@@ -521,8 +521,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.15.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.15.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.16.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.16.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -1074,6 +1074,12 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_GETPEERNAME:   ret = sys_getsockname_common((int)a1, a2, a3, true); break;
         case SYS_SETSOCKOPT:    ret = sys_setsockopt((int)a1, (int)a2, (int)a3, a4, (size_t)a5); break;
         case SYS_GETSOCKOPT:    ret = sys_getsockopt((int)a1, (int)a2, (int)a3, a4, a5); break;
+        case SYS_UMOUNT: {
+            char upath[VFS_PATH_MAX];
+            int rc = copy_user_string(upath, sizeof(upath), a1);
+            ret = (rc < 0) ? rc : vfs_umount(upath, (a2 & VFS_UMOUNT_FORCE) != 0ULL);
+            break;
+        }
         default:                ret = -ENOSYS; break;
     }
 

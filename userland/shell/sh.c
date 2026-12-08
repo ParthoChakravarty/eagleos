@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "lsblk", "mount", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "lsblk", "mount", "umount", "eject", "alloc",
     "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };
@@ -645,6 +645,22 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "usb") == 0 || strcmp(cmd, "lsusb") == 0) { (void)sys_sysctl(SYSCTL_USBINFO); return 0; }
     if (strcmp(cmd, "lsblk") == 0)    { (void)sys_sysctl(SYSCTL_LSBLK); return 0; }
     if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
+    if (strcmp(cmd, "umount") == 0 || strcmp(cmd, "eject") == 0) {
+        bool is_eject = (strcmp(cmd, "eject") == 0);
+        const char *target = (argc >= 2U) ? argv[1] : (is_eject ? "/usb" : NULL);
+        if (target == NULL) {
+            println("usage: umount <mountpoint>  |  eject [mountpoint]");
+            return 1;
+        }
+        int rc = sys_umount(target, is_eject ? VFS_UMOUNT_FORCE : 0U);
+        if (rc < 0) {
+            print_err(cmd, target, rc);
+            return 1;
+        }
+        print(is_eject ? "Safely ejected " : "Unmounted ");
+        println(target);
+        return 0;
+    }
     if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
     if (strcmp(cmd, "reboot") == 0)   { (void)sys_sysctl(SYSCTL_REBOOT); return 0; }

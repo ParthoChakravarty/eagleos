@@ -11,7 +11,6 @@
 #include <eagleos/shmfs.h>
 #include <eagleos/exception.h>
 #include <eagleos/ext2.h>
-#include <eagleos/fat32.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
@@ -44,7 +43,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.15.0"
+#define EAGLEOS_VERSION "0.16.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -152,40 +151,6 @@ static bool try_mount_ext2_range(size_t start_idx, const char *mountpoint)
 }
 
 
-static bool try_mount_fat32_usb_range(size_t start_idx, const char *mountpoint,
-                                      bool skip_eagle_esp, size_t *mounted_idx_out,
-                                      size_t skip_idx)
-{
-    for (size_t i = start_idx; i < blkdev_count(); i++) {
-        if (i == skip_idx) { continue; }
-        struct blkdev *bdev = blkdev_get(i);
-        if (bdev == NULL) { continue; }
-        char label[16];
-        label[0] = '\0';
-        if (!fat32_probe_label(bdev, label, sizeof(label))) { continue; }
-        if (skip_eagle_esp && strcmp(label, "EAGLE_ESP") == 0) { continue; }
-
-        struct vfs_node *fat_root = fat32_mount(bdev);
-        if (fat_root != NULL) {
-            char devpath[32];
-            strlcpy(devpath, "/dev/", sizeof(devpath));
-            strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
-            if (vfs_mount(mountpoint, fat_root, "fat32", devpath) == 0) {
-                boot_log("[OK] FAT32 USB filesystem mounted at ");
-                boot_log(mountpoint);
-                boot_log(" (");
-                boot_log(devpath);
-                if (label[0] != '\0') { boot_log(", "); boot_log(label); }
-                boot_log(").\n");
-                if (mounted_idx_out != NULL) { *mounted_idx_out = i; }
-                vfs_node_unref(fat_root);
-                return true;
-            }
-            vfs_node_unref(fat_root);
-        }
-    }
-    return false;
-}
 
 void kmain(void)
 {
@@ -388,53 +353,32 @@ void kmain(void)
         }
     }
 
-    bool usb_hid_ready = false;
+    bool xhci_ready = false;
     if (boot_disable_xhci) {
         boot_log("[INFO] USB xHCI probe skipped (noxhci).\n");
     } else if (memory_ready && heap_ready) {
         boot_log("[..] Probing USB 3.0 xHCI host controller...\n");
         if (xhci_init(boot_verbose)) {
+            xhci_ready = true;
             boot_log("[OK] USB xHCI controller online (run 'usb' to inspect devices).\n");
+
+            size_t hub_cnt = usb_hub_init(boot_verbose);
+            if (hub_cnt > 0U) {
+                boot_log("[OK] USB Hub driver online (downstream ports enumerated).\n");
+            }
+
             size_t hid_cnt = usb_hid_init(boot_verbose);
             if (hid_cnt > 0U) {
-                usb_hid_ready = true;
                 boot_log("[OK] USB HID keyboard/mouse driver online (Interrupt-IN).\n");
             }
+
             size_t pre_usb_blk = blkdev_count();
             size_t msc_cnt = usb_msc_init(boot_verbose);
             if (msc_cnt > 0U) {
                 boot_log("[OK] USB Mass Storage (BOT/SCSI) online (/dev/usb0).\n");
                 (void)part_scan_all(boot_verbose);
                 if (vfs_ready) {
-                    bool mounted_usb_mp = false;
-                    size_t used_fat_idx = (size_t)-1;
-
-                    /* 1. Mount USB ext2 at /mnt (bare-metal single-stick) or /usb */
-                    if (!mounted_mnt_ext2) {
-                        mounted_mnt_ext2 = try_mount_ext2_range(pre_usb_blk, "/mnt");
-                    } else {
-                        (void)vfs_mkdir("/", "/usb", 0755U);
-                        mounted_usb_mp = try_mount_ext2_range(pre_usb_blk, "/usb");
-                    }
-
-                    /* 2. Mount external FAT32 USB drive (prefer non-ESP label first) */
-                    const char *fat_mp = mounted_usb_mp ? "/usb2" : "/usb";
-                    (void)vfs_mkdir("/", fat_mp, 0755U);
-                    bool got_data_fat = try_mount_fat32_usb_range(
-                        pre_usb_blk, fat_mp, true, &used_fat_idx, (size_t)-1
-                    );
-                    if (!got_data_fat) {
-                        /* Fall back to mounting EAGLE_ESP at /usb (or /usb2) */
-                        got_data_fat = try_mount_fat32_usb_range(
-                            pre_usb_blk, fat_mp, false, &used_fat_idx, (size_t)-1
-                        );
-                    } else {
-                        /* Also expose EAGLE_ESP at /esp if present alongside an external FAT32 drive */
-                        (void)vfs_mkdir("/", "/esp", 0755U);
-                        (void)try_mount_fat32_usb_range(
-                            pre_usb_blk, "/esp", false, NULL, used_fat_idx
-                        );
-                    }
+                    usb_hotplug_mount_boot_storage(pre_usb_blk, &mounted_mnt_ext2, boot_verbose);
                 }
             }
         }
@@ -459,7 +403,7 @@ void kmain(void)
         if (init_pid > 0) {
             net_start_rx_thread();
             if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
-            if (usb_hid_ready) { (void)usb_hid_start_thread(); }
+            if (xhci_ready) { (void)usb_hotplug_start_thread(boot_verbose); }
             boot_log("[OK] Launched Ring 3 ");
             boot_log(pid1_path);
             boot_log(".\n");

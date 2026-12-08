@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.15.0 Files.app (/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.16.0 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
  *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
  *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
@@ -496,7 +496,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.15.0 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.16.0 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");
@@ -637,6 +637,22 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
         if (ui_button(s, sans, &w->input, 218, ay, 114, 28, "+ New Note", UI_COL_SUCCESS)) {
             create_sample_note(app);
         }
+        bool on_usb = (strncmp(app->cwd, "/usb", 4) == 0 || strncmp(app->cwd, "/esp", 4) == 0);
+        if (on_usb && s->width >= 416) {
+            if (ui_button(s, sans, &w->input, 338, ay, 68, 28, "Eject", UI_COL_WARN)) {
+                const char *mp = (strncmp(app->cwd, "/usb3", 5) == 0) ? "/usb3"
+                                 : (strncmp(app->cwd, "/usb2", 5) == 0) ? "/usb2"
+                                 : (strncmp(app->cwd, "/esp", 4) == 0) ? "/esp" : "/usb";
+                if (ui_umount_path(mp, true) == 0) {
+                    navigate_to(app, "/");
+                    snprintf(app->status, sizeof(app->status), "Safely ejected %s", mp);
+                    app->preview[0] = '\0';
+                } else {
+                    snprintf(app->status, sizeof(app->status), "Cannot eject %s", mp);
+                    app->preview[0] = '\0';
+                }
+            }
+        }
     }
 
     ui_win_end_frame(w);
@@ -645,7 +661,7 @@ static void render_files(struct ui_window *w, struct files_app *app, ui_font_t *
 int main(int argc, char **argv)
 {
     struct ui_window w;
-    if (!ui_win_create(&w, "Files", 354, 282, 434, 46)) {
+    if (!ui_win_create(&w, "Files", 424, 296, 360, 46)) {
         fprintf(stderr, "files: cannot connect to %s (start eagledm first)\n", EAGLE_WM_SOCK_PATH);
         return 1;
     }

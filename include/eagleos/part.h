@@ -25,5 +25,6 @@ size_t part_parse_gpt(const uint8_t hdr_lba1[512], const uint8_t *entries_buf, s
 /* Scan a single whole-disk block device or all unscanned whole-disk devices */
 size_t part_scan_device(struct blkdev *parent, bool verbose);
 size_t part_scan_all(bool verbose);
+size_t part_remove_children(struct blkdev *parent);
 
 #endif

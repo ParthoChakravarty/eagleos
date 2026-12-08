@@ -23,12 +23,14 @@ struct blkdev {
     bool read_only;
     bool is_partition;
     bool part_scanned;
+    volatile bool removed;
     const struct blkdev_ops *ops;
     void *driver_data;
 };
 
 void blkdev_init(void);
 bool blkdev_register(struct blkdev *dev);
+bool blkdev_unregister(struct blkdev *dev);
 size_t blkdev_count(void);
 struct blkdev *blkdev_get(size_t index);
 struct blkdev *blkdev_find(const char *name);

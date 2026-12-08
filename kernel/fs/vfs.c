@@ -151,6 +151,116 @@ int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, c
     return 0;
 }
 
+
+bool vfs_is_mounted(const char *path)
+{
+    if (!vfs_ready || path == NULL) { return false; }
+    char normalized[VFS_PATH_MAX];
+    if (vfs_normalize_path("/", path, normalized, sizeof(normalized)) < 0) {
+        return false;
+    }
+    uint64_t irq = spinlock_irq_save(&mount_lock);
+    bool found = false;
+    for (size_t i = 0U; i < VFS_MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].path, normalized) == 0) {
+            found = true;
+            break;
+        }
+    }
+    spinlock_irq_restore(&mount_lock, irq);
+    return found;
+}
+
+int vfs_umount(const char *path, bool force)
+{
+    if (!vfs_ready || path == NULL || path[0] == '\0') {
+        return -EINVAL;
+    }
+    char normalized[VFS_PATH_MAX];
+    int rc = vfs_normalize_path("/", path, normalized, sizeof(normalized));
+    if (rc < 0) { return rc; }
+
+    if (strcmp(normalized, "/") == 0 ||
+        strcmp(normalized, "/dev") == 0 ||
+        strcmp(normalized, "/dev/shm") == 0) {
+        return -EBUSY;
+    }
+
+    uint64_t irq = spinlock_irq_save(&mount_lock);
+    int slot = -1;
+    for (size_t i = 1U; i < VFS_MAX_MOUNTS; i++) {
+        if (mounts[i].active && strcmp(mounts[i].path, normalized) == 0) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        spinlock_irq_restore(&mount_lock, irq);
+        return -ENOENT;
+    }
+
+    for (size_t i = 1U; i < VFS_MAX_MOUNTS; i++) {
+        if (mounts[i].active && mounts[i].parent_mount == slot) {
+            spinlock_irq_restore(&mount_lock, irq);
+            return -EBUSY;
+        }
+    }
+
+    if (!force && mounts[slot].root != NULL &&
+        __atomic_load_n(&mounts[slot].root->refcount, __ATOMIC_ACQUIRE) > 1U) {
+        spinlock_irq_restore(&mount_lock, irq);
+        return -EBUSY;
+    }
+
+    struct vfs_node *old_root = mounts[slot].root;
+    struct vfs_node *old_mp   = mounts[slot].mountpoint;
+    struct vfs_node *old_par  = mounts[slot].parent;
+
+    memset(&mounts[slot], 0, sizeof(mounts[slot]));
+    mounts[slot].parent_mount = -1;
+    spinlock_irq_restore(&mount_lock, irq);
+
+    if (old_root != NULL) { vfs_node_unref(old_root); }
+    if (old_mp != NULL)   { vfs_node_unref(old_mp); }
+    if (old_par != NULL)  { vfs_node_unref(old_par); }
+    return 0;
+}
+
+int vfs_umount_by_device_prefix(const char *dev_prefix)
+{
+    if (!vfs_ready || dev_prefix == NULL || dev_prefix[0] == '\0') {
+        return 0;
+    }
+    size_t plen = strlen(dev_prefix);
+    int unmounted = 0;
+
+    for (;;) {
+        char target[VFS_PATH_MAX];
+        target[0] = '\0';
+
+        uint64_t irq = spinlock_irq_save(&mount_lock);
+        for (size_t i = 1U; i < VFS_MAX_MOUNTS; i++) {
+            if (!mounts[i].active) { continue; }
+            if (strncmp(mounts[i].device, dev_prefix, plen) == 0) {
+                char next_c = mounts[i].device[plen];
+                if (next_c == '\0' || next_c == 'p' || (next_c >= '0' && next_c <= '9')) {
+                    strlcpy(target, mounts[i].path, sizeof(target));
+                    break;
+                }
+            }
+        }
+        spinlock_irq_restore(&mount_lock, irq);
+
+        if (target[0] == '\0') { break; }
+        if (vfs_umount(target, true) == 0) {
+            unmounted++;
+        } else {
+            break;
+        }
+    }
+    return unmounted;
+}
+
 size_t vfs_mount_count(void)
 {
     if (!vfs_ready) { return 0; }

@@ -192,6 +192,7 @@ struct xhci_state {
     struct xhci_int_pipe int_pipes[XHCI_MAX_INT_PIPES];
     struct xhci_bulk_pipe bulk_pipes[XHCI_MAX_BULK_PIPES];
     volatile uint32_t busy;
+    volatile uint64_t port_change_mask;
     struct usb_device_info devices[USB_MAX_DEVICES];
     size_t   device_count;
 };
@@ -413,6 +414,11 @@ static bool xhci_wait_event_dci(uint32_t want_type, uint8_t want_slot, uint8_t w
                 }
             } else if (etype == TRB_TYPE_TRANSFER_EV) {
                 xhci_dispatch_int_ev_locked(&ev);
+            } else if (etype == TRB_TYPE_PORT_CHG_EV) {
+                uint8_t p = (uint8_t)((ev.param >> 24) & 0xFFU);
+                if (p >= 1U && p < 64U) {
+                    __atomic_or_fetch(&g_xhci.port_change_mask, (1ULL << p), __ATOMIC_RELEASE);
+                }
             }
         }
         xhci_delay_us(20U);
@@ -701,8 +707,14 @@ size_t xhci_poll_events(void)
     size_t handled = 0U;
     struct xhci_trb item;
     while (handled < 32U && xhci_pop_event(&item)) {
-        if (TRB_GET_TYPE(item.control) == TRB_TYPE_TRANSFER_EV) {
+        uint32_t et = TRB_GET_TYPE(item.control);
+        if (et == TRB_TYPE_TRANSFER_EV) {
             xhci_dispatch_int_ev_locked(&item);
+        } else if (et == TRB_TYPE_PORT_CHG_EV) {
+            uint8_t p = (uint8_t)((item.param >> 24) & 0xFFU);
+            if (p >= 1U && p < 64U) {
+                __atomic_or_fetch(&g_xhci.port_change_mask, (1ULL << p), __ATOMIC_RELEASE);
+            }
         }
         handled++;
     }
@@ -977,7 +989,7 @@ void usb_parse_config_descriptor(const uint8_t *buf, size_t len, struct usb_devi
     }
 }
 
-static void fetch_usb_string(uint8_t slot_id, uint8_t str_idx, char *out, size_t cap)
+static void fetch_usb_string_locked(uint8_t slot_id, uint8_t str_idx, char *out, size_t cap)
 {
     if (out == NULL || cap == 0U) { return; }
     out[0] = '\0';
@@ -985,14 +997,14 @@ static void fetch_usb_string(uint8_t slot_id, uint8_t str_idx, char *out, size_t
 
     struct usb_setup_packet req;
     req.bmRequestType = 0x80U;
-    req.bRequest = 6U; /* GET_DESCRIPTOR */
+    req.bRequest = 6U;
     req.wValue = (uint16_t)((USB_DESC_STRING << 8) | str_idx);
-    req.wIndex = 0x0409U; /* en-US */
+    req.wIndex = 0x0409U;
     req.wLength = 64U;
 
     uint8_t raw[64];
     memset(raw, 0, sizeof(raw));
-    if (xhci_control_xfer(slot_id, &req, raw, sizeof(raw)) < 2) { return; }
+    if (xhci_control_xfer_locked(slot_id, &req, raw, sizeof(raw)) < 2) { return; }
     uint8_t blen = raw[0];
     if (blen < 2U || raw[1] != USB_DESC_STRING) { return; }
     if (blen > sizeof(raw)) { blen = (uint8_t)sizeof(raw); }
@@ -1007,17 +1019,277 @@ static void fetch_usb_string(uint8_t slot_id, uint8_t str_idx, char *out, size_t
     out[o] = '\0';
 }
 
-/* ---- Port Reset & Single-Device Enumeration ---- */
-static bool xhci_enumerate_port(uint8_t port_id)
+static void xhci_close_slot_pipes_locked(uint8_t slot_id)
+{
+    for (size_t i = 0U; i < XHCI_MAX_INT_PIPES; i++) {
+        struct xhci_int_pipe *p = &g_xhci.int_pipes[i];
+        if (p->active && p->slot_id == slot_id) {
+            p->active = false;
+            p->cb = NULL;
+            if (p->ring != NULL) { (void)pmm_free_page(p->ring); p->ring = NULL; }
+            if (p->buf != NULL)  { (void)pmm_free_page(p->buf);  p->buf  = NULL; }
+        }
+    }
+    for (size_t i = 0U; i < XHCI_MAX_BULK_PIPES; i++) {
+        struct xhci_bulk_pipe *p = &g_xhci.bulk_pipes[i];
+        if (p->active && p->slot_id == slot_id) {
+            p->active = false;
+            if (p->ring != NULL) { (void)pmm_free_page(p->ring); p->ring = NULL; }
+            if (p->buf != NULL)  { pmm_free_contiguous(p->buf, XHCI_BULK_DMA_PAGES); p->buf = NULL; }
+        }
+    }
+}
+
+void xhci_close_slot_pipes(uint8_t slot_id)
+{
+    if (!g_xhci.info.online || slot_id == 0U) { return; }
+    xhci_lock();
+    xhci_close_slot_pipes_locked(slot_id);
+    xhci_unlock();
+}
+
+static void xhci_disable_slot_locked(uint8_t slot_id)
+{
+    if (slot_id == 0U || slot_id > g_xhci.info.max_slots) { return; }
+    xhci_close_slot_pipes_locked(slot_id);
+
+    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
+    if (st->active) {
+        (void)xhci_run_cmd(0ULL, 0U,
+                           TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((uint32_t)slot_id << 24),
+                           NULL, NULL);
+        g_xhci.dcbaa[slot_id] = 0ULL;
+        if (st->dev_ctx_virt != NULL) { (void)pmm_free_page(st->dev_ctx_virt); }
+        if (st->ep0_ring != NULL)     { (void)pmm_free_page(st->ep0_ring); }
+        memset(st, 0, sizeof(*st));
+    }
+
+    for (size_t i = 0U; i < g_xhci.device_count; i++) {
+        if (g_xhci.devices[i].slot_id == slot_id) {
+            for (size_t j = i; j + 1U < g_xhci.device_count; j++) {
+                g_xhci.devices[j] = g_xhci.devices[j + 1U];
+            }
+            g_xhci.device_count--;
+            memset(&g_xhci.devices[g_xhci.device_count], 0, sizeof(g_xhci.devices[0]));
+            break;
+        }
+    }
+}
+
+void xhci_disable_slot(uint8_t slot_id)
+{
+    if (!g_xhci.info.online || slot_id == 0U) { return; }
+    xhci_lock();
+    xhci_disable_slot_locked(slot_id);
+    xhci_unlock();
+}
+
+int xhci_configure_hub_slot(uint8_t slot_id, uint8_t num_ports, bool multi_tt)
+{
+    if (!g_xhci.info.online || slot_id == 0U || slot_id > g_xhci.info.max_slots) {
+        return -EINVAL;
+    }
+    xhci_lock();
+    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
+    if (!st->active) { xhci_unlock(); return -ENODEV; }
+
+    memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
+    uint32_t *icc  = ctx_ptr(g_xhci.input_ctx_virt, 0U);
+    uint32_t *sctx = ctx_ptr(g_xhci.input_ctx_virt, 1U);
+
+    memcpy(sctx, st->dev_ctx_virt, g_xhci.info.context_size);
+    icc[1] = (1U << 0);
+
+    sctx[0] |= (1U << 26);
+    if (multi_tt && st->speed == USB_SPEED_HIGH) {
+        sctx[0] |= (1U << 25);
+    }
+    sctx[1] = (sctx[1] & 0x00FFFFFFU) | ((uint32_t)num_ports << 24);
+    if (st->speed == USB_SPEED_HIGH) {
+        sctx[2] = (sctx[2] & ~(3U << 16)) | (3U << 16);
+    }
+
+    __asm__ volatile ("sfence" ::: "memory");
+    uint8_t cc = 0U;
+    bool ok = xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
+                           TRB_TYPE(TRB_TYPE_CONFIG_EP) | ((uint32_t)slot_id << 24),
+                           NULL, &cc);
+    xhci_unlock();
+    return ok ? 0 : -EIO;
+}
+
+static uint8_t xhci_enumerate_device_locked(uint8_t root_port, uint32_t route_string,
+                                            uint8_t depth, uint8_t speed,
+                                            uint8_t tt_hub_slot, uint8_t tt_port,
+                                            uint8_t parent_hub_slot, uint8_t hub_port)
+{
+    if (g_xhci.device_count >= USB_MAX_DEVICES) { return 0U; }
+
+    struct xhci_trb ev;
+    uint8_t cc = 0U;
+    if (!xhci_run_cmd(0ULL, 0U, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &ev, &cc)) {
+        return 0U;
+    }
+    uint8_t slot_id = (uint8_t)((ev.control >> 24) & 0xFFU);
+    if (slot_id == 0U || slot_id > g_xhci.info.max_slots) { return 0U; }
+
+    void *dev_ctx = pmm_alloc_page();
+    struct xhci_trb *ep0_ring = (struct xhci_trb *)pmm_alloc_page();
+    if (dev_ctx == NULL || ep0_ring == NULL) {
+        if (dev_ctx != NULL) { (void)pmm_free_page(dev_ctx); }
+        if (ep0_ring != NULL) { (void)pmm_free_page(ep0_ring); }
+        (void)xhci_run_cmd(0ULL, 0U, TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((uint32_t)slot_id << 24), NULL, NULL);
+        return 0U;
+    }
+
+    uint64_t dev_ctx_phys = pmm_virt_to_phys(dev_ctx);
+    uint64_t ep0_phys = pmm_virt_to_phys(ep0_ring);
+    g_xhci.dcbaa[slot_id] = dev_ctx_phys;
+
+    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
+    memset(st, 0, sizeof(*st));
+    st->active = true;
+    st->slot_id = slot_id;
+    st->port_id = root_port;
+    st->speed = speed;
+    st->dev_ctx_virt = dev_ctx;
+    st->dev_ctx_phys = dev_ctx_phys;
+    st->ep0_ring = ep0_ring;
+    st->ep0_ring_phys = ep0_phys;
+    st->ep0_enq = 0U;
+    st->ep0_pcs = 1U;
+    st->max_dci = 1U;
+
+    memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
+    uint32_t *icc  = ctx_ptr(g_xhci.input_ctx_virt, 0U);
+    uint32_t *sctx = ctx_ptr(g_xhci.input_ctx_virt, 1U);
+    uint32_t *ep0  = ctx_ptr(g_xhci.input_ctx_virt, 2U);
+
+    uint16_t mps0 = default_ep0_mps(speed);
+    icc[1] = (1U << 0) | (1U << 1);
+    sctx[0] = (1U << 27) | ((uint32_t)speed << 20) | (route_string & 0xFFFFFU);
+    sctx[1] = (uint32_t)root_port << 16;
+    if (tt_hub_slot != 0U && (speed == USB_SPEED_LOW || speed == USB_SPEED_FULL)) {
+        sctx[2] = (uint32_t)tt_hub_slot | ((uint32_t)tt_port << 8);
+    }
+    ep0[1] = (3U << 1) | (4U << 3) | ((uint32_t)mps0 << 16);
+    ep0[2] = (uint32_t)((ep0_phys & 0xFFFFFFFFULL) | 1ULL);
+    ep0[3] = (uint32_t)(ep0_phys >> 32);
+    ep0[4] = 8U;
+
+    __asm__ volatile ("sfence" ::: "memory");
+    if (!xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
+                      TRB_TYPE(TRB_TYPE_ADDRESS_DEV) | ((uint32_t)slot_id << 24),
+                      &ev, &cc)) {
+        xhci_disable_slot_locked(slot_id);
+        return 0U;
+    }
+
+    xhci_delay_ms(5U);
+
+    struct usb_setup_packet gdev;
+    gdev.bmRequestType = 0x80U;
+    gdev.bRequest = 6U;
+    gdev.wValue = (uint16_t)(USB_DESC_DEVICE << 8);
+    gdev.wIndex = 0U;
+    gdev.wLength = 8U;
+
+    uint8_t dev_desc[18];
+    memset(dev_desc, 0, sizeof(dev_desc));
+    if (xhci_control_xfer_locked(slot_id, &gdev, dev_desc, 8U) < 0) {
+        xhci_disable_slot_locked(slot_id);
+        return 0U;
+    }
+
+    uint16_t real_mps0 = (speed >= USB_SPEED_SUPER)
+                             ? (uint16_t)(1U << (dev_desc[7] & 0x0FU))
+                             : (uint16_t)dev_desc[7];
+    if (real_mps0 >= 8U && real_mps0 <= 512U && real_mps0 != mps0) {
+        memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
+        icc[1] = (1U << 1);
+        ep0[1] = (3U << 1) | (4U << 3) | ((uint32_t)real_mps0 << 16);
+        __asm__ volatile ("sfence" ::: "memory");
+        (void)xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
+                           TRB_TYPE(TRB_TYPE_EVAL_CTX) | ((uint32_t)slot_id << 24),
+                           NULL, NULL);
+        mps0 = real_mps0;
+    }
+
+    gdev.wLength = 18U;
+    if (xhci_control_xfer_locked(slot_id, &gdev, dev_desc, 18U) < 0) {
+        xhci_disable_slot_locked(slot_id);
+        return 0U;
+    }
+
+    uint8_t proto = g_xhci.port_proto[root_port];
+    if (proto == 0U) { proto = (speed >= USB_SPEED_SUPER) ? 3U : 2U; }
+
+    struct usb_device_info *d = &g_xhci.devices[g_xhci.device_count++];
+    memset(d, 0, sizeof(*d));
+    d->present         = true;
+    d->slot_id         = slot_id;
+    d->port_id         = root_port;
+    d->parent_hub_slot = parent_hub_slot;
+    d->hub_port        = hub_port;
+    d->depth           = depth;
+    d->route_string    = route_string;
+    d->speed           = speed;
+    d->proto_major     = proto;
+    d->bcd_usb         = (uint16_t)dev_desc[2] | ((uint16_t)dev_desc[3] << 8);
+    d->dev_class       = dev_desc[4];
+    d->dev_subclass    = dev_desc[5];
+    d->dev_protocol    = dev_desc[6];
+    d->max_packet0     = (uint8_t)(mps0 > 255U ? 255U : mps0);
+    d->vendor_id       = (uint16_t)dev_desc[8] | ((uint16_t)dev_desc[9] << 8);
+    d->product_id      = (uint16_t)dev_desc[10] | ((uint16_t)dev_desc[11] << 8);
+
+    struct usb_setup_packet gcfg;
+    gcfg.bmRequestType = 0x80U;
+    gcfg.bRequest = 6U;
+    gcfg.wValue = (uint16_t)(USB_DESC_CONFIG << 8);
+    gcfg.wIndex = 0U;
+    gcfg.wLength = 9U;
+
+    uint8_t cfg_buf[1024];
+    memset(cfg_buf, 0, sizeof(cfg_buf));
+    if (xhci_control_xfer_locked(slot_id, &gcfg, cfg_buf, 9U) >= 0) {
+        uint16_t tot = (uint16_t)cfg_buf[2] | ((uint16_t)cfg_buf[3] << 8);
+        if (tot > sizeof(cfg_buf)) { tot = (uint16_t)sizeof(cfg_buf); }
+        if (tot >= 9U) {
+            gcfg.wLength = tot;
+            if (xhci_control_xfer_locked(slot_id, &gcfg, cfg_buf, tot) >= 0) {
+                usb_parse_config_descriptor(cfg_buf, tot, d);
+            }
+        }
+    }
+
+    fetch_usb_string_locked(slot_id, dev_desc[14], d->manufacturer, sizeof(d->manufacturer));
+    fetch_usb_string_locked(slot_id, dev_desc[15], d->product, sizeof(d->product));
+
+    xhci_log("  [xhci] ");
+    if (parent_hub_slot != 0U) {
+        xhci_log("Hub"); xhci_log_u32(parent_hub_slot);
+        xhci_log(".P"); xhci_log_u32(hub_port);
+    } else {
+        xhci_log("Port "); xhci_log_u32(root_port);
+    }
+    xhci_log(" ("); xhci_log(usb_speed_name(speed));
+    xhci_log(") slot="); xhci_log_u32(slot_id);
+    xhci_log(" VID:PID="); xhci_log_hex32(((uint32_t)d->vendor_id << 16) | d->product_id);
+    if (d->product[0] != '\0') { xhci_log(" "); xhci_log(d->product); }
+    xhci_log("\n");
+    return slot_id;
+}
+
+static uint8_t xhci_enumerate_root_port_locked(uint8_t port_id)
 {
     uint32_t port_off = XHCI_OP_PORTSC_BASE + (uint32_t)(port_id - 1U) * 0x10U;
     uint32_t sc = rd32(g_xhci.op, port_off);
-    if ((sc & XHCI_PORTSC_CCS) == 0U) { return false; }
+    if ((sc & XHCI_PORTSC_CCS) == 0U) { return 0U; }
 
     uint8_t proto = g_xhci.port_proto[port_id];
     if (proto == 0U) { proto = 2U; }
 
-    /* USB 2.0 ports must be reset; USB 3.0 ports auto-train to PED=1 unless disabled */
     if (proto != 3U || (sc & XHCI_PORTSC_PED) == 0U) {
         wr32(g_xhci.op, port_off, (sc & XHCI_PORTSC_PRESERVE) | XHCI_PORTSC_PR);
         bool reset_done = false;
@@ -1029,9 +1301,8 @@ static bool xhci_enumerate_port(uint8_t port_id)
             }
             xhci_delay_ms(1U);
         }
-        /* Clear RW1C change bits */
         wr32(g_xhci.op, port_off, (sc & XHCI_PORTSC_PRESERVE) | XHCI_PORTSC_RW1C);
-        if (!reset_done) { return false; }
+        if (!reset_done) { return 0U; }
         xhci_delay_ms(15U);
         sc = rd32(g_xhci.op, port_off);
     } else {
@@ -1039,156 +1310,93 @@ static bool xhci_enumerate_port(uint8_t port_id)
         sc = rd32(g_xhci.op, port_off);
     }
 
-    if ((sc & XHCI_PORTSC_PED) == 0U) { return false; }
+    if ((sc & XHCI_PORTSC_PED) == 0U) { return 0U; }
     uint8_t speed = (uint8_t)((sc >> 10) & 0x0FU);
-    if (speed == 0U) { return false; }
+    if (speed == 0U) { return 0U; }
 
-    /* 1. Enable Slot */
-    struct xhci_trb ev;
-    uint8_t cc = 0U;
-    if (!xhci_run_cmd(0ULL, 0U, TRB_TYPE(TRB_TYPE_ENABLE_SLOT), &ev, &cc)) {
-        return false;
-    }
-    uint8_t slot_id = (uint8_t)((ev.control >> 24) & 0xFFU);
-    if (slot_id == 0U || slot_id > g_xhci.info.max_slots) { return false; }
+    return xhci_enumerate_device_locked(port_id, 0U, 0U, speed, 0U, 0U, 0U, 0U);
+}
 
-    void *dev_ctx = pmm_alloc_page();
-    struct xhci_trb *ep0_ring = (struct xhci_trb *)pmm_alloc_page();
-    if (dev_ctx == NULL || ep0_ring == NULL) {
-        if (dev_ctx != NULL) { (void)pmm_free_page(dev_ctx); }
-        if (ep0_ring != NULL) { (void)pmm_free_page(ep0_ring); }
-        return false;
-    }
+static bool xhci_enumerate_port(uint8_t port_id)
+{
+    return xhci_enumerate_root_port_locked(port_id) != 0U;
+}
 
-    uint64_t dev_ctx_phys = pmm_virt_to_phys(dev_ctx);
-    uint64_t ep0_phys = pmm_virt_to_phys(ep0_ring);
-    g_xhci.dcbaa[slot_id] = dev_ctx_phys;
+uint8_t xhci_enumerate_root_port(uint8_t port_id)
+{
+    if (!g_xhci.info.online || port_id == 0U || port_id > g_xhci.info.max_ports) { return 0U; }
+    xhci_lock();
+    uint8_t slot = xhci_enumerate_root_port_locked(port_id);
+    xhci_unlock();
+    return slot;
+}
 
-    struct xhci_slot_state *st = &g_xhci.slots[slot_id];
-    memset(st, 0, sizeof(*st));
-    st->active = true;
-    st->slot_id = slot_id;
-    st->port_id = port_id;
-    st->speed = speed;
-    st->dev_ctx_virt = dev_ctx;
-    st->dev_ctx_phys = dev_ctx_phys;
-    st->ep0_ring = ep0_ring;
-    st->ep0_ring_phys = ep0_phys;
-    st->ep0_enq = 0U;
-    st->ep0_pcs = 1U;
-    st->max_dci = 1U;
+uint8_t xhci_enumerate_hub_child(uint8_t root_port, uint32_t route_string, uint8_t depth,
+                                 uint8_t speed, uint8_t tt_hub_slot, uint8_t tt_port,
+                                 uint8_t parent_hub_slot, uint8_t hub_port)
+{
+    if (!g_xhci.info.online || root_port == 0U || root_port > g_xhci.info.max_ports) { return 0U; }
+    xhci_lock();
+    uint8_t slot = xhci_enumerate_device_locked(
+        root_port, route_string, depth, speed, tt_hub_slot, tt_port, parent_hub_slot, hub_port
+    );
+    xhci_unlock();
+    return slot;
+}
 
-    /* 2. Build Input Context & Address Device */
-    memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
-    uint32_t *icc  = ctx_ptr(g_xhci.input_ctx_virt, 0U);
-    uint32_t *sctx = ctx_ptr(g_xhci.input_ctx_virt, 1U);
-    uint32_t *ep0  = ctx_ptr(g_xhci.input_ctx_virt, 2U);
+bool xhci_root_port_connected(uint8_t port_id, bool *csc_out)
+{
+    if (csc_out != NULL) { *csc_out = false; }
+    if (!g_xhci.info.online || port_id == 0U || port_id > g_xhci.info.max_ports) { return false; }
+    uint32_t port_off = XHCI_OP_PORTSC_BASE + (uint32_t)(port_id - 1U) * 0x10U;
+    uint32_t sc = rd32(g_xhci.op, port_off);
+    if (csc_out != NULL) { *csc_out = (sc & XHCI_PORTSC_CSC) != 0U; }
+    return (sc & XHCI_PORTSC_CCS) != 0U;
+}
 
-    uint16_t mps0 = default_ep0_mps(speed);
-    icc[1] = (1U << 0) | (1U << 1); /* Add Slot Context + EP0 Context */
-    sctx[0] = (1U << 27) | ((uint32_t)speed << 20); /* Context Entries = 1 */
-    sctx[1] = (uint32_t)port_id << 16;              /* Root Hub Port Number */
-    ep0[1] = (3U << 1) | (4U << 3) | ((uint32_t)mps0 << 16); /* CErr=3, Control BiDir */
-    ep0[2] = (uint32_t)((ep0_phys & 0xFFFFFFFFULL) | 1ULL);  /* DCS = 1 */
-    ep0[3] = (uint32_t)(ep0_phys >> 32);
-    ep0[4] = 8U; /* Average TRB Length */
+void xhci_clear_root_port_csc(uint8_t port_id)
+{
+    if (!g_xhci.info.online || port_id == 0U || port_id > g_xhci.info.max_ports) { return; }
+    uint32_t port_off = XHCI_OP_PORTSC_BASE + (uint32_t)(port_id - 1U) * 0x10U;
+    uint32_t sc = rd32(g_xhci.op, port_off);
+    wr32(g_xhci.op, port_off, (sc & XHCI_PORTSC_PRESERVE) | XHCI_PORTSC_RW1C);
+}
 
-    __asm__ volatile ("sfence" ::: "memory");
-    if (!xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
-                      TRB_TYPE(TRB_TYPE_ADDRESS_DEV) | ((uint32_t)slot_id << 24),
-                      &ev, &cc)) {
-        (void)xhci_run_cmd(0ULL, 0U, TRB_TYPE(TRB_TYPE_DISABLE_SLOT) | ((uint32_t)slot_id << 24), NULL, NULL);
-        g_xhci.dcbaa[slot_id] = 0ULL;
-        st->active = false;
-        (void)pmm_free_page(dev_ctx);
-        (void)pmm_free_page(ep0_ring);
-        return false;
-    }
+uint64_t xhci_take_port_change_mask(void)
+{
+    return __atomic_exchange_n(&g_xhci.port_change_mask, 0ULL, __ATOMIC_ACQ_REL);
+}
 
-    xhci_delay_ms(5U);
-
-    /* 3. GET_DESCRIPTOR(Device, 8 bytes) to learn real bMaxPacketSize0 */
-    struct usb_setup_packet gdev;
-    gdev.bmRequestType = 0x80U;
-    gdev.bRequest = 6U;
-    gdev.wValue = (uint16_t)(USB_DESC_DEVICE << 8);
-    gdev.wIndex = 0U;
-    gdev.wLength = 8U;
-
-    uint8_t dev_desc[18];
-    memset(dev_desc, 0, sizeof(dev_desc));
-    if (xhci_control_xfer(slot_id, &gdev, dev_desc, 8U) < 0) {
-        return false;
-    }
-
-    uint16_t real_mps0 = (speed >= USB_SPEED_SUPER)
-                             ? (uint16_t)(1U << (dev_desc[7] & 0x0FU))
-                             : (uint16_t)dev_desc[7];
-    if (real_mps0 >= 8U && real_mps0 <= 512U && real_mps0 != mps0) {
-        memset(g_xhci.input_ctx_virt, 0, PMM_PAGE_SIZE);
-        icc[1] = (1U << 1); /* Evaluate EP0 Context only */
-        ep0[1] = (3U << 1) | (4U << 3) | ((uint32_t)real_mps0 << 16);
-        __asm__ volatile ("sfence" ::: "memory");
-        (void)xhci_run_cmd(g_xhci.input_ctx_phys, 0U,
-                           TRB_TYPE(TRB_TYPE_EVAL_CTX) | ((uint32_t)slot_id << 24),
-                           NULL, NULL);
-        mps0 = real_mps0;
-    }
-
-    /* 4. GET_DESCRIPTOR(Device, full 18 bytes) */
-    gdev.wLength = 18U;
-    if (xhci_control_xfer(slot_id, &gdev, dev_desc, 18U) < 0) {
-        return false;
-    }
-
-    if (g_xhci.device_count >= USB_MAX_DEVICES) { return true; }
-    struct usb_device_info *d = &g_xhci.devices[g_xhci.device_count++];
-    memset(d, 0, sizeof(*d));
-    d->present      = true;
-    d->slot_id      = slot_id;
-    d->port_id      = port_id;
-    d->speed        = speed;
-    d->proto_major  = proto;
-    d->bcd_usb      = (uint16_t)dev_desc[2] | ((uint16_t)dev_desc[3] << 8);
-    d->dev_class    = dev_desc[4];
-    d->dev_subclass = dev_desc[5];
-    d->dev_protocol = dev_desc[6];
-    d->max_packet0  = (uint8_t)(mps0 > 255U ? 255U : mps0);
-    d->vendor_id    = (uint16_t)dev_desc[8] | ((uint16_t)dev_desc[9] << 8);
-    d->product_id   = (uint16_t)dev_desc[10] | ((uint16_t)dev_desc[11] << 8);
-
-    /* 5. GET_DESCRIPTOR(Configuration, 9 bytes -> full wTotalLength) */
-    struct usb_setup_packet gcfg;
-    gcfg.bmRequestType = 0x80U;
-    gcfg.bRequest = 6U;
-    gcfg.wValue = (uint16_t)(USB_DESC_CONFIG << 8);
-    gcfg.wIndex = 0U;
-    gcfg.wLength = 9U;
-
-    uint8_t cfg_buf[1024];
-    memset(cfg_buf, 0, sizeof(cfg_buf));
-    if (xhci_control_xfer(slot_id, &gcfg, cfg_buf, 9U) >= 0) {
-        uint16_t tot = (uint16_t)cfg_buf[2] | ((uint16_t)cfg_buf[3] << 8);
-        if (tot > sizeof(cfg_buf)) { tot = (uint16_t)sizeof(cfg_buf); }
-        if (tot >= 9U) {
-            gcfg.wLength = tot;
-            if (xhci_control_xfer(slot_id, &gcfg, cfg_buf, tot) >= 0) {
-                usb_parse_config_descriptor(cfg_buf, tot, d);
-            }
+bool xhci_get_device_by_slot(uint8_t slot_id, struct usb_device_info *out)
+{
+    if (out == NULL || slot_id == 0U) { return false; }
+    xhci_lock();
+    for (size_t i = 0U; i < g_xhci.device_count; i++) {
+        if (g_xhci.devices[i].present && g_xhci.devices[i].slot_id == slot_id) {
+            *out = g_xhci.devices[i];
+            xhci_unlock();
+            return true;
         }
     }
+    xhci_unlock();
+    return false;
+}
 
-    /* 6. Optional Manufacturer / Product String Descriptors */
-    fetch_usb_string(slot_id, dev_desc[14], d->manufacturer, sizeof(d->manufacturer));
-    fetch_usb_string(slot_id, dev_desc[15], d->product, sizeof(d->product));
-
-    xhci_log("  [xhci] Port "); xhci_log_u32(port_id);
-    xhci_log(" ("); xhci_log(usb_speed_name(speed));
-    xhci_log(") slot="); xhci_log_u32(slot_id);
-    xhci_log(" VID:PID="); xhci_log_hex32(((uint32_t)d->vendor_id << 16) | d->product_id);
-    if (d->product[0] != '\0') { xhci_log(" "); xhci_log(d->product); }
-    xhci_log("\n");
-    return true;
+uint8_t xhci_find_root_port_slot(uint8_t root_port)
+{
+    if (root_port == 0U) { return 0U; }
+    xhci_lock();
+    for (size_t i = 0U; i < g_xhci.device_count; i++) {
+        if (g_xhci.devices[i].present &&
+            g_xhci.devices[i].parent_hub_slot == 0U &&
+            g_xhci.devices[i].port_id == root_port) {
+            uint8_t s = g_xhci.devices[i].slot_id;
+            xhci_unlock();
+            return s;
+        }
+    }
+    xhci_unlock();
+    return 0U;
 }
 
 static void xhci_walk_ext_caps(uint32_t xecp_off)

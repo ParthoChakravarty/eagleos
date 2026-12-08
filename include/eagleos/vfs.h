@@ -10,7 +10,7 @@
 #define VFS_NAME_MAX   63U
 #define VFS_PATH_MAX   256U
 #define VFS_MAX_FDS    64U
-#define VFS_MAX_MOUNTS 8U
+#define VFS_MAX_MOUNTS 12U
 
 /* POSIX open(2) flags */
 #define VFS_O_RDONLY  0x0000U
@@ -133,6 +133,9 @@ struct vfs_node *vfs_root(void);
 struct vfs_fd_table *vfs_kernel_fd_table(void);
 
 int vfs_mount(const char *path, struct vfs_node *fs_root, const char *fs_type, const char *device);
+int vfs_umount(const char *path, bool force);
+int vfs_umount_by_device_prefix(const char *dev_prefix);
+bool vfs_is_mounted(const char *path);
 size_t vfs_mount_count(void);
 bool vfs_get_mount_info(size_t index, struct vfs_mount_info *out);
 

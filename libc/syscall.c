@@ -432,3 +432,8 @@ int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optle
                          (uint64_t)(int64_t)optname, (uint64_t)(uintptr_t)optval,
                          (uint64_t)(uintptr_t)optlen, 0ULL);
 }
+
+int sys_umount(const char *path, uint32_t flags)
+{
+    return (int)syscall2(SYS_UMOUNT, (uint64_t)(uintptr_t)path, (uint64_t)flags);
+}

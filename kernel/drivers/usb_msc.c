@@ -1,26 +1,25 @@
 /*
- * EagleOS v0.13.0 Phase 13.3 — USB Mass Storage (Bulk-Only Transport + SCSI)
- * Binds USB Class 0x08 / SubClass 0x06 / Protocol 0x50 drives over xHCI Bulk
- * endpoints, executes SCSI INQUIRY, TEST UNIT READY, REQUEST SENSE,
- * READ CAPACITY(10), READ(10), and WRITE(10), and registers /dev/usb0..3.
+ * EagleOS v0.16.0 — USB Mass Storage (BOT + SCSI, Hot-Plug Ready)
  */
 #include <eagleos/usb.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
+#include <eagleos/part.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/string.h>
+#include <eagleos/vfs.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define BOT_CBW_SIGNATURE  0x43425355U /* "USBC" */
-#define BOT_CSW_SIGNATURE  0x53425355U /* "USBS" */
+#define BOT_CBW_SIGNATURE  0x43425355U
+#define BOT_CSW_SIGNATURE  0x53425355U
 #define BOT_FLAG_IN        0x80U
 #define BOT_FLAG_OUT       0x00U
-#define USB_MSC_MAX_CHUNK  32U         /* 32 sectors = 16 KiB per SCSI command */
+#define USB_MSC_MAX_CHUNK  32U
 
 struct bot_cbw {
     uint32_t signature;
@@ -55,17 +54,19 @@ struct usb_msc_drive {
 };
 
 static struct usb_msc_drive msc_drives[USB_MSC_MAX_DRIVES];
-static size_t msc_count = 0U;
-static bool msc_verbose = false;
 
-static void msc_log(const char *s)
+static void msc_log(bool verbose, const char *s)
 {
-    if (msc_verbose) { console_write(s); }
+    if (verbose) { console_write(s); }
     else { serial_write(s); }
 }
 
 static void msc_delay_ms(uint32_t ms)
 {
+    if (sched_is_initialized()) {
+        sched_sleep_ms(ms);
+        return;
+    }
     for (uint32_t m = 0U; m < ms; m++) {
         for (uint32_t u = 0U; u < 1000U; u++) {
             uint8_t dummy;
@@ -97,12 +98,7 @@ static uint32_t rd_be32(const uint8_t *p)
 
 static void bot_reset_recovery(struct usb_msc_drive *d)
 {
-    struct usb_setup_packet rst;
-    rst.bmRequestType = 0x21U;
-    rst.bRequest = 0xFFU; /* Bulk-Only Mass Storage Reset */
-    rst.wValue = 0U;
-    rst.wIndex = d->iface_num;
-    rst.wLength = 0U;
+    struct usb_setup_packet rst = { 0x21U, 0xFFU, 0U, d->iface_num, 0U };
     (void)xhci_control_xfer(d->slot_id, &rst, NULL, 0U);
     (void)xhci_clear_bulk_halt(d->slot_id, d->bulk_in_dci);
     (void)xhci_clear_bulk_halt(d->slot_id, d->bulk_out_dci);
@@ -187,7 +183,9 @@ static int usb_msc_read_sectors(struct blkdev *dev, uint64_t lba, size_t count, 
     if (lba > 0xFFFFFFFFULL) { return -EINVAL; }
 
     struct usb_msc_drive *d = (struct usb_msc_drive *)dev->driver_data;
+    if (!d->present) { return -ENODEV; }
     msc_lock(d);
+    if (!d->present) { msc_unlock(d); return -ENODEV; }
 
     uint8_t *dst = (uint8_t *)buf;
     size_t done = 0U;
@@ -232,7 +230,9 @@ static int usb_msc_write_sectors(struct blkdev *dev, uint64_t lba, size_t count,
     if (lba > 0xFFFFFFFFULL) { return -EINVAL; }
 
     struct usb_msc_drive *d = (struct usb_msc_drive *)dev->driver_data;
+    if (!d->present) { return -ENODEV; }
     msc_lock(d);
+    if (!d->present) { msc_unlock(d); return -ENODEV; }
 
     const uint8_t *src = (const uint8_t *)buf;
     size_t done = 0U;
@@ -289,113 +289,159 @@ static bool find_bulk_eps(const struct usb_device_info *dev, uint8_t iface_num,
     return got_in && got_out;
 }
 
-size_t usb_msc_init(bool verbose)
+struct blkdev *usb_msc_attach_slot(uint8_t slot_id, bool verbose)
 {
-    msc_verbose = verbose;
-    msc_count = 0U;
-    memset(msc_drives, 0, sizeof(msc_drives));
+    struct usb_device_info dev;
+    if (!xhci_get_device_by_slot(slot_id, &dev)) { return NULL; }
 
-    if (!xhci_is_online()) { return 0U; }
-
-    size_t ndev = xhci_device_count();
-    for (size_t i = 0U; i < ndev && msc_count < USB_MSC_MAX_DRIVES; i++) {
-        struct usb_device_info dev;
-        if (!xhci_get_device(i, &dev)) { continue; }
-
-        for (uint8_t k = 0U; k < dev.iface_count && msc_count < USB_MSC_MAX_DRIVES; k++) {
-            const struct usb_interface_info *ifc = &dev.ifaces[k];
-            if (ifc->class_code != USB_CLASS_MSC || ifc->protocol != 0x50U) { continue; }
-            if (ifc->subclass != 0x06U && ifc->subclass != 0x05U) { continue; }
-
-            struct usb_endpoint_info ep_in;
-            struct usb_endpoint_info ep_out;
-            memset(&ep_in, 0, sizeof(ep_in));
-            memset(&ep_out, 0, sizeof(ep_out));
-            if (!find_bulk_eps(&dev, ifc->iface_num, &ep_in, &ep_out)) { continue; }
-
-            if (xhci_set_configuration(dev.slot_id, dev.config_value) != 0) { continue; }
-
-            int in_dci  = xhci_open_bulk(dev.slot_id, ep_in.address, ep_in.max_packet);
-            int out_dci = xhci_open_bulk(dev.slot_id, ep_out.address, ep_out.max_packet);
-            if (in_dci < 0 || out_dci < 0) { continue; }
-
-            struct usb_msc_drive *d = &msc_drives[msc_count];
-            memset(d, 0, sizeof(*d));
-            d->slot_id      = dev.slot_id;
-            d->iface_num    = ifc->iface_num;
-            d->bulk_in_dci  = (uint8_t)in_dci;
-            d->bulk_out_dci = (uint8_t)out_dci;
-
-            uint8_t max_lun = 0U;
-            struct usb_setup_packet glun = { 0xA1U, 0xFEU, 0U, ifc->iface_num, 1U };
-            (void)xhci_control_xfer(dev.slot_id, &glun, &max_lun, 1U);
-
-            uint8_t inq_cdb[6] = { 0x12U, 0U, 0U, 0U, 36U, 0U };
-            uint8_t inq[36];
-            memset(inq, 0, sizeof(inq));
-            if (bot_scsi_cmd_locked(d, inq_cdb, 6U, inq, sizeof(inq), true, NULL) != 0) {
-                continue;
-            }
-            trim_ascii(inq + 8U, 8U, d->info.vendor, sizeof(d->info.vendor));
-            trim_ascii(inq + 16U, 16U, d->info.product, sizeof(d->info.product));
-
-            uint8_t tur_cdb[6] = { 0x00U, 0U, 0U, 0U, 0U, 0U };
-            bool ready = false;
-            for (int tries = 0; tries < 6; tries++) {
-                if (bot_scsi_cmd_locked(d, tur_cdb, 6U, NULL, 0U, false, NULL) == 0) {
-                    ready = true;
-                    break;
-                }
-                scsi_request_sense_locked(d);
-                msc_delay_ms(40U);
-            }
-            if (!ready) { continue; }
-
-            uint8_t cap_cdb[10] = { 0x25U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
-            uint8_t cap[8];
-            memset(cap, 0, sizeof(cap));
-            if (bot_scsi_cmd_locked(d, cap_cdb, 10U, cap, sizeof(cap), true, NULL) != 0) {
-                continue;
-            }
-            uint64_t sectors = (uint64_t)rd_be32(cap) + 1ULL;
-            uint32_t blk_sz  = rd_be32(cap + 4U);
-            if (blk_sz != 512U || sectors < 8ULL) { continue; }
-
-            d->present = true;
-            d->blk.name[0] = 'u'; d->blk.name[1] = 's'; d->blk.name[2] = 'b';
-            d->blk.name[3] = (char)('0' + (char)msc_count);
-            d->blk.name[4] = '\0';
-            d->blk.sector_count = sectors;
-            d->blk.sector_size  = blk_sz;
-            d->blk.read_only    = false;
-            d->blk.is_partition = false;
-            d->blk.part_scanned = false;
-            d->blk.ops          = &usb_msc_ops;
-            d->blk.driver_data  = d;
-
-            strlcpy(d->info.blk_name, d->blk.name, sizeof(d->info.blk_name));
-            d->info.present    = true;
-            d->info.sectors    = sectors;
-            d->info.block_size = blk_sz;
-
-            if (blkdev_register(&d->blk)) {
-                msc_log("  [usb-msc] Online /dev/"); msc_log(d->blk.name);
-                msc_log(" ("); msc_log(d->info.vendor); msc_log(" "); msc_log(d->info.product);
-                msc_log(")\n");
-                msc_count++;
-            }
+    for (size_t s = 0U; s < USB_MSC_MAX_DRIVES; s++) {
+        if (msc_drives[s].present && msc_drives[s].slot_id == slot_id) {
+            return &msc_drives[s].blk;
         }
     }
 
-    return msc_count;
+    int free_idx = -1;
+    for (size_t s = 0U; s < USB_MSC_MAX_DRIVES; s++) {
+        if (!msc_drives[s].present) { free_idx = (int)s; break; }
+    }
+    if (free_idx < 0) { return NULL; }
+
+    for (uint8_t k = 0U; k < dev.iface_count; k++) {
+        const struct usb_interface_info *ifc = &dev.ifaces[k];
+        if (ifc->class_code != USB_CLASS_MSC || ifc->protocol != 0x50U) { continue; }
+        if (ifc->subclass != 0x06U && ifc->subclass != 0x05U) { continue; }
+
+        struct usb_endpoint_info ep_in, ep_out;
+        memset(&ep_in, 0, sizeof(ep_in));
+        memset(&ep_out, 0, sizeof(ep_out));
+        if (!find_bulk_eps(&dev, ifc->iface_num, &ep_in, &ep_out)) { continue; }
+        if (xhci_set_configuration(dev.slot_id, dev.config_value) != 0) { continue; }
+
+        int in_dci  = xhci_open_bulk(dev.slot_id, ep_in.address, ep_in.max_packet);
+        int out_dci = xhci_open_bulk(dev.slot_id, ep_out.address, ep_out.max_packet);
+        if (in_dci < 0 || out_dci < 0) { continue; }
+
+        struct usb_msc_drive *d = &msc_drives[free_idx];
+        memset(d, 0, sizeof(*d));
+        d->slot_id      = dev.slot_id;
+        d->iface_num    = ifc->iface_num;
+        d->bulk_in_dci  = (uint8_t)in_dci;
+        d->bulk_out_dci = (uint8_t)out_dci;
+
+        uint8_t max_lun = 0U;
+        struct usb_setup_packet glun = { 0xA1U, 0xFEU, 0U, ifc->iface_num, 1U };
+        (void)xhci_control_xfer(dev.slot_id, &glun, &max_lun, 1U);
+
+        uint8_t inq_cdb[6] = { 0x12U, 0U, 0U, 0U, 36U, 0U };
+        uint8_t inq[36];
+        memset(inq, 0, sizeof(inq));
+        if (bot_scsi_cmd_locked(d, inq_cdb, 6U, inq, sizeof(inq), true, NULL) != 0) {
+            continue;
+        }
+        trim_ascii(inq + 8U, 8U, d->info.vendor, sizeof(d->info.vendor));
+        trim_ascii(inq + 16U, 16U, d->info.product, sizeof(d->info.product));
+
+        uint8_t tur_cdb[6] = { 0x00U, 0U, 0U, 0U, 0U, 0U };
+        bool ready = false;
+        for (int tries = 0; tries < 6; tries++) {
+            if (bot_scsi_cmd_locked(d, tur_cdb, 6U, NULL, 0U, false, NULL) == 0) {
+                ready = true;
+                break;
+            }
+            scsi_request_sense_locked(d);
+            msc_delay_ms(40U);
+        }
+        if (!ready) { continue; }
+
+        uint8_t cap_cdb[10] = { 0x25U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U };
+        uint8_t cap[8];
+        memset(cap, 0, sizeof(cap));
+        if (bot_scsi_cmd_locked(d, cap_cdb, 10U, cap, sizeof(cap), true, NULL) != 0) {
+            continue;
+        }
+        uint64_t sectors = (uint64_t)rd_be32(cap) + 1ULL;
+        uint32_t blk_sz  = rd_be32(cap + 4U);
+        if (blk_sz != 512U || sectors < 8ULL) { continue; }
+
+        d->present = true;
+        d->blk.name[0] = 'u'; d->blk.name[1] = 's'; d->blk.name[2] = 'b';
+        d->blk.name[3] = (char)('0' + (char)free_idx);
+        d->blk.name[4] = '\0';
+        d->blk.sector_count = sectors;
+        d->blk.sector_size  = blk_sz;
+        d->blk.read_only    = false;
+        d->blk.is_partition = false;
+        d->blk.part_scanned = false;
+        d->blk.removed      = false;
+        d->blk.ops          = &usb_msc_ops;
+        d->blk.driver_data  = d;
+
+        strlcpy(d->info.blk_name, d->blk.name, sizeof(d->info.blk_name));
+        d->info.present    = true;
+        d->info.slot_id    = slot_id;
+        d->info.sectors    = sectors;
+        d->info.block_size = blk_sz;
+
+        if (blkdev_register(&d->blk)) {
+            msc_log(verbose, "  [usb-msc] Online /dev/"); msc_log(verbose, d->blk.name);
+            msc_log(verbose, " ("); msc_log(verbose, d->info.vendor);
+            msc_log(verbose, " "); msc_log(verbose, d->info.product);
+            msc_log(verbose, ")\n");
+            return &d->blk;
+        }
+        d->present = false;
+    }
+    return NULL;
+}
+
+bool usb_msc_detach_slot(uint8_t slot_id)
+{
+    for (size_t i = 0U; i < USB_MSC_MAX_DRIVES; i++) {
+        struct usb_msc_drive *d = &msc_drives[i];
+        if (!d->present || d->slot_id != slot_id) { continue; }
+
+        char dev_prefix[32];
+        strlcpy(dev_prefix, "/dev/", sizeof(dev_prefix));
+        strlcpy(dev_prefix + 5, d->blk.name, sizeof(dev_prefix) - 5U);
+
+        (void)vfs_umount_by_device_prefix(dev_prefix);
+        (void)part_remove_children(&d->blk);
+        (void)blkdev_unregister(&d->blk);
+
+        msc_lock(d);
+        d->present = false;
+        d->info.present = false;
+        msc_unlock(d);
+        return true;
+    }
+    return false;
+}
+
+size_t usb_msc_init(bool verbose)
+{
+    memset(msc_drives, 0, sizeof(msc_drives));
+    if (!xhci_is_online()) { return 0U; }
+
+    size_t bound = 0U;
+    size_t ndev = xhci_device_count();
+    for (size_t i = 0U; i < ndev; i++) {
+        struct usb_device_info dev;
+        if (xhci_get_device(i, &dev)) {
+            if (usb_msc_attach_slot(dev.slot_id, verbose) != NULL) {
+                bound++;
+            }
+        }
+    }
+    return bound;
 }
 
 void usb_msc_get_summary(struct usb_msc_summary *out)
 {
     if (out == NULL) { return; }
     memset(out, 0, sizeof(*out));
-    out->drive_count = (uint8_t)msc_count;
-    for (size_t i = 0U; i < msc_count && i < USB_MSC_MAX_DRIVES; i++) {
-        out->drives[i] = msc_drives[i].info;
+    for (size_t i = 0U; i < USB_MSC_MAX_DRIVES; i++) {
+        if (msc_drives[i].present) {
+            out->drives[out->drive_count++] = msc_drives[i].info;
+        }
     }
 }

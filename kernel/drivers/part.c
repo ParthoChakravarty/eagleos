@@ -14,11 +14,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define PART_MAX_SLICES 32U
+
 struct part_slice {
+    bool in_use;
     struct blkdev dev;
     struct blkdev *parent;
     uint64_t start_lba;
 };
+
+static struct part_slice slice_pool[PART_MAX_SLICES];
+
+static struct part_slice *alloc_slice(void)
+{
+    for (size_t i = 0U; i < PART_MAX_SLICES; i++) {
+        if (!slice_pool[i].in_use) {
+            memset(&slice_pool[i], 0, sizeof(slice_pool[i]));
+            slice_pool[i].in_use = true;
+            return &slice_pool[i];
+        }
+    }
+    return NULL;
+}
 
 static uint32_t rd_le32(const uint8_t *p)
 {
@@ -212,7 +229,7 @@ size_t part_scan_device(struct blkdev *parent, bool verbose)
 
     size_t registered = 0U;
     for (size_t i = 0U; i < nparts; i++) {
-        struct part_slice *sl = (struct part_slice *)kcalloc(1U, sizeof(struct part_slice));
+        struct part_slice *sl = alloc_slice();
         if (sl == NULL) { break; }
         sl->parent = parent;
         sl->start_lba = entries[i].start_lba;
@@ -232,7 +249,7 @@ size_t part_scan_device(struct blkdev *parent, bool verbose)
             part_log(verbose, entries[i].is_gpt ? " (GPT)\n" : " (MBR)\n");
             registered++;
         } else {
-            kfree(sl);
+            sl->in_use = false;
         }
     }
 
@@ -250,4 +267,19 @@ size_t part_scan_all(bool verbose)
         }
     }
     return total_added;
+}
+
+size_t part_remove_children(struct blkdev *parent)
+{
+    if (parent == NULL) { return 0U; }
+    size_t removed = 0U;
+    for (size_t i = 0U; i < PART_MAX_SLICES; i++) {
+        if (slice_pool[i].in_use && slice_pool[i].parent == parent) {
+            (void)blkdev_unregister(&slice_pool[i].dev);
+            slice_pool[i].parent = NULL;
+            slice_pool[i].in_use = false;
+            removed++;
+        }
+    }
+    return removed;
 }

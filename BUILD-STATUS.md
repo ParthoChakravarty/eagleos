@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.15.0 (Self-Hosting Desktop Suite & Native GUI SDK)
+# Build and validation status — EagleOS v0.16.0 (USB Hot-Plugging, USB Hubs, & vfs_umount/eject)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 62 objects, 0 unresolved, 0 SSE/x87). Includes `SYSCTL_LSBLK`, `/dev/input/mouse0` touchpad runtime config ioctls (`EAGLEOS_TP_GET_CFG`/`EAGLEOS_TP_SET_CFG`), and USB HID typematic key auto-repeat.
-- **Desktop & Native Apps:** `libeagleui.so`, all 9 dynamically linked GUI apps (`eagledm`, `terminal`, `files`, `notes`, `settings`, `sysmon`, `guihello`, `fontview`, `helloapp`), plus `/mnt/hello_gui.c` starter template compiled cleanly with `-O2 -Wall -Wextra -Werror`.
-- **Shell & Unit Tests:** `sh` (`lsblk`, quote-aware Tab completion, backslash escaping) and touchpad runtime configuration unit tests passed 100%.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 64 objects, 0 unresolved, 0 SSE/x87). Includes `vfs_umount()`, `SYS_UMOUNT`, `blkdev_unregister()`, `part_remove_children()`, `usb_hub.c`, `usb_hotplug.c`, and xHCI Route String / TT / Disable Slot support.
+- **Unit Tests:** Verified `blkdev_register`/`blkdev_unregister` + `removed -> -ENODEV` protection, `part_scan_device` + `part_remove_children` hot-unplug lifecycle, and `vfs_mount` + `vfs_umount` + `vfs_umount_by_device_prefix` busy/force semantics.
+- **Userland & Desktop:** `libeagle.a`, all 17 native binaries (`sh` with `umount`/`eject`), `libeagleui.so` (`ui_umount_path`), and all 10 dynamically linked GUI apps (`Files.app` Eject button, `Notes.app`, `Settings.app`, `eagledm`) passed `-Werror`.

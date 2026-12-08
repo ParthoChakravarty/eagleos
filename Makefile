@@ -46,6 +46,8 @@ SOURCES := \
     kernel/drivers/virtio_blk.c \
     kernel/drivers/virtio_net.c \
     kernel/drivers/usb_hid.c \
+    kernel/drivers/usb_hotplug.c \
+    kernel/drivers/usb_hub.c \
     kernel/drivers/usb_msc.c \
     kernel/drivers/xhci.c \
     kernel/core/console.c \
@@ -179,7 +181,7 @@ QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disab
 QEMU_E1000E_ARGS := -netdev user,id=net0 -device e1000e,netdev=net0
 QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0 -drive if=none,id=usbfat0,file=$(abspath $(USB_FAT32_IMG)),format=raw -device usb-storage,bus=xhci.0,drive=usbfat0
 
-.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-hub run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -199,6 +201,7 @@ help:
 	@echo "  run-e1000e Boot UEFI image in QEMU with SATA AHCI + Intel e1000e (8086:10D3) NIC"
 	@echo "  run-xhci   Boot UEFI image in QEMU with xHCI + USB HID + ext2 & FAT32 USB sticks"
 	@echo "  run-usb    Boot UEFI directly from single-stick GPT USB image + external FAT32 stick"
+	@echo "  run-hub    Boot UEFI from single-stick USB + USB Hub (kbd, mouse, FAT32 behind hub)"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -269,7 +272,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.15.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.16.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -355,6 +358,22 @@ run-usb: usb-img
 	    -device usb-storage,bus=xhci.0,drive=bootusb,bootindex=1 \
 	    -drive if=none,id=extfat,file=$(abspath $(USB_FAT32_IMG)),format=raw \
 	    -device usb-storage,bus=xhci.0,drive=extfat \
+	    -serial stdio -monitor vc
+
+run-hub: usb-img
+	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
+	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
+	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
+	    $(QEMU_E1000E_ARGS) \
+	    -device qemu-xhci,id=xhci,p2=8,p3=8 \
+	    -drive if=none,id=bootusb,file=$(abspath $(USB_BOOT_IMG)),format=raw \
+	    -device usb-storage,bus=xhci.0,port=1,drive=bootusb,bootindex=1 \
+	    -device usb-hub,bus=xhci.0,port=2,id=hub0 \
+	    -device usb-kbd,bus=xhci.0,port=2.1 \
+	    -device usb-mouse,bus=xhci.0,port=2.2 \
+	    -drive if=none,id=extfat,file=$(abspath $(USB_FAT32_IMG)),format=raw \
+	    -device usb-storage,id=usbstick1,bus=xhci.0,port=2.3,drive=extfat \
 	    -serial stdio -monitor vc
 
 run-iso: iso $(DISK_IMG)

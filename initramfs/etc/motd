@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.15.0!
-Self-Hosting Desktop: Notes.app (tcc Build+Run), Settings.app (live themes & touchpad), lsblk, & libeagleui SDK!
-Try: lsblk, mount, usb, i2c, eagledm --demo, shutdown!
+Welcome to EagleOS v0.16.0!
+USB Runtime Hot-Plugging, USB Hubs, Safe vfs_umount/eject, Self-Hosting Notes.app & Settings.app!
+Try: usb, lsblk, mount, eject /usb, eagledm --demo, shutdown!

@@ -1107,3 +1107,19 @@ void ui_win_destroy(struct ui_window *w)
         w->shm_fd = -1;
     }
 }
+
+int ui_umount_path(const char *path, bool force)
+{
+    if (!path || path[0] == '\0') { return -1; }
+    int64_t ret;
+    uint64_t num = SYS_UMOUNT;
+    uint64_t a1  = (uint64_t)(uintptr_t)path;
+    uint64_t a2  = force ? (uint64_t)VFS_UMOUNT_FORCE : 0ULL;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(num), "D"(a1), "S"(a2)
+        : "rcx", "r11", "memory"
+    );
+    return (int)ret;
+}

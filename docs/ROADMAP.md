@@ -170,11 +170,17 @@ open-source software compiles cleanly for EagleOS.
   - Implemented rootless single-stick **GPT UEFI + FAT32 ESP + persistent ext2 USB image builder** (`scripts/mkbootusb.py`, **`make usb-img`**, **`make run-usb`**) requiring zero `sudo` or `mtools`.
   - Added bare-metal-safe USB auto-mounting in `kernel/main.c` (never mounts FAT32 from internal `/dev/sda` so host OS ESP is untouched; mounts USB `ext2` at `/mnt`, external FAT32 USB sticks at `/usb`, and `EAGLE_ESP` at `/esp` or `/usb`), plus a **`/usb`** quick-jump button in `Files.app`.
 
-- **v0.15.0 (Current — Self-Hosting Desktop Suite: `Notes.app`, `Settings.app`, `lsblk`, & Native `tcc` GUI SDK)**:
+- **v0.15.0 (Self-Hosting Desktop Suite: `Notes.app`, `Settings.app`, `lsblk`, & Native `tcc` GUI SDK)**:
   - Built **`Notes.app`** (`userland/wm/notes.c`, `/Applications/Notes.app`), a native GUI text & C editor with line numbers, full keyboard/mouse cursor control, `Ctrl+S`/`Ctrl+N`, live **`Build C` (`tcc`)** + **`Run`** buttons for `.c` files, and direct integration with **`Files.app`** (opening any text/code file launches it in `Notes.app`).
   - Built **`Settings.app`** (`userland/wm/settings.c`, `/Applications/Settings.app`) with live **4-theme Wallpaper switching** (*Sequoia*, *Ocean*, *Aurora*, *Obsidian*), live **Dock Intellihide vs Always Visible** switching (`WM_MSG_SET_CONFIG`), live **Precision Touchpad tuning** (`EAGLEOS_TP_GET_CFG`/`EAGLEOS_TP_SET_CFG` ioctls on `/dev/input/mouse0`: Slow/Normal/Fast speed, Tap-to-Click, Double-Tap Drag, Natural Scroll), and persistent saving to `/mnt/etc/desktop.conf`.
   - Added **`lsblk`** shell command (`SYSCTL_LSBLK`) showing block devices, partitions, sizes, filesystems, and mountpoints; baked in quote-aware Tab completion, POSIX backslash escaping, USB HID typematic key repeat, and `Makefile` `USB_BOOT_IMG`/`p2=8,p3=8` fixes.
   - Staged the native **`libeagleui` GUI SDK** (`diskfs/usr/include/eagleos/{ui.h,wm.h,syscall.h}` + `diskfs/usr/lib/libeagleui.so`) and `/mnt/hello_gui.c` starter template so GUI apps can be edited in `Notes.app` and compiled natively on EagleOS via `tcc /mnt/hello_gui.c -leagleui -o /mnt/hello_gui`.
+
+- **v0.16.0 (Current — USB Runtime Hot-Plugging, USB Hub Enumeration, & Safe `vfs_umount`/`eject`)**:
+  - Implemented **`vfs_umount()`** / **`vfs_umount_by_device_prefix()`** (`kernel/fs/vfs.c`), **`SYS_UMOUNT`** (`78ULL`), thread-safe **`blkdev_unregister()`** with atomic `removed` guards (`-ENODEV` on dangling I/O), and a zero-UAF static partition slice pool (`part_remove_children()`).
+  - Added **`umount`** and **`eject`** built-ins in `sh` plus a GUI **`Eject`** button in `Files.app` (via `ui_umount_path()` in `libeagleui.so`).
+  - Extended **`kernel/drivers/xhci.c`** with Route String + Transaction Translator (TT) addressing, `xhci_configure_hub_slot()`, `xhci_disable_slot()` with full INT-IN/Bulk pipe cleanup, and `TRB_TYPE_PORT_CHG_EV` Root Hub port-change tracking.
+  - Implemented **`kernel/drivers/usb_hub.c`** (USB 2.0 `0x29` & SuperSpeed `0x2A` Hub descriptor parsing, port power/reset, recursive downstream enumeration up to depth 3, and runtime downstream hot-plug polling) and **`kernel/drivers/usb_hotplug.c`** (unified `usb-svc` service thread for live plug/unplug of USB Hubs, Keyboards, Mice, and ext2/FAT32 USB drives, plus **`make run-hub`** QEMU test target).
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

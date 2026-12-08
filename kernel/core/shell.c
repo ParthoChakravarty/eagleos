@@ -32,7 +32,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.15.0"
+#define VERSION_STRING "0.16.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -873,6 +873,15 @@ static void diag_usb(void)
     out_write("  HID: kbd="); write_u64(hs.kbd_count);
     out_write(" ("); write_u64(hs.kbd_reports); out_write(" rpts)  mouse="); write_u64(hs.mouse_count);
     out_write(" ("); write_u64(hs.mouse_reports); out_write(" rpts)\n");
+    struct usb_hub_summary hubs;
+    usb_hub_get_summary(&hubs);
+    struct usb_hotplug_stats hps;
+    usb_hotplug_get_stats(&hps);
+    out_write("  Hubs: "); write_u64(hubs.hub_count);
+    out_write(" ("); write_u64(hubs.total_ports); out_write(" downstream ports)  Hotplug: ");
+    out_write(hps.thread_online ? "active" : "off");
+    out_write(" (attach="); write_u64(hps.attach_events);
+    out_write(" detach="); write_u64(hps.detach_events); out_write(")\n");
     struct usb_msc_summary ms;
     usb_msc_get_summary(&ms);
     for (uint8_t m = 0U; m < ms.drive_count; m++) {
@@ -892,7 +901,12 @@ static void diag_usb(void)
     for (size_t i = 0U; i < ndev; i++) {
         struct usb_device_info d;
         if (!xhci_get_device(i, &d)) { continue; }
-        out_write("  Port "); write_u64(d.port_id);
+        if (d.parent_hub_slot != 0U) {
+            out_write("    Hub"); write_u64(d.parent_hub_slot);
+            out_write(".P"); write_u64(d.hub_port);
+        } else {
+            out_write("  Port "); write_u64(d.port_id);
+        }
         out_write(" [Slot "); write_u64(d.slot_id);
         out_write("] "); out_write(usb_speed_name(d.speed));
         out_write("  ");

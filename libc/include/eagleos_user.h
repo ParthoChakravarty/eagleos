@@ -89,6 +89,7 @@ uint64_t sys_uptime_ms(void);
 int sys_dup(int oldfd);
 int sys_dup2(int oldfd, int newfd);
 int64_t sys_sysctl(uint32_t cmd);
+int sys_umount(const char *path, uint32_t flags);
 
 /* User-space heap allocator (backed by sys_brk) */
 void *malloc(size_t size);

@@ -143,5 +143,6 @@ int  ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms);
 void ui_win_begin_frame(struct ui_window *w);
 void ui_win_end_frame(struct ui_window *w);
 void ui_win_destroy(struct ui_window *w);
+int  ui_umount_path(const char *path, bool force);
 
 #endif
