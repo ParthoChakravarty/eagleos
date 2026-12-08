@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.17.1 Settings.app (/Applications/Settings.app/settings, /bin/settings)
+ * EagleOS v0.18.0 Settings.app (/Applications/Settings.app/settings, /bin/settings)
  * Live System Preferences:
  *   - Wallpaper Theme (4 procedural mesh themes applied live via WM_MSG_SET_CONFIG)
  *   - Dock Mode (Ubuntu-style Intellihide vs Always Visible, applied live)

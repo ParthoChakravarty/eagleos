@@ -1,131 +1,58 @@
-# EagleOS
+# EagleOS v0.18.0
 
-**EagleOS** is a 64-bit (`x86-64`), POSIX-oriented, Unix-like operating system built from scratch in C and assembly, capable of booting and running natively on bare-metal UEFI hardware as well as QEMU.
+EagleOS is an independent, freestanding **x86-64 Unix-like operating system** written from scratch in C and assembly, targeting POSIX.1-2024 source compatibility (`mlibc` + dynamic `ld.so`) with a frosted-glass graphical desktop (`eagledm`) and bare-metal laptop hardware support.
 
-## Highlights
+## Key Capabilities (`v0.18.0`)
 
-- **64-bit Kernel & Core Subsystems:** Limine UEFI boot protocol, physical/virtual memory managers (`O(1)` refcounted PMM, 4-level paging, COW `fork`), preemptive LAPIC timer scheduler, `SYSCALL`/`SYSRET`, IPC pipes & Unix domain sockets, and a full TCP/IPv4/UDP/ICMP/ARP networking stack.
-- **Storage & Filesystems:** Writable `ramfs`, `devfs`, `shmfs`, persistent read/write **`ext2`** root (`/mnt`), read/write **`FAT32` + VFAT Long File Names (LFN)** for external USB drives (`/usb`), MBR/GPT partition scanning, and safe `vfs_umount` / `eject`.
-- **Hardware Drivers (Bare-Metal Verified on Dell / Intel Sunrise Point-LP):**
-  - **USB 3.0 xHCI (`8086:9D2F`):** BIOS-to-OS handoff, USB Hubs, runtime hot-plugging, USB HID keyboard (with typematic repeat) & mouse, and USB Mass Storage (BOT/SCSI).
-  - **Intel HDA Audio (`8086:9D71`):** CORB/RIRB DMA, Realtek ALC3246 codec graph walking, `/dev/audio` (`48 kHz` 16-bit stereo), automatic speaker/headphone jack switching, and `/bin/play` (WAV & synth).
-  - **Input & Network:** Intel LPSS I2C + I2C-HID Precision Touchpad, PS/2 keyboard & IntelliMouse, Intel `e1000e` Ethernet, SATA AHCI, and VirtIO block/net.
-- **Self-Hosting Desktop & Userland:**
-  - **`eagledm`:** Shared-memory compositing desktop environment with `libeagleui.so`, `Terminal.app`, `Files.app`, `Notes.app` (with built-in `Build C` / `Run`), `Settings.app`, and `SysMon.app`.
-  - **Native Toolchain & Ports:** Custom `x86_64-eagleos-gcc` + `mlibc` cross-compiler and ports for `toybox`, `dash`, `tcc`, `lua`, `kilo`, and `freetype`—allowing you to compile and run native C/GUI apps directly inside EagleOS.
+- **Unix98 PTYs & TUI Desktop Terminal:** `/dev/ptmx` + `/dev/pts/0..7` pseudoterminals with full line discipline (`ICANON`, `ECHO`, `ISIG`, `ICRNL`, `OPOST/ONLCR`, `VMIN`/`VTIME`), `TIOCSWINSZ` → `SIGWINCH`, and VT100/ANSI cursor addressing in `Terminal.app` (supports `kilo`, `dash`, `lua`, and `sh` job control).
+- **`/proc` Virtual Filesystem:** Dynamic `/proc/version`, `/proc/uptime`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/mounts`, `/proc/filesystems`, `/proc/devices`, `/proc/stat`, `/proc/self`, and `/proc/<pid>/{status,cmdline,stat}` powering `SysMon.app` and CLI inspection.
+- **Intel HDA Audio & Realtek ALC3246:** 256-entry CORB/RIRB transport, 64 KiB cyclic BDL DMA (`48 kHz` 16-bit stereo), `/dev/audio`, `/bin/play` (WAV + synth), and `Settings.app` sound controls.
+- **USB 3.0 xHCI, Hubs, & Runtime Hot-Plugging:** USB HID Keyboard/Mouse, USB Mass Storage (BOT/SCSI), USB 2.0/3.0 Hubs, automatic `ext2`/`FAT32` mounting, and safe `vfs_umount` / `eject`.
+- **Bare-Metal Laptop Stack:** UEFI single-stick GPT + `ext2` USB boot, IOAPIC-driven Intel LPSS I2C-HID Precision Touchpad, Intel `e1000e` Ethernet + IPv4/UDP/TCP/DHCP/DNS, SATA AHCI, and `IA32_PAT` Write-Combining graphics.
+- **Graphical Desktop & Native Self-Hosting:** `eagledm` dirty-rect compositor, `/lib/libeagleui.so` TrueType toolkit, `Terminal.app`, `Files.app`, `Notes.app` (with `tcc` Build/Run), `Settings.app`, `SysMon.app`, and `FontView.app`.
 
----
+## Quick Start on Fedora Linux
 
-## Building from Source on Fedora
-
-Because the cross-compiler, sysroot, and third-party ports are several gigabytes when compiled, they are excluded from Git and built locally from source using the included scripts.
-
-### 1. Clone the Repository
+### 1. Install Build & Emulation Dependencies
 
 ```bash
-git clone https://github.com/<your-username>/eagleos.git
-cd eagleos
+sudo dnf install gcc gcc-c++ make bison flex texinfo gmp-devel mpfr-devel libmpc-devel \
+    meson ninja-build python3 git curl xz e2fsprogs xorriso qemu-system-x86 edk2-ovmf
 ```
 
-### 2. Install Required Fedora Packages
-
-```bash
-sudo dnf install -y \
-  gcc gcc-c++ make bison flex gmp-devel mpfr-devel libmpc-devel texinfo \
-  meson ninja-build python3 git curl wget tar xz bzip2 patch \
-  e2fsprogs xorriso mtools \
-  qemu-system-x86 edk2-ovmf
-```
-
-### 3. Build the Cross-Compiler Toolchain & `mlibc`
-
-This downloads and builds `binutils`, `gcc` (`x86_64-eagleos-gcc`), `mlibc`, `libeagleui.so`, and the native EagleOS desktop applications:
+### 2. Build the `x86_64-eagleos` Cross-Toolchain & `mlibc`
 
 ```bash
 ./toolchain/build-toolchain.sh
 ```
 
-> **Tip:** Subsequent rebuilds of userland/GUI apps only need `./toolchain/build-toolchain.sh --from=5`.
-
-### 4. Download & Build Third-Party Command-Line Ports
-
-Use the included ports builder to download and cross-compile `toybox`, `dash`, `kilo`, `lua`, `tcc`, and `freetype` into `initramfs/` and `diskfs/`:
-
+*(Upgrading from an earlier EagleOS directory? Reuse your existing relocatable toolchain instantly:)*
 ```bash
-./ports/build-ports.sh
+./scripts/setup-toolchain.sh /path/to/previous/eagleos
+./toolchain/build-toolchain.sh --from=5
 ```
 
-Stage the native `libeagleui` SDK headers and shared library into `diskfs/usr/` so `tcc` can compile GUI apps inside EagleOS:
+### 3. Build Dynamic CLI Ports (`toybox`, `dash`, `lua`, `kilo`, `tcc` + C SDK)
 
 ```bash
-mkdir -p diskfs/usr/include/eagleos diskfs/usr/lib
-cp -f include/eagleos/{syscall.h,wm.h,ui.h} diskfs/usr/include/eagleos/
-cp -f initramfs/lib/libeagleui.so diskfs/usr/lib/libeagleui.so
+make ports
 ```
 
-### 5. Build the Kernel, Package Repo, & Verify
+### 4. Build Kernel, Disk/USB Images, & Boot in QEMU
 
 ```bash
 make repo
-make && make check
+make && make check && make run-audio
 ```
 
----
+Available QEMU targets: `make run` (VirtIO), `make run-ahci` (SATA AHCI), `make run-e1000e`, `make run-xhci`, `make run-usb`, `make run-hub`, and `make run-audio` (PipeWire/PulseAudio Intel HDA).
 
-## Running in QEMU
+## Bare-Metal USB Flash
 
-EagleOS includes several ready-to-use QEMU targets:
-
-| Command | Description |
-|---|---|
-| `make run-audio` | Boot single-stick UEFI GPT USB image with Intel HDA audio (`pipewire`) and an external FAT32 USB stick. |
-| `make run-hub` | Boot with a simulated USB Hub (`usb-kbd`, `usb-mouse`, and FAT32 stick attached behind the hub) for testing hot-plugging. |
-| `make run-usb` | Boot single-stick UEFI GPT USB image + external FAT32 stick over xHCI. |
-
-> If your host uses PulseAudio or ALSA instead of PipeWire, override the audio backend:
-> ```bash
-> make run-audio QEMU_AUDIO_DRIVER=pa
-> ```
-
-Inside EagleOS, try:
-
-```sh
-lsblk
-usb
-audio
-play --chime
-play /mnt/chime.wav
-eagledm --demo
+```bash
+make usb-img
+lsblk -d -o NAME,SIZE,MODEL,TRAN
+sudo umount /dev/sdX* 2>/dev/null || true
+sudo dd if=build/eagleos-0.18.0-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
+sync
 ```
-
----
-
-## Flashing to a USB Drive (Bare Metal)
-
-1. Build the 80 MiB single-stick UEFI GPT (`EAGLE_ESP` FAT32 + `EAGLE_DISK` ext2) image:
-
-   ```bash
-   make usb-img
-   ```
-
-2. Identify your USB flash drive (`TRAN=usb`) and **double-check the device name** so you never overwrite your internal SSD:
-
-   ```bash
-   lsblk -d -o NAME,SIZE,MODEL,TRAN
-   ```
-
-3. Unmount any existing partitions and flash the image (replace `/dev/sdX` with your USB drive):
-
-   ```bash
-   sudo umount /dev/sdX* 2>/dev/null || true
-   sudo dd if=build/eagleos-*-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
-   sync
-   ```
-
-4. Reboot, open your UEFI Boot Menu (e.g., `F12` on Dell), and boot from the USB drive. Safe-boot Limine entries (`noxhci`, `noi2chid`, `noaudio`) are available if you need to isolate a hardware driver.
-
----
-
-## License
-
-EagleOS is licensed under the **GNU General Public License v2.0** — see [LICENSE](LICENSE) for details. Third-party components (such as Limine and mlibc) retain their respective licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).

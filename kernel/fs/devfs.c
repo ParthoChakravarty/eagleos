@@ -3,6 +3,7 @@
 #include <eagleos/errno.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/hda.h>
+#include <eagleos/pty.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/mouse.h>
 #include <eagleos/sched.h>
@@ -330,6 +331,61 @@ static struct vfs_node dev_shm_dir_node = {
     .ops = &dev_shm_dir_ops
 };
 
+
+/* ---- /dev/ptmx & /dev/pts ---- */
+static const struct vfs_ops dev_ptmx_ops = {
+    .open = pty_open_ptmx
+};
+
+static struct vfs_node dev_ptmx_node = {
+    .ino = 0xFFFFFFF7ULL,
+    .type = VFS_TYPE_CHARDEV,
+    .mode = 0666U,
+    .size = 0,
+    .nlink = 1U,
+    .refcount = 1U,
+    .ops = &dev_ptmx_ops
+};
+
+static int dev_pts_lookup(struct vfs_node *dir, const char *name, struct vfs_node **out)
+{
+    if (dir == NULL || name == NULL || out == NULL) { return -EINVAL; }
+    if (strcmp(name, ".") == 0) { vfs_node_ref(dir); *out = dir; return 0; }
+    if (strcmp(name, "..") == 0) { vfs_node_ref(&devfs_root_node); *out = &devfs_root_node; return 0; }
+    return pty_pts_lookup(dir, name, out);
+}
+
+static int dev_pts_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *out)
+{
+    if (dir == NULL || out == NULL) { return -EINVAL; }
+    if (index == 0U) {
+        out->ino = dir->ino; out->type = VFS_TYPE_DIR; out->mode = dir->mode; out->size = 0;
+        strlcpy(out->name, ".", sizeof(out->name));
+        return 0;
+    }
+    if (index == 1U) {
+        out->ino = devfs_root_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0755U; out->size = 0;
+        strlcpy(out->name, "..", sizeof(out->name));
+        return 0;
+    }
+    return pty_pts_readdir(dir, index - 2U, out);
+}
+
+static const struct vfs_ops dev_pts_dir_ops = {
+    .lookup = dev_pts_lookup,
+    .readdir = dev_pts_readdir
+};
+
+static struct vfs_node dev_pts_dir_node = {
+    .ino = 0xFFFFFFE3ULL,
+    .type = VFS_TYPE_DIR,
+    .mode = 0755U,
+    .size = 0,
+    .nlink = 2U,
+    .refcount = 1U,
+    .ops = &dev_pts_dir_ops
+};
+
 /* ---- /dev root directory ---- */
 static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node **out)
 {
@@ -376,6 +432,16 @@ static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node 
         *out = &dev_shm_dir_node;
         return 0;
     }
+    if (strcmp(name, "ptmx") == 0) {
+        vfs_node_ref(&dev_ptmx_node);
+        *out = &dev_ptmx_node;
+        return 0;
+    }
+    if (strcmp(name, "pts") == 0) {
+        vfs_node_ref(&dev_pts_dir_node);
+        *out = &dev_pts_dir_node;
+        return 0;
+    }
     return -ENOENT;
 }
 
@@ -419,6 +485,14 @@ static int devfs_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *
         case 8:
             out->ino = dev_audio_node.ino; out->type = VFS_TYPE_CHARDEV; out->mode = 0666U; out->size = 0;
             strlcpy(out->name, "audio", sizeof(out->name));
+            return 0;
+        case 9:
+            out->ino = dev_ptmx_node.ino; out->type = VFS_TYPE_CHARDEV; out->mode = 0666U; out->size = 0;
+            strlcpy(out->name, "ptmx", sizeof(out->name));
+            return 0;
+        case 10:
+            out->ino = dev_pts_dir_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0755U; out->size = 0;
+            strlcpy(out->name, "pts", sizeof(out->name));
             return 0;
         default:
             return -ENOENT;

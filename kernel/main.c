@@ -22,6 +22,8 @@
 #include <eagleos/i2c_hid.h>
 #include <eagleos/part.h>
 #include <eagleos/hda.h>
+#include <eagleos/procfs.h>
+#include <eagleos/pty.h>
 #include <eagleos/usb.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
@@ -44,7 +46,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.17.1"
+#define EAGLEOS_VERSION "0.18.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -246,10 +248,18 @@ void kmain(void)
                 }
             }
 
+            pty_init();
             struct vfs_node *dev_root = devfs_create_root();
             if (dev_root != NULL && vfs_mount("/dev", dev_root, "devfs", "none") == 0) {
                 vfs_node_unref(dev_root);
-                boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/fb0, /dev/input/*, /dev/null, /dev/zero).\n");
+                boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/ptmx, /dev/pts, /dev/fb0, /dev/audio, /dev/input/*).\n");
+            }
+
+            (void)vfs_mkdir("/", "/proc", 0555U);
+            struct vfs_node *proc_root = procfs_create_root();
+            if (proc_root != NULL && vfs_mount("/proc", proc_root, "procfs", "none") == 0) {
+                vfs_node_unref(proc_root);
+                boot_log("[OK] procfs mounted at /proc (/proc/cpuinfo, /proc/meminfo, /proc/mounts, /proc/<pid>).\n");
             }
 
             struct vfs_node *shm_root = shmfs_create_root();

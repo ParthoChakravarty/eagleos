@@ -1,4 +1,4 @@
-# EagleOS v0.17.1 Declarative Service Manager (/etc/eagled.toml)
+# EagleOS v0.18.0 Declarative Service Manager (/etc/eagled.toml)
 
 [[service]]
 name = "motd"

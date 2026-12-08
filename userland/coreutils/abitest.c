@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.17.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.18.0 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -774,6 +774,100 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 11.2 /dev/shm cross-process MAP_SHARED");
     if (!devshm_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.17.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 19. Phase 18.0 Unix98 PTY (/dev/ptmx + /dev/pts/N + TIOCSWINSZ + raw/canon) */
+    bool pty_ok = false;
+    {
+        int pty_mfd = sys_open("/dev/ptmx", EAGLEOS_O_RDWR | EAGLEOS_O_NONBLOCK, 0U);
+        if (pty_mfd >= 0) {
+            uint32_t ptn = 99U;
+            int unlock = 0;
+            bool ok = (sys_ioctl(pty_mfd, EAGLEOS_TIOCGPTN, &ptn) == 0) && (ptn < 8U) &&
+                      (sys_ioctl(pty_mfd, EAGLEOS_TIOCSPTLCK, &unlock) == 0);
+            char spath[32];
+            strlcpy(spath, "/dev/pts/0", sizeof(spath));
+            spath[9] = (char)('0' + (char)ptn);
+
+            int pty_sfd = ok ? sys_open(spath, EAGLEOS_O_RDWR | EAGLEOS_O_NONBLOCK, 0U) : -1;
+            ok = ok && (pty_sfd >= 0) && (sys_isatty(pty_sfd) == 0) &&
+                 (sys_lseek(pty_sfd, 0, EAGLEOS_SEEK_CUR) == -ESPIPE);
+
+            struct eagleos_winsize wset = { 30U, 100U, 0U, 0U };
+            struct eagleos_winsize wget;
+            memset(&wget, 0, sizeof(wget));
+            ok = ok && (sys_ioctl(pty_mfd, EAGLEOS_TIOCSWINSZ, &wset) == 0) &&
+                 (sys_ioctl(pty_sfd, EAGLEOS_TIOCGWINSZ, &wget) == 0) &&
+                 (wget.ws_row == 30U) && (wget.ws_col == 100U);
+
+            if (ok) {
+                char msg[4] = { 'h', 'i', '\n', '\0' };
+                ok = (sys_write(pty_mfd, msg, 3U) == 3);
+                char sbuf[16];
+                memset(sbuf, 0, sizeof(sbuf));
+                int64_t sr = sys_read(pty_sfd, sbuf, sizeof(sbuf));
+                ok = ok && (sr == 3) && (memcmp(sbuf, "hi\n", 3U) == 0);
+
+                char mbuf[16];
+                memset(mbuf, 0, sizeof(mbuf));
+                int64_t mr = sys_read(pty_mfd, mbuf, sizeof(mbuf));
+                ok = ok && (mr >= 3);
+            }
+
+            if (ok) {
+                struct eagleos_termios ti;
+                memset(&ti, 0, sizeof(ti));
+                ti.c_cc_vtime_vmin = EAGLEOS_TERMIOS_EXT | 1U;
+                ok = (sys_ioctl(pty_sfd, EAGLEOS_TCSETS, &ti) == 0);
+                char ch = 'Z';
+                ok = ok && (sys_write(pty_mfd, &ch, 1U) == 1);
+                char outc = 0;
+                ok = ok && (sys_read(pty_sfd, &outc, 1U) == 1) && (outc == 'Z');
+            }
+
+            if (pty_sfd >= 0) { (void)sys_close(pty_sfd); }
+            (void)sys_close(pty_mfd);
+            pty_ok = ok;
+        }
+    }
+    println(pty_ok ? "  [PASS] Phase 18.0 Unix98 PTY (/dev/ptmx, /dev/pts/N, isatty, TIOCSWINSZ, raw/canon)"
+                   : "  [FAIL] Phase 18.0 Unix98 PTY");
+    if (!pty_ok) { failures++; }
+
+    /* 20. Phase 18.0 /proc virtual filesystem */
+    bool proc_ok = false;
+    {
+        bool ok = true;
+        char pbuf[256];
+        int pr_fd = sys_open("/proc/version", EAGLEOS_O_RDONLY, 0U);
+        memset(pbuf, 0, sizeof(pbuf));
+        ok = ok && (pr_fd >= 0) && (sys_read(pr_fd, pbuf, sizeof(pbuf) - 1U) > 8) &&
+             (strncmp(pbuf, "EagleOS", 7U) == 0);
+        if (pr_fd >= 0) { (void)sys_close(pr_fd); }
+
+        pr_fd = sys_open("/proc/meminfo", EAGLEOS_O_RDONLY, 0U);
+        memset(pbuf, 0, sizeof(pbuf));
+        ok = ok && (pr_fd >= 0) && (sys_read(pr_fd, pbuf, sizeof(pbuf) - 1U) > 16) &&
+             (strncmp(pbuf, "MemTotal:", 9U) == 0);
+        if (pr_fd >= 0) { (void)sys_close(pr_fd); }
+
+        pr_fd = sys_open("/proc/self/status", EAGLEOS_O_RDONLY, 0U);
+        memset(pbuf, 0, sizeof(pbuf));
+        ok = ok && (pr_fd >= 0) && (sys_read(pr_fd, pbuf, sizeof(pbuf) - 1U) > 16) &&
+             (strncmp(pbuf, "Name:", 5U) == 0);
+        if (pr_fd >= 0) { (void)sys_close(pr_fd); }
+
+        pr_fd = sys_open("/proc/cpuinfo", EAGLEOS_O_RDONLY, 0U);
+        memset(pbuf, 0, sizeof(pbuf));
+        ok = ok && (pr_fd >= 0) && (sys_read(pr_fd, pbuf, sizeof(pbuf) - 1U) > 16);
+        if (pr_fd >= 0) { (void)sys_close(pr_fd); }
+
+        struct eagleos_dirent pde;
+        ok = ok && (sys_readdir("/proc", 2U, &pde) == 0);
+        proc_ok = ok;
+    }
+    println(proc_ok ? "  [PASS] Phase 18.0 /proc virtual filesystem (version, meminfo, cpuinfo, self/status)"
+                    : "  [FAIL] Phase 18.0 /proc virtual filesystem");
+    if (!proc_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.18.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.17.1!
-Intel HDA Audio (/dev/audio + play WAV/synth + Realtek ALC3246), USB Hot-Plug & Hubs, & macOS-style eagledm!
-Try: audio, play --chime, play /mnt/chime.wav, usb, lsblk, eagledm --demo, shutdown!
+Welcome to EagleOS v0.18.0!
+Unix98 PTYs (/dev/ptmx + /dev/pts/*), /proc Virtual Filesystem, TUI Terminal.app (kilo/dash/lua), & Intel HDA Audio!
+Try: cat /proc/meminfo, cat /proc/cpuinfo, abitest, play --chime, eagledm --demo, shutdown!

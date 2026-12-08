@@ -591,6 +591,8 @@ int console_ioctl(uint32_t req, void *arg)
             *(struct eagleos_termios *)arg = tty_termios;
             break;
         case EAGLEOS_TCSETS:
+        case EAGLEOS_TCSETSW:
+        case EAGLEOS_TCSETSF:
             tty_termios = *(const struct eagleos_termios *)arg;
             break;
         case EAGLEOS_TIOCGPGRP:
