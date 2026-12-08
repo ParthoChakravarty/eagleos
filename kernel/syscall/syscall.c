@@ -5,6 +5,7 @@
 #include <eagleos/gdt.h>
 #include <eagleos/heap.h>
 #include <eagleos/pipe.h>
+#include <eagleos/unix_sock.h>
 #include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/shell.h>
@@ -474,8 +475,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.9.0-9.2", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.9.0-9.2 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.9.0-9.3", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.9.0-9.3 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -596,6 +597,147 @@ static int64_t sys_sigprocmask(int how, uint64_t user_set, uint64_t user_oldset)
     return 0;
 }
 
+
+static int64_t sys_futex_wait(uint64_t user_addr, int expected, uint64_t user_timeout_ts)
+{
+    uint64_t timeout_ms = 0;
+    bool has_timeout = false;
+    if (user_timeout_ts != 0) {
+        struct eagleos_timespec ts;
+        int rc = copy_from_user(&ts, user_timeout_ts, sizeof(ts));
+        if (rc < 0) { return rc; }
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
+            return -EINVAL;
+        }
+        timeout_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000LL);
+        if (ts.tv_sec == 0 && ts.tv_nsec > 0 && timeout_ms == 0ULL) {
+            timeout_ms = 1ULL;
+        }
+        has_timeout = true;
+    }
+    return sched_futex_wait(user_addr, expected, timeout_ms, has_timeout);
+}
+
+static int copy_sockaddr_un_path(uint64_t user_addr, size_t addrlen, char *out, size_t out_cap)
+{
+    if (user_addr == 0 || addrlen < sizeof(uint16_t) + 1U) { return -EINVAL; }
+    struct eagleos_sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    size_t copy_len = (addrlen < sizeof(su)) ? addrlen : sizeof(su);
+    int rc = copy_from_user(&su, user_addr, copy_len);
+    if (rc < 0) { return rc; }
+    if (su.sun_family != EAGLEOS_AF_UNIX) { return -EAFNOSUPPORT; }
+    size_t max_path = copy_len - sizeof(uint16_t);
+    if (max_path >= sizeof(su.sun_path)) { max_path = sizeof(su.sun_path) - 1U; }
+    su.sun_path[max_path] = '\0';
+    if (su.sun_path[0] == '\0') { return -EINVAL; }
+    strlcpy(out, su.sun_path, out_cap);
+    return 0;
+}
+
+static int64_t sys_bind(int fd, uint64_t user_addr, size_t addrlen)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_sockaddr_un_path(user_addr, addrlen, path, sizeof(path));
+    if (rc < 0) { return rc; }
+    return unix_socket_bind(sched_current_fd_table(), sched_current_cwd(), fd, path);
+}
+
+static int64_t sys_connect(int fd, uint64_t user_addr, size_t addrlen)
+{
+    char path[VFS_PATH_MAX];
+    int rc = copy_sockaddr_un_path(user_addr, addrlen, path, sizeof(path));
+    if (rc < 0) { return rc; }
+    return unix_socket_connect(sched_current_fd_table(), sched_current_cwd(), fd, path);
+}
+
+static int64_t sys_accept(int fd, uint64_t user_addr, uint64_t user_addrlen, uint32_t flags)
+{
+    char peer_path[108];
+    peer_path[0] = '\0';
+    int newfd = unix_socket_accept(sched_current_fd_table(), fd, peer_path, sizeof(peer_path), flags);
+    if (newfd < 0) { return newfd; }
+
+    if (user_addr != 0 && user_addrlen != 0) {
+        uint32_t ulen = 0;
+        if (copy_from_user(&ulen, user_addrlen, sizeof(ulen)) == 0 && ulen >= sizeof(uint16_t)) {
+            struct eagleos_sockaddr_un su;
+            memset(&su, 0, sizeof(su));
+            su.sun_family = EAGLEOS_AF_UNIX;
+            uint32_t actual = (uint32_t)sizeof(uint16_t);
+            size_t to_copy = (ulen < actual) ? ulen : actual;
+            (void)copy_to_user(user_addr, &su, to_copy);
+            (void)copy_to_user(user_addrlen, &actual, sizeof(actual));
+        }
+    }
+    return newfd;
+}
+
+static int64_t sys_socketpair(int domain, int type, int protocol, uint64_t user_fds_ptr)
+{
+    int fds[2] = { -1, -1 };
+    int rc = unix_socketpair(sched_current_fd_table(), domain, type, protocol, fds);
+    if (rc < 0) { return rc; }
+    int copy_rc = copy_to_user(user_fds_ptr, fds, sizeof(fds));
+    if (copy_rc < 0) {
+        (void)vfs_close(sched_current_fd_table(), fds[0]);
+        (void)vfs_close(sched_current_fd_table(), fds[1]);
+        return copy_rc;
+    }
+    return 0;
+}
+
+static int64_t sys_poll(uint64_t user_fds, size_t nfds, int timeout_ms)
+{
+    if (nfds > VFS_MAX_FDS) { return -EINVAL; }
+    struct eagleos_pollfd kfds[VFS_MAX_FDS];
+    if (nfds > 0U) {
+        int rc = copy_from_user(kfds, user_fds, nfds * sizeof(struct eagleos_pollfd));
+        if (rc < 0) { return rc; }
+    }
+
+    uint64_t deadline = 0;
+    if (timeout_ms > 0) {
+        uint64_t ticks = ((uint64_t)timeout_ms * (uint64_t)TIMER_HZ + 999ULL) / 1000ULL;
+        if (ticks == 0ULL) { ticks = 1ULL; }
+        deadline = timer_get_ticks() + ticks;
+    }
+
+    struct vfs_fd_table *table = sched_current_fd_table();
+    for (;;) {
+        int ready = 0;
+        for (size_t i = 0; i < nfds; i++) {
+            kfds[i].revents = 0;
+            if (kfds[i].fd < 0) { continue; }
+            int rev = vfs_poll_fd(table, kfds[i].fd, (uint32_t)(uint16_t)kfds[i].events);
+            kfds[i].revents = (int16_t)rev;
+            if (rev != 0) { ready++; }
+        }
+
+        if (ready > 0 || timeout_ms == 0) {
+            if (nfds > 0U) {
+                int rc = copy_to_user(user_fds, kfds, nfds * sizeof(struct eagleos_pollfd));
+                if (rc < 0) { return rc; }
+            }
+            return ready;
+        }
+
+        if (timeout_ms > 0 && timer_get_ticks() >= deadline) {
+            if (nfds > 0U) {
+                int rc = copy_to_user(user_fds, kfds, nfds * sizeof(struct eagleos_pollfd));
+                if (rc < 0) { return rc; }
+            }
+            return 0;
+        }
+
+        if (sched_has_pending_fatal_signal()) {
+            return -EINTR;
+        }
+
+        sched_yield();
+    }
+}
+
 int64_t syscall_dispatch(struct syscall_frame *frame)
 {
     uint64_t num = frame->rax;
@@ -647,7 +789,7 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
             ret = (rc < 0) ? rc : sched_set_current_cwd(path);
             break;
         }
-        case SYS_GETPID:    ret = (int64_t)sched_current_tid(); break;
+        case SYS_GETPID:    ret = (int64_t)sched_current_pid(); break;
         case SYS_GETPPID:   ret = (int64_t)sched_current_ppid(); break;
         case SYS_SLEEP_MS:  sched_sleep_ms(a1 > 60000ULL ? 60000ULL : a1); ret = 0; break;
         case SYS_SPAWN:     ret = sys_spawn(a1, a2); break;
@@ -704,6 +846,19 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_SIGPROCMASK:   ret = sys_sigprocmask((int)a1, a2, a3); break;
         case SYS_SETPGID:       ret = sched_setpgid((int)a1, (int)a2); break;
         case SYS_GETPGID:       ret = sched_getpgid((int)a1); break;
+        case SYS_CLONE:         ret = process_clone_thread(a1, a2, a3); break;
+        case SYS_THREAD_EXIT:   sched_exit_thread();
+        case SYS_GETTID:        ret = (int64_t)sched_current_tid(); break;
+        case SYS_FUTEX_WAIT:    ret = sys_futex_wait(a1, (int)a2, a3); break;
+        case SYS_FUTEX_WAKE:    ret = sched_futex_wake(a1, (int)a2); break;
+        case SYS_SOCKET:        ret = unix_socket_create(sched_current_fd_table(), (int)a1, (int)a2, (int)a3); break;
+        case SYS_BIND:          ret = sys_bind((int)a1, a2, (size_t)a3); break;
+        case SYS_LISTEN:        ret = unix_socket_listen(sched_current_fd_table(), (int)a1, (int)a2); break;
+        case SYS_ACCEPT:        ret = sys_accept((int)a1, a2, a3, (uint32_t)a4); break;
+        case SYS_CONNECT:       ret = sys_connect((int)a1, a2, (size_t)a3); break;
+        case SYS_SOCKETPAIR:    ret = sys_socketpair((int)a1, (int)a2, (int)a3, a4); break;
+        case SYS_SHUTDOWN:      ret = unix_socket_shutdown(sched_current_fd_table(), (int)a1, (int)a2); break;
+        case SYS_POLL:          ret = sys_poll(a1, (size_t)a2, (int)a3); break;
         default:                ret = -ENOSYS; break;
     }
 

@@ -556,9 +556,25 @@ static int64_t console_vnode_write(struct vfs_node *node, uint64_t offset, const
     return (int64_t)count;
 }
 
+static int console_vnode_poll(struct vfs_node *node, uint32_t events)
+{
+    (void)node;
+    int rev = 0;
+    if ((events & 0x0001U) != 0U) {
+        if ((keyboard_available && keyboard_has_data()) || serial_has_data()) {
+            rev |= 0x0001;
+        }
+    }
+    if ((events & 0x0004U) != 0U) {
+        rev |= 0x0004;
+    }
+    return rev;
+}
+
 static const struct vfs_ops console_vnode_ops = {
     .read = console_vnode_read,
-    .write = console_vnode_write
+    .write = console_vnode_write,
+    .poll = console_vnode_poll
 };
 
 static struct vfs_node console_vnode = {

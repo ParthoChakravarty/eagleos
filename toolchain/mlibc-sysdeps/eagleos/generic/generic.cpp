@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <sys/socket.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -78,6 +80,7 @@ void translate_stat(const eagleos_stat &src, struct stat *dst) {
     if (src.st_type == EAGLEOS_TYPE_DIR) ftype = S_IFDIR;
     else if (src.st_type == EAGLEOS_TYPE_CHARDEV) ftype = S_IFCHR;
     else if (src.st_type == EAGLEOS_TYPE_PIPE) ftype = S_IFIFO;
+    else if (src.st_type == EAGLEOS_TYPE_SOCKET) ftype = S_IFSOCK;
     dst->st_mode = ftype | (src.st_mode & 07777U);
 }
 
@@ -112,15 +115,25 @@ int sys_tcb_set(void *pointer) {
 }
 
 int sys_futex_tid() {
-    return static_cast<int>(raw_syscall0(SYS_GETPID));
+    return static_cast<int>(raw_syscall0(SYS_GETTID));
 }
 
-int sys_futex_wait(int *, int, const struct timespec *) {
-    return ENOSYS;
+int sys_futex_wait(int *pointer, int expected, const struct timespec *time) {
+    eagleos_timespec ets;
+    uint64_t ts_ptr = 0;
+    if (time) {
+        ets.tv_sec = static_cast<int64_t>(time->tv_sec);
+        ets.tv_nsec = static_cast<int64_t>(time->tv_nsec);
+        ts_ptr = reinterpret_cast<uint64_t>(&ets);
+    }
+    int64_t rc = raw_syscall3(SYS_FUTEX_WAIT, reinterpret_cast<uint64_t>(pointer),
+                              static_cast<uint64_t>(static_cast<int64_t>(expected)), ts_ptr);
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
-int sys_futex_wake(int *) {
-    return 0;
+int sys_futex_wake(int *pointer) {
+    int64_t rc = raw_syscall2(SYS_FUTEX_WAKE, reinterpret_cast<uint64_t>(pointer), 0x7FFFFFFFULL);
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
 }
 
 int sys_anon_allocate(size_t size, void **pointer) {
@@ -568,6 +581,92 @@ int sys_readlinkat(int dirfd, const char *path, void *, size_t, ssize_t *) {
 
 int sys_readlink(const char *path, void *buffer, size_t max_size, ssize_t *length) {
     return sys_readlinkat(AT_FDCWD, path, buffer, max_size, length);
+}
+
+
+int sys_socket(int family, int type, int protocol, int *fd) {
+    int64_t rc = raw_syscall3(SYS_SOCKET,
+                              static_cast<uint64_t>(static_cast<int64_t>(family)),
+                              static_cast<uint64_t>(static_cast<int64_t>(type)),
+                              static_cast<uint64_t>(static_cast<int64_t>(protocol)));
+    if (rc < 0) return static_cast<int>(-rc);
+    *fd = static_cast<int>(rc);
+    return 0;
+}
+
+int sys_socketpair(int domain, int type_and_flags, int proto, int *fds) {
+    int64_t rc = raw_syscall4(SYS_SOCKETPAIR,
+                              static_cast<uint64_t>(static_cast<int64_t>(domain)),
+                              static_cast<uint64_t>(static_cast<int64_t>(type_and_flags)),
+                              static_cast<uint64_t>(static_cast<int64_t>(proto)),
+                              reinterpret_cast<uint64_t>(fds));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_bind(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+    int64_t rc = raw_syscall3(SYS_BIND,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(addr_ptr),
+                              static_cast<uint64_t>(addr_length));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_listen(int fd, int backlog) {
+    int64_t rc = raw_syscall2(SYS_LISTEN,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              static_cast<uint64_t>(static_cast<int64_t>(backlog)));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_accept(int fd, int *newfd, struct sockaddr *addr_ptr, socklen_t *addr_length, int flags) {
+    int64_t rc = raw_syscall4(SYS_ACCEPT,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(addr_ptr),
+                              reinterpret_cast<uint64_t>(addr_length),
+                              static_cast<uint64_t>(flags));
+    if (rc < 0) return static_cast<int>(-rc);
+    *newfd = static_cast<int>(rc);
+    return 0;
+}
+
+int sys_connect(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+    int64_t rc = raw_syscall3(SYS_CONNECT,
+                              static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                              reinterpret_cast<uint64_t>(addr_ptr),
+                              static_cast<uint64_t>(addr_length));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_shutdown(int sockfd, int how) {
+    int64_t rc = raw_syscall2(SYS_SHUTDOWN,
+                              static_cast<uint64_t>(static_cast<int64_t>(sockfd)),
+                              static_cast<uint64_t>(static_cast<int64_t>(how)));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+ssize_t sys_sendto(int fd, const void *buffer, size_t size, int, const struct sockaddr *, socklen_t, ssize_t *length) {
+    int64_t rc = raw_syscall3(SYS_WRITE, static_cast<uint64_t>(fd),
+                              reinterpret_cast<uint64_t>(buffer), size);
+    if (rc < 0) return static_cast<ssize_t>(-rc);
+    *length = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+ssize_t sys_recvfrom(int fd, void *buffer, size_t size, int, struct sockaddr *, socklen_t *, ssize_t *length) {
+    int64_t rc = raw_syscall3(SYS_READ, static_cast<uint64_t>(fd),
+                              reinterpret_cast<uint64_t>(buffer), size);
+    if (rc < 0) return static_cast<ssize_t>(-rc);
+    *length = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+int sys_poll(struct pollfd *fds, nfds_t count, int timeout, int *num_events) {
+    int64_t rc = raw_syscall3(SYS_POLL, reinterpret_cast<uint64_t>(fds),
+                              static_cast<uint64_t>(count),
+                              static_cast<uint64_t>(static_cast<int64_t>(timeout)));
+    if (rc < 0) return static_cast<int>(-rc);
+    if (num_events) *num_events = static_cast<int>(rc);
+    return 0;
 }
 
 #endif // !MLIBC_BUILDING_RTLD

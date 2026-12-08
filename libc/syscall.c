@@ -319,3 +319,63 @@ uint64_t sys_uptime_ms(void) { return (uint64_t)syscall0(SYS_UPTIME_MS); }
 int sys_dup(int oldfd) { return (int)syscall1(SYS_DUP, (uint64_t)(int64_t)oldfd); }
 int sys_dup2(int oldfd, int newfd) { return (int)syscall2(SYS_DUP2, (uint64_t)(int64_t)oldfd, (uint64_t)(int64_t)newfd); }
 int64_t sys_sysctl(uint32_t cmd) { return syscall1(SYS_SYSCTL, (uint64_t)cmd); }
+
+int sys_gettid(void) { return (int)syscall0(SYS_GETTID); }
+
+int sys_futex_wait(volatile int *addr, int expected, const struct eagleos_timespec *timeout)
+{
+    return (int)syscall3(SYS_FUTEX_WAIT, (uint64_t)(uintptr_t)addr,
+                         (uint64_t)(int64_t)expected, (uint64_t)(uintptr_t)timeout);
+}
+
+int sys_futex_wake(volatile int *addr, int max_wake)
+{
+    return (int)syscall2(SYS_FUTEX_WAKE, (uint64_t)(uintptr_t)addr, (uint64_t)(int64_t)max_wake);
+}
+
+int sys_socket(int domain, int type, int protocol)
+{
+    return (int)syscall3(SYS_SOCKET, (uint64_t)(int64_t)domain,
+                         (uint64_t)(int64_t)type, (uint64_t)(int64_t)protocol);
+}
+
+int sys_bind(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen)
+{
+    return (int)syscall3(SYS_BIND, (uint64_t)(int64_t)fd,
+                         (uint64_t)(uintptr_t)addr, (uint64_t)addrlen);
+}
+
+int sys_listen(int fd, int backlog)
+{
+    return (int)syscall2(SYS_LISTEN, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)backlog);
+}
+
+int sys_accept(int fd, struct eagleos_sockaddr_un *addr, uint32_t *addrlen, uint32_t flags)
+{
+    return (int)syscall4(SYS_ACCEPT, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)addr,
+                         (uint64_t)(uintptr_t)addrlen, (uint64_t)flags);
+}
+
+int sys_connect(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen)
+{
+    return (int)syscall3(SYS_CONNECT, (uint64_t)(int64_t)fd,
+                         (uint64_t)(uintptr_t)addr, (uint64_t)addrlen);
+}
+
+int sys_socketpair(int domain, int type, int protocol, int fds[2])
+{
+    return (int)syscall4(SYS_SOCKETPAIR, (uint64_t)(int64_t)domain,
+                         (uint64_t)(int64_t)type, (uint64_t)(int64_t)protocol,
+                         (uint64_t)(uintptr_t)fds);
+}
+
+int sys_shutdown(int fd, int how)
+{
+    return (int)syscall2(SYS_SHUTDOWN, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)how);
+}
+
+int sys_poll(struct eagleos_pollfd *fds, size_t nfds, int timeout_ms)
+{
+    return (int)syscall3(SYS_POLL, (uint64_t)(uintptr_t)fds,
+                         (uint64_t)nfds, (uint64_t)(int64_t)timeout_ms);
+}

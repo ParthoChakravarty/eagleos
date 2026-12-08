@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.9.0-9.2 ABI: 0..55) */
+/* Syscall wrappers (v0.9.0-9.3 ABI: 0..68) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -36,6 +36,17 @@ int sys_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *ne
 int sys_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask);
 int sys_setpgid(int pid, int pgid);
 int sys_getpgid(int pid);
+int sys_gettid(void);
+int sys_futex_wait(volatile int *addr, int expected, const struct eagleos_timespec *timeout);
+int sys_futex_wake(volatile int *addr, int max_wake);
+int sys_socket(int domain, int type, int protocol);
+int sys_bind(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen);
+int sys_listen(int fd, int backlog);
+int sys_accept(int fd, struct eagleos_sockaddr_un *addr, uint32_t *addrlen, uint32_t flags);
+int sys_connect(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen);
+int sys_socketpair(int domain, int type, int protocol, int fds[2]);
+int sys_shutdown(int fd, int how);
+int sys_poll(struct eagleos_pollfd *fds, size_t nfds, int timeout_ms);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);

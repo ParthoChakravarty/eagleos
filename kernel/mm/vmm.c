@@ -220,6 +220,10 @@ bool vmm_create_address_space(struct vmm_address_space *out_space)
     spinlock_irq_restore(&kernel_space.lock, flags);
 
     out_space->pml4_phys = new_pml4_phys;
+    out_space->refcount = 1U;
+    out_space->brk_base = 0ULL;
+    out_space->brk_end = 0ULL;
+    out_space->mmap_next = 0ULL;
     spinlock_init(&out_space->lock);
     return true;
 }
@@ -273,8 +277,8 @@ bool vmm_clone_address_space_cow(
                                   ((uint64_t)pd_i << 21) |
                                   ((uint64_t)pt_i << 12);
 
-                    /* Mark writable pages read-only + CoW in both parent and child. */
-                    if ((pte & VMM_FLAG_WRITABLE) != 0) {
+                    /* Mark private writable pages read-only + CoW; keep MAP_SHARED pages writable in both. */
+                    if ((pte & VMM_FLAG_WRITABLE) != 0 && (pte & VMM_FLAG_SHARED) == 0) {
                         pte = (pte & ~VMM_FLAG_WRITABLE) | VMM_FLAG_COW;
                         src_pt[pt_i] = pte;
                         if (src_active) {
@@ -305,6 +309,9 @@ bool vmm_clone_address_space_cow(
         }
     }
 
+    dst_space->brk_base = src_space->brk_base;
+    dst_space->brk_end = src_space->brk_end;
+    dst_space->mmap_next = src_space->mmap_next;
     spinlock_irq_restore(&src_space->lock, irq);
     return true;
 }

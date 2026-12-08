@@ -21,6 +21,7 @@
 #define VFS_O_EXCL    0x0080U
 #define VFS_O_TRUNC   0x0200U
 #define VFS_O_APPEND  0x0400U
+#define VFS_O_NONBLOCK 0x0800U
 #define VFS_O_DIRECTORY 0x10000U
 #define VFS_O_CLOEXEC 0x80000U
 
@@ -52,7 +53,8 @@ enum vfs_node_type {
     VFS_TYPE_FILE = 1,
     VFS_TYPE_DIR = 2,
     VFS_TYPE_CHARDEV = 3,
-    VFS_TYPE_PIPE = 4
+    VFS_TYPE_PIPE = 4,
+    VFS_TYPE_SOCKET = 5
 };
 
 struct vfs_node;
@@ -92,6 +94,7 @@ struct vfs_ops {
     int (*rename)(struct vfs_node *old_dir, const char *old_name,
                   struct vfs_node *new_dir, const char *new_name);
     int (*readdir)(struct vfs_node *dir, size_t index, struct vfs_dirent *out);
+    int (*poll)(struct vfs_node *node, uint32_t events);
     void (*release)(struct vfs_node *node);
 };
 
@@ -120,6 +123,7 @@ struct vfs_file {
 struct vfs_fd_table {
     struct vfs_file *entries[VFS_MAX_FDS];
     uint32_t fd_flags[VFS_MAX_FDS];
+    uint32_t refcount;
     spinlock_t lock;
 };
 
@@ -161,6 +165,9 @@ int vfs_fstat(struct vfs_fd_table *table, int fd, struct vfs_stat *out);
 int vfs_fcntl(struct vfs_fd_table *table, int fd, int cmd, uint64_t arg);
 int vfs_getdents(struct vfs_fd_table *table, int fd, struct vfs_dirent *out, size_t max_entries);
 int vfs_is_tty(struct vfs_fd_table *table, int fd, const struct vfs_node *tty_vnode);
+int vfs_poll_fd(struct vfs_fd_table *table, int fd, uint32_t events);
+struct vfs_file *vfs_fd_get_file(struct vfs_fd_table *table, int fd);
+void vfs_file_put(struct vfs_file *file);
 int64_t vfs_pread(struct vfs_fd_table *table, int fd, void *buf, size_t count, uint64_t offset);
 
 int vfs_stat(const char *cwd, const char *path, struct vfs_stat *out);

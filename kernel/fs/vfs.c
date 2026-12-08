@@ -187,6 +187,7 @@ void vfs_fd_table_init(struct vfs_fd_table *table)
     if (table == NULL) { return; }
     memset(table->entries, 0, sizeof(table->entries));
     memset(table->fd_flags, 0, sizeof(table->fd_flags));
+    table->refcount = 1U;
     spinlock_init(&table->lock);
 }
 
@@ -1228,7 +1229,7 @@ int64_t vfs_lseek(struct vfs_fd_table *table, int fd, int64_t offset, int whence
     if (!vfs_ready) { return -EINVAL; }
     struct vfs_file *file = fd_get_file(table, fd);
     if (file == NULL) { return -EBADF; }
-    if (file->node == NULL || file->node->type == VFS_TYPE_PIPE) {
+    if (file->node == NULL || file->node->type == VFS_TYPE_PIPE || file->node->type == VFS_TYPE_SOCKET) {
         vfs_file_unref(file);
         return -ESPIPE;
     }
@@ -1656,4 +1657,32 @@ int64_t vfs_pread(struct vfs_fd_table *table, int fd, void *buf, size_t count, u
     int64_t n = file->node->ops->read(file->node, offset, buf, count);
     vfs_file_unref(file);
     return n;
+}
+
+struct vfs_file *vfs_fd_get_file(struct vfs_fd_table *table, int fd)
+{
+    if (!vfs_ready) { return NULL; }
+    return fd_get_file(table, fd);
+}
+
+void vfs_file_put(struct vfs_file *file)
+{
+    vfs_file_unref(file);
+}
+
+int vfs_poll_fd(struct vfs_fd_table *table, int fd, uint32_t events)
+{
+    if (!vfs_ready) { return 0x0020; }
+    struct vfs_file *file = fd_get_file(table, fd);
+    if (file == NULL) { return 0x0020; }
+
+    int revents = 0;
+    if (file->node != NULL && file->node->ops != NULL && file->node->ops->poll != NULL) {
+        revents = file->node->ops->poll(file->node, events);
+    } else {
+        if ((events & 0x0001U) != 0U) { revents |= 0x0001; }
+        if ((events & 0x0004U) != 0U) { revents |= 0x0004; }
+    }
+    vfs_file_unref(file);
+    return revents;
 }

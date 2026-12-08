@@ -4,7 +4,9 @@ rtld_sources += files(
 
 libc_sources += files(
     'generic/entry.cpp',
-    'generic/generic.cpp'
+    'generic/generic.cpp',
+    'generic/thread.cpp',
+    'crt-x86_64/thread_entry.S'
 )
 
 if not no_headers

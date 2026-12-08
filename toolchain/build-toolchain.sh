@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.9.0-9.2 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
+# EagleOS v0.9.0-9.3 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
 # Target triple: x86_64-eagleos
 #
 # Usage:
@@ -232,6 +232,17 @@ build_mlibc_and_verify() {
         -Wl,-rpath,'$ORIGIN' \
         -o "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
+
+    echo "Compiling dynamic pthread_test & ipc_test -> diskfs/bin/..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+        "${REPO_ROOT}/userland/examples/pthread_test.c" -lpthread \
+        -o "${REPO_ROOT}/diskfs/bin/pthread_test"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/pthread_test"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+        "${REPO_ROOT}/userland/examples/ipc_test.c" \
+        -o "${REPO_ROOT}/diskfs/bin/ipc_test"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/ipc_test"
 
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"

@@ -289,3 +289,12 @@ bool keyboard_poll(char *character)
     spinlock_irq_restore(&keyboard_lock, flags);
     return available;
 }
+
+bool keyboard_has_data(void)
+{
+    uint64_t flags = spinlock_irq_save(&keyboard_lock);
+    if (rx_head == rx_tail) { (void)drain_controller(); }
+    bool avail = (rx_head != rx_tail);
+    spinlock_irq_restore(&keyboard_lock, flags);
+    return avail;
+}

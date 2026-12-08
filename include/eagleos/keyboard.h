@@ -11,5 +11,6 @@ void keyboard_handle_irq(void);
 
 /* Poll for a character. Returns true when a character is available. */
 bool keyboard_poll(char *character);
+bool keyboard_has_data(void);
 
 #endif

@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/* Native EagleOS v0.9.0-9.2 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
+/* Native EagleOS v0.9.0-9.3 x86-64 SYSCALL numbers (Path A: POSIX + mlibc). */
 #define SYS_EXIT          0ULL
 #define SYS_READ          1ULL
 #define SYS_WRITE         2ULL
@@ -60,6 +60,19 @@
 #define SYS_SIGPROCMASK   53ULL
 #define SYS_SETPGID       54ULL
 #define SYS_GETPGID       55ULL
+#define SYS_CLONE         56ULL
+#define SYS_THREAD_EXIT   57ULL
+#define SYS_GETTID        58ULL
+#define SYS_FUTEX_WAIT    59ULL
+#define SYS_FUTEX_WAKE    60ULL
+#define SYS_SOCKET        61ULL
+#define SYS_BIND          62ULL
+#define SYS_LISTEN        63ULL
+#define SYS_ACCEPT        64ULL
+#define SYS_CONNECT       65ULL
+#define SYS_SOCKETPAIR    66ULL
+#define SYS_SHUTDOWN      67ULL
+#define SYS_POLL          68ULL
 
 /* SYS_SYSCTL subcommands */
 #define SYSCTL_REBOOT   1U
@@ -178,6 +191,7 @@ struct eagleos_winsize {
 #define EAGLEOS_O_EXCL      0x0080U
 #define EAGLEOS_O_TRUNC     0x0200U
 #define EAGLEOS_O_APPEND    0x0400U
+#define EAGLEOS_O_NONBLOCK  0x0800U
 #define EAGLEOS_O_DIRECTORY 0x10000U
 #define EAGLEOS_O_CLOEXEC   0x80000U
 
@@ -197,6 +211,33 @@ struct eagleos_winsize {
 #define EAGLEOS_TYPE_DIR     2U
 #define EAGLEOS_TYPE_CHARDEV 3U
 #define EAGLEOS_TYPE_PIPE    4U
+#define EAGLEOS_TYPE_SOCKET  5U
+
+/* Socket & poll ABI constants (matches Linux/mlibc ABI) */
+#define EAGLEOS_AF_UNIX        1
+#define EAGLEOS_SOCK_STREAM    1
+#define EAGLEOS_SOCK_NONBLOCK  0x00000800U
+#define EAGLEOS_SOCK_CLOEXEC   0x00080000U
+#define EAGLEOS_SHUT_RD        0
+#define EAGLEOS_SHUT_WR        1
+#define EAGLEOS_SHUT_RDWR      2
+
+#define EAGLEOS_POLLIN         0x0001
+#define EAGLEOS_POLLOUT        0x0004
+#define EAGLEOS_POLLERR        0x0008
+#define EAGLEOS_POLLHUP        0x0010
+#define EAGLEOS_POLLNVAL       0x0020
+
+struct eagleos_sockaddr_un {
+    uint16_t sun_family;
+    char sun_path[108];
+};
+
+struct eagleos_pollfd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+};
 
 struct eagleos_stat {
     uint64_t st_ino;

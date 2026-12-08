@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCHED_MAX_THREADS  48U
+#define SCHED_MAX_THREADS  64U
 #define SCHED_NAME_MAX     32U
 #define SCHED_TIME_SLICE   5U
 
@@ -26,6 +26,7 @@ enum kthread_state {
 
 struct kthread_info {
     uint32_t tid;
+    uint32_t pid;
     uint32_t ppid;
     uint32_t pgid;
     enum kthread_state state;
@@ -49,7 +50,11 @@ int process_fork(const struct syscall_frame *parent_frame);
 int process_execve(const char *path, const char *const *argv, size_t argc,
                    const char *const *envp, size_t envc, void *free_before_jump);
 int process_waitpid(int pid, int *status_out, uint32_t flags);
+int process_clone_thread(uint64_t entry_rip, uint64_t user_rsp, uint64_t fs_base);
 __attribute__((noreturn)) void sched_exit_current(int exit_code);
+__attribute__((noreturn)) void sched_exit_thread(void);
+int sched_futex_wait(uint64_t user_addr, int expected, uint64_t timeout_ms, bool has_timeout);
+int sched_futex_wake(uint64_t user_addr, int max_wake);
 
 /* User memory management (brk / mmap / munmap) */
 int64_t process_brk(uint64_t new_brk);
@@ -70,6 +75,7 @@ int sched_getpgid(int pid);
 bool sched_has_pending_fatal_signal(void);
 void sched_check_pending_signals(void);
 
+uint32_t sched_current_pid(void);
 uint32_t sched_current_tid(void);
 uint32_t sched_current_ppid(void);
 const char *sched_current_name(void);

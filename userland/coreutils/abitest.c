@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.9.0-9.2 mlibc ABI self-tests...");
+    println("Running EagleOS v0.9.0-9.3 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -452,6 +452,105 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] SYS_SETPGID / SYS_GETPGID / kill(-pgid)");
     if (!pgid_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.9.0-9.2 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 12. MAP_SHARED anonymous memory + cross-process SYS_FUTEX_WAIT/WAKE + SYS_GETTID */
+    bool shm_ok = false;
+    {
+        volatile int *shm = (volatile int *)sys_mmap(
+            NULL, 4096U,
+            EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+            EAGLEOS_MAP_SHARED | EAGLEOS_MAP_ANONYMOUS
+        );
+        if (shm != NULL) {
+            shm[0] = 0;
+            shm[1] = 0;
+            int spid = sys_fork();
+            if (spid == 0) {
+                (void)sys_sleep_ms(15ULL);
+                shm[1] = 0x5A5A;
+                __atomic_store_n(&shm[0], 1, __ATOMIC_RELEASE);
+                (void)sys_futex_wake(&shm[0], 1);
+                sys_exit(0);
+            } else if (spid > 0) {
+                struct eagleos_timespec ts = { 1, 0 };
+                int wrc = sys_futex_wait(&shm[0], 0, &ts);
+                int st = -1;
+                (void)sys_waitpid(spid, &st);
+                shm_ok = (wrc == 0 || wrc == -EAGAIN) &&
+                         (shm[0] == 1) && (shm[1] == 0x5A5A) && (st == 0) &&
+                         (sys_gettid() == sys_getpid());
+            }
+            (void)sys_munmap((void *)(uintptr_t)shm, 4096U);
+        }
+    }
+    println(shm_ok ? "  [PASS] MAP_SHARED across fork(), SYS_FUTEX_WAIT/WAKE, & SYS_GETTID"
+                   : "  [FAIL] MAP_SHARED / SYS_FUTEX / SYS_GETTID");
+    if (!shm_ok) { failures++; }
+
+    /* 13. AF_UNIX SOCK_STREAM (bind/listen/connect/accept/socketpair/shutdown) + SYS_POLL */
+    bool sock_ok = false;
+    {
+        bool ok = true;
+        int sp[2] = { -1, -1 };
+        if (sys_socketpair(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0, sp) == 0) {
+            struct eagleos_pollfd pfd = { sp[1], EAGLEOS_POLLIN, 0 };
+            ok = ok && (sys_poll(&pfd, 1U, 0) == 0);
+            ok = ok && (sys_write(sp[0], "PAIR", 4U) == 4);
+            ok = ok && (sys_poll(&pfd, 1U, 50) == 1) && ((pfd.revents & EAGLEOS_POLLIN) != 0);
+            char pbuf[8];
+            memset(pbuf, 0, sizeof(pbuf));
+            ok = ok && (sys_read(sp[1], pbuf, sizeof(pbuf)) == 4) && (memcmp(pbuf, "PAIR", 4U) == 0);
+            ok = ok && (sys_shutdown(sp[0], EAGLEOS_SHUT_WR) == 0);
+            ok = ok && (sys_read(sp[1], pbuf, sizeof(pbuf)) == 0);
+            (void)sys_close(sp[0]);
+            (void)sys_close(sp[1]);
+        } else {
+            ok = false;
+        }
+
+        (void)sys_unlink("/.abi_sock");
+        int srv = sys_socket(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0);
+        if (ok && srv >= 0) {
+            struct eagleos_sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = EAGLEOS_AF_UNIX;
+            strlcpy(addr.sun_path, "/.abi_sock", sizeof(addr.sun_path));
+            ok = (sys_bind(srv, &addr, sizeof(addr)) == 0) &&
+                 (sys_listen(srv, 4) == 0);
+            int cli = ok ? sys_socket(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0) : -1;
+            if (ok && cli >= 0) {
+                ok = (sys_connect(cli, &addr, sizeof(addr)) == 0);
+                struct eagleos_pollfd lpfd = { srv, EAGLEOS_POLLIN, 0 };
+                ok = ok && (sys_poll(&lpfd, 1U, 50) == 1) && ((lpfd.revents & EAGLEOS_POLLIN) != 0);
+                int acc = ok ? sys_accept(srv, NULL, NULL, 0U) : -1;
+                if (ok && acc >= 0) {
+                    char msg[16];
+                    memset(msg, 0, sizeof(msg));
+                    ok = (sys_write(cli, "PING", 4U) == 4) &&
+                         (sys_read(acc, msg, sizeof(msg)) == 4) &&
+                         (memcmp(msg, "PING", 4U) == 0) &&
+                         (sys_write(acc, "PONG", 4U) == 4) &&
+                         (sys_read(cli, msg, sizeof(msg)) == 4) &&
+                         (memcmp(msg, "PONG", 4U) == 0);
+                    (void)sys_close(acc);
+                } else {
+                    ok = false;
+                }
+                (void)sys_close(cli);
+            } else {
+                ok = false;
+            }
+            (void)sys_close(srv);
+            (void)sys_unlink("/.abi_sock");
+        } else {
+            ok = false;
+        }
+        sock_ok = ok;
+    }
+    println(sock_ok ? "  [PASS] AF_UNIX SOCK_STREAM (bind/listen/connect/accept/pair) & SYS_POLL"
+                    : "  [FAIL] AF_UNIX / SYS_POLL");
+    if (!sock_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.9.0-9.3 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

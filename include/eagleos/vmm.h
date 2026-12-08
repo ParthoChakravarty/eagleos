@@ -14,11 +14,16 @@
 #define VMM_FLAG_WRITE_THROUGH (1ULL << 3)
 #define VMM_FLAG_CACHE_DISABLE (1ULL << 4)
 #define VMM_FLAG_COW           (1ULL << 9)
+#define VMM_FLAG_SHARED        (1ULL << 10)
 #define VMM_FLAG_NO_EXECUTE    (1ULL << 63)
 
 struct vmm_address_space {
     uint64_t pml4_phys;
     spinlock_t lock;
+    uint32_t refcount;
+    uint64_t brk_base;
+    uint64_t brk_end;
+    uint64_t mmap_next;
 };
 
 bool vmm_init(uint64_t hhdm_offset);

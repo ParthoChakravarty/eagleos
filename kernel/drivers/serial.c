@@ -171,3 +171,13 @@ bool serial_try_getc(char *character)
     spinlock_irq_restore(&serial_rx_lock, flags);
     return available;
 }
+
+bool serial_has_data(void)
+{
+    if (!serial_present) { return false; }
+    uint64_t flags = spinlock_irq_save(&serial_rx_lock);
+    if (rx_head == rx_tail) { (void)drain_rx(); }
+    bool avail = (rx_head != rx_tail);
+    spinlock_irq_restore(&serial_rx_lock, flags);
+    return avail;
+}

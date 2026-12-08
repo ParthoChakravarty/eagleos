@@ -48,6 +48,7 @@ SOURCES := \
     kernel/fs/tarfs.c \
     kernel/fs/vfs.c \
     kernel/ipc/pipe.c \
+    kernel/ipc/unix_sock.c \
     kernel/mm/heap.c \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \

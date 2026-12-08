@@ -39,11 +39,17 @@ open-source software compiles cleanly for EagleOS.
   - Implemented 64-bit kernel `SYS_SIGPROCMASK` (`53`) with deferred delivery on blocked signals and uncatchable `SIGKILL`/`SIGSTOP`.
   - Implemented `SYS_SETPGID` (`54`), `SYS_GETPGID` (`55`), process-group `SYS_KILL` (`0`, `-pgid`, `-1`, `sig=0`), pipeline process groups in `/bin/sh`, and foreground process-group `Ctrl+C` delivery in `console.c`.
 
-- **v0.9.0-9.2 (Current — Phase 9.2: Dynamic Linking `ld.so`, PIE, `$ORIGIN` RPATH, & Relocatable GCC)**:
+- **v0.9.0-9.2 ( Phase 9.2: Dynamic Linking `ld.so`, PIE, `$ORIGIN` RPATH, & Relocatable GCC)**:
   - Upgraded `kernel/core/elf.c` to load `ET_DYN` (PIE at `0x400000`), `PT_INTERP` (`/lib/ld.so` at `0x40000000`), and emit `AT_BASE` in the auxiliary vector.
   - Enabled standalone `ld.so` + shared `libc.so` (`-Ddefault_library=both`, `MLIBC_MAP_DSO_SEGMENTS`, `MLIBC_MMAP_ALLOCATE_DSO`, RIP-relative `crt0.S`/`Scrt0.S`).
   - Upgraded `patch_gcc.py` and `build-toolchain.sh` to relocatable `SYSROOT="${PREFIX}/sysroot"`, `--enable-initfini-array`, `crtbeginS.o`/`crtendS.o`/`crtbeginT.o`, and `-dynamic-linker /lib/ld.so`.
   - Added dynamic PIE + `$ORIGIN` RPATH verification suite (`userland/examples/libdemo.c` + `userland/examples/mlibc_dyn.c`).
+
+- **v0.9.0-9.3 (Current — Phase 9.3: `pthreads`, Futexes, `MAP_SHARED`, `AF_UNIX` Sockets, & `poll()`)**:
+  - Refcounted shared `vmm_address_space` (`brk`/`mmap_next`) & `vfs_fd_table`, `pid` vs `tid` split, `SYS_CLONE`, `SYS_THREAD_EXIT`, `SYS_GETTID`, and physical-address-keyed `SYS_FUTEX_WAIT`/`SYS_FUTEX_WAKE` with timeout support.
+  - Full `mlibc` `pthreads` backend (`thread_entry.S`, `thread.cpp`) supporting `pthread_create`, `pthread_join`, `pthread_mutex`, `pthread_cond`, and per-thread `__thread` TLS.
+  - True `MAP_SHARED` (`VMM_FLAG_SHARED` preserved across CoW `fork()`), `AF_UNIX` `SOCK_STREAM` (`socket`, `bind`, `listen`, `accept`, `connect`, `socketpair`, `shutdown`), and `SYS_POLL` across pipes, sockets, and TTY.
+  - Added dynamic verification apps `pthread_test` and `ipc_test` alongside expanded 13-suite `/bin/abitest`.
 
 ---
 

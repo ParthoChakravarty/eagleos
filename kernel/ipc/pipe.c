@@ -141,9 +141,35 @@ static void pipe_release(struct vfs_node *node)
     kfree(node);
 }
 
+static int pipe_poll(struct vfs_node *node, uint32_t events)
+{
+    struct pipe_endpoint *ep = (struct pipe_endpoint *)node->fs_data;
+    if (ep == NULL || ep->buf == NULL) { return 0x0008; }
+    struct pipe_buffer *p = ep->buf;
+    int rev = 0;
+
+    uint64_t irq = spinlock_irq_save(&p->lock);
+    if (!ep->is_write) {
+        if ((events & 0x0001U) != 0U && p->count > 0U) { rev |= 0x0001; }
+        if (p->writers == 0U) {
+            rev |= 0x0010;
+            if ((events & 0x0001U) != 0U) { rev |= 0x0001; }
+        }
+    } else {
+        if (p->readers == 0U) {
+            rev |= 0x0008;
+        } else if ((events & 0x0004U) != 0U && p->count < PIPE_CAPACITY) {
+            rev |= 0x0004;
+        }
+    }
+    spinlock_irq_restore(&p->lock, irq);
+    return rev;
+}
+
 static const struct vfs_ops pipe_ops = {
     .read = pipe_read,
     .write = pipe_write,
+    .poll = pipe_poll,
     .release = pipe_release
 };
 
