@@ -135,6 +135,28 @@ static bool reserve_higher_half_slot(uint64_t *pml4, uint64_t *base_out, uint64_
     return false;
 }
 
+#define IA32_PAT_MSR 0x277U
+
+static inline void write_msr(uint32_t msr, uint64_t val)
+{
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+
+static void vmm_enable_pat_wc(void)
+{
+    uint32_t eax = 1U, ebx = 0U, ecx = 0U, edx = 0U;
+    __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    if ((edx & (1U << 16)) == 0U) { return; } /* CPUID.01H:EDX.PAT[16] */
+
+    /* Remap PAT1 (PWT=1, PCD=0, PAT=0) from WT(0x04) to WC(0x01).
+     * PAT0 (WB) and PAT3 (UC, used by vmm_map_mmio PWT=1|PCD=1) remain untouched. */
+    uint64_t pat = read_msr(IA32_PAT_MSR);
+    pat = (pat & ~0x000000000000FF00ULL) | 0x0000000000000100ULL;
+    write_msr(IA32_PAT_MSR, pat);
+}
+
 bool vmm_init(uint64_t hhdm_offset)
 {
     vmm_ready = false;
@@ -162,6 +184,7 @@ bool vmm_init(uint64_t hhdm_offset)
         return false;
     }
 
+    vmm_enable_pat_wc();
     uint64_t efer = read_msr(IA32_EFER_MSR);
     if ((efer & IA32_EFER_NXE) != 0) {
         nx_mask = VMM_FLAG_NO_EXECUTE;

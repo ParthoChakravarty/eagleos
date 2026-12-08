@@ -144,8 +144,11 @@ struct compositor {
     struct dock_entry dock[MAX_DOCK_APPS];
     int dock_count;
 
-    bool dirty_valid;
-    int dx0, dy0, dx1, dy1;
+#define MAX_DIRTY_RECTS 8
+    struct { int x0, y0, x1, y1; } dirty_rects[MAX_DIRTY_RECTS];
+    int dirty_count;
+    int dx0, dy0, dx1, dy1; /* active rect during composite pass */
+    int last_dock_hover;
 
     time_t last_sec;
     bool running;
@@ -170,15 +173,30 @@ static void mark_dirty(int x, int y, int w, int h)
     if (y1 > (int)g_dm.fb_info.height) { y1 = (int)g_dm.fb_info.height; }
     if (x0 >= x1 || y0 >= y1) { return; }
 
-    if (!g_dm.dirty_valid) {
-        g_dm.dirty_valid = true;
-        g_dm.dx0 = x0; g_dm.dy0 = y0;
-        g_dm.dx1 = x1; g_dm.dy1 = y1;
+    /* Merge with an existing overlapping or near-adjacent (<= 16px) rect */
+    for (int i = 0; i < g_dm.dirty_count; i++) {
+        if (x0 <= g_dm.dirty_rects[i].x1 + 16 && x1 + 16 >= g_dm.dirty_rects[i].x0 &&
+            y0 <= g_dm.dirty_rects[i].y1 + 16 && y1 + 16 >= g_dm.dirty_rects[i].y0) {
+            if (x0 < g_dm.dirty_rects[i].x0) { g_dm.dirty_rects[i].x0 = x0; }
+            if (y0 < g_dm.dirty_rects[i].y0) { g_dm.dirty_rects[i].y0 = y0; }
+            if (x1 > g_dm.dirty_rects[i].x1) { g_dm.dirty_rects[i].x1 = x1; }
+            if (y1 > g_dm.dirty_rects[i].y1) { g_dm.dirty_rects[i].y1 = y1; }
+            return;
+        }
+    }
+
+    if (g_dm.dirty_count < MAX_DIRTY_RECTS) {
+        int idx = g_dm.dirty_count++;
+        g_dm.dirty_rects[idx].x0 = x0;
+        g_dm.dirty_rects[idx].y0 = y0;
+        g_dm.dirty_rects[idx].x1 = x1;
+        g_dm.dirty_rects[idx].y1 = y1;
     } else {
-        if (x0 < g_dm.dx0) { g_dm.dx0 = x0; }
-        if (y0 < g_dm.dy0) { g_dm.dy0 = y0; }
-        if (x1 > g_dm.dx1) { g_dm.dx1 = x1; }
-        if (y1 > g_dm.dy1) { g_dm.dy1 = y1; }
+        /* Fallback when list is full: expand rect 0 */
+        if (x0 < g_dm.dirty_rects[0].x0) { g_dm.dirty_rects[0].x0 = x0; }
+        if (y0 < g_dm.dirty_rects[0].y0) { g_dm.dirty_rects[0].y0 = y0; }
+        if (x1 > g_dm.dirty_rects[0].x1) { g_dm.dirty_rects[0].x1 = x1; }
+        if (y1 > g_dm.dirty_rects[0].y1) { g_dm.dirty_rects[0].y1 = y1; }
     }
 }
 
@@ -843,11 +861,11 @@ static void blit_window(int slot, bool is_focused)
 
     struct ui_surface *s = &g_dm.back_surf;
 
-    /* 3-layer soft macOS drop shadow */
-    int sa = is_focused ? 1 : 0;
-    ui_fill_rounded_rect_alpha(s, w->x - 4, w->y + 4, total_w + 8, total_h + 8, WIN_RADIUS + 4, 0x000000U, sa ? 34U : 20U);
-    ui_fill_rounded_rect_alpha(s, w->x - 2, w->y + 3, total_w + 4, total_h + 5, WIN_RADIUS + 2, 0x000000U, sa ? 52U : 30U);
-    ui_fill_rounded_rect_alpha(s, w->x,     w->y + 2, total_w,     total_h + 2, WIN_RADIUS,     0x000000U, sa ? 72U : 40U);
+    /* Perimeter-only drop shadow (avoids blending opaque window interior 3x) */
+    uint32_t sa = is_focused ? 75U : 42U;
+    ui_fill_rect_alpha(s, w->x + 6, w->y + total_h, total_w - 2, 6, 0x000000U, sa);
+    ui_fill_rect_alpha(s, w->x + total_w, w->y + 8, 6, total_h - 2, 0x000000U, sa);
+    ui_fill_rect_alpha(s, w->x - 3, w->y + 8, 3, total_h - 6, 0x000000U, sa / 2U);
 
     /* Rounded titlebar shell */
     uint32_t tb_bg = is_focused ? 0x1D2432U : 0x181E2AU;
@@ -891,8 +909,7 @@ static void draw_topbar(void)
     }
 
     struct ui_surface *s = &g_dm.back_surf;
-    ui_blur_rect(s, 0, 0, fb_w, TOPBAR_H, 5);
-    ui_fill_rect_alpha(s, 0, 0, fb_w, TOPBAR_H, 0x0D131FU, 168U);
+    ui_fill_rect_alpha(s, 0, 0, fb_w, TOPBAR_H, 0x0D131FU, 210U);
     ui_draw_hline_alpha(s, 0, TOPBAR_H - 1, fb_w, 0xFFFFFFU, 28U);
 
     int ty = (TOPBAR_H - ui_font_line_height(g_dm.ui_font)) / 2;
@@ -1040,8 +1057,7 @@ static void draw_dock(void)
 
     /* Frosted glass Dock pill */
     ui_fill_rounded_rect_alpha(s, dx + 2, dy + 4, dw, DOCK_H, 16, 0x000000U, 90U);
-    ui_blur_rect(s, dx, dy, dw, DOCK_H, 6);
-    ui_fill_rounded_rect_alpha(s, dx, dy, dw, DOCK_H, 16, 0x161D2CU, 152U);
+    ui_fill_rounded_rect_alpha(s, dx, dy, dw, DOCK_H, 16, 0x161D2CU, 196U);
     ui_draw_rounded_outline(s, dx, dy, dw, DOCK_H, 16, 0xFFFFFFU, 42U);
 
     int hovered_cx = -1;
@@ -1123,11 +1139,11 @@ static void draw_cursor(void)
     }
 }
 
-static void composite_dirty(void)
+static void composite_one_rect(int x0, int y0, int x1, int y1)
 {
-    if (!g_dm.dirty_valid) { return; }
+    if (x0 >= x1 || y0 >= y1) { return; }
+    g_dm.dx0 = x0; g_dm.dy0 = y0; g_dm.dx1 = x1; g_dm.dy1 = y1;
 
-    int x0 = g_dm.dx0, y0 = g_dm.dy0, x1 = g_dm.dx1, y1 = g_dm.dy1;
     int copy_w = x1 - x0;
     size_t row_bytes = (size_t)copy_w * sizeof(uint32_t);
     size_t stride = (size_t)g_dm.back_surf.stride_px;
@@ -1155,8 +1171,17 @@ static void composite_dirty(void)
         size_t off = (size_t)y * stride + (size_t)x0;
         memcpy(&g_dm.vram[off], &g_dm.back[off], row_bytes);
     }
+}
 
-    g_dm.dirty_valid = false;
+static void composite_dirty(void)
+{
+    int count = g_dm.dirty_count;
+    if (count <= 0) { return; }
+    g_dm.dirty_count = 0;
+    for (int i = 0; i < count; i++) {
+        composite_one_rect(g_dm.dirty_rects[i].x0, g_dm.dirty_rects[i].y0,
+                           g_dm.dirty_rects[i].x1, g_dm.dirty_rects[i].y1);
+    }
 }
 
 static bool handle_topbar_click(int mx, int my)
@@ -1272,8 +1297,17 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
     mark_dirty(old_mx, old_my, 12, 16);
     mark_dirty(g_dm.mx, g_dm.my, 12, 16);
 
-    int dock_top = (int)g_dm.fb_info.height - DOCK_H - DOCK_MARGIN_B;
-    if (old_my >= dock_top - 8 || g_dm.my >= dock_top - 8) { mark_dock_dirty(); }
+    int d_x, d_y, d_w, d_sw;
+    get_dock_geometry(&d_x, &d_y, &d_w, &d_sw);
+    int cur_dock_hover = -1;
+    if (g_dm.mx >= d_x + 12 && g_dm.mx < d_x + d_w - 12 &&
+        g_dm.my >= d_y && g_dm.my < d_y + DOCK_H && d_sw > 0) {
+        cur_dock_hover = (g_dm.mx - (d_x + 12)) / d_sw;
+    }
+    if (cur_dock_hover != g_dm.last_dock_hover) {
+        g_dm.last_dock_hover = cur_dock_hover;
+        mark_dock_dirty();
+    }
     if (g_dm.sys_menu_open && (old_mx < 200 || g_dm.mx < 200) && (old_my < 260 || g_dm.my < 260)) {
         mark_sysmenu_dirty();
     }
@@ -1297,6 +1331,7 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
     if (!left_down) {
         g_dm.drag_slot = -1;
         g_dm.resize_slot = -1;
+    g_dm.last_dock_hover = -1;
     }
 
     if (g_dm.resize_slot >= 0) {
@@ -1531,7 +1566,7 @@ int main(int argc, char **argv)
             mark_dirty((int)g_dm.fb_info.width - 140, 0, 140, TOPBAR_H);
         }
 
-        if (g_dm.dirty_valid) {
+        if (g_dm.dirty_count > 0) {
             composite_dirty();
         }
 

@@ -473,6 +473,7 @@ int main(int argc, char **argv)
     navigate_to(app, start_dir);
     render_files(&w, app, sans, mono);
 
+    int last_hover_zone = -1;
     struct eagle_wm_msg ev;
     for (;;) {
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
@@ -485,6 +486,26 @@ int main(int argc, char **argv)
             else if (ev.a == 1) { create_sample_note(app); }
             else if (ev.a == 2) { (void)mkdir(TRASH_DIR, 0755); navigate_to(app, TRASH_DIR); }
             else if (ev.a == 3) { break; }
+            render_files(&w, app, sans, mono);
+            continue;
+        }
+        if (ev.type == WM_MSG_MOUSE) {
+            int zone = -1;
+            if (w.input.my < 38) {
+                zone = 1000 + (w.input.mx / 48);
+            } else if (w.input.my >= w.surf.height - 42) {
+                zone = 2000 + (w.input.mx / 96);
+            } else if (w.input.mx >= w.surf.width - 26) {
+                zone = 3000;
+            } else if (w.input.my >= 70 && w.input.my < w.surf.height - 74) {
+                zone = (w.input.my - 74 + app->sb.scroll_y) / ROW_H;
+            }
+            bool need = (w.input.buttons != w.input.prev_buttons) ||
+                        (w.input.wheel_dz != 0) ||
+                        app->sb.dragging ||
+                        (zone != last_hover_zone);
+            last_hover_zone = zone;
+            if (!need) { continue; }
         }
         render_files(&w, app, sans, mono);
     }

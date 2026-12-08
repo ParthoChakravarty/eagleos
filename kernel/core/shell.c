@@ -31,7 +31,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.12.0"
+#define VERSION_STRING "0.12.1"
 
 static void write_u64(uint64_t value)
 {
@@ -595,7 +595,7 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
-    /* 10. v0.12.0 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    /* 10. v0.12.1 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
     bool abi_ok = false;
     {
         int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
@@ -620,8 +620,8 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.12.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
-                         : "  [FAIL] v0.12.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+    console_write(abi_ok ? "  [PASS] v0.12.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.12.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
     console_write("Self-test summary: ");
     console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
@@ -765,9 +765,32 @@ static void diag_i2c(void)
         console_write("  rdesc="); write_u64(st.report_desc_len);
         console_write("B  max_in="); write_u64(st.max_input_len);
         console_write("B\n  reports_rx="); write_u64(st.reports_rx);
-        console_write("  events_emitted="); write_u64(st.events_emitted);
-        console_write("  ps2_suppressed=");
+        console_write(" (ptp="); write_u64(st.ptp_reports);
+        console_write(" mouse="); write_u64(st.mouse_reports);
+        console_write(")  scroll="); write_u64(st.scroll_events);
+        console_write("  events="); write_u64(st.events_emitted);
+        console_write("  ps2_muted=");
         console_write(mouse_is_ps2_suppressed() ? "yes\n" : "no\n");
+        console_write("  regs: in=0x"); write_hex_pad(st.w_input_reg, 4);
+        console_write(" cmd=0x"); write_hex_pad(st.w_cmd_reg, 4);
+        console_write(" data=0x"); write_hex_pad(st.w_data_reg, 4);
+        console_write(" read_mode=");
+        console_write(st.use_input_reg_read ? "reg+rstart" : "bare");
+        console_putc('\n');
+        console_write("  xfer_errors="); write_u64(st.xfer_errors);
+        console_write(" last_err=-"); write_u64((uint64_t)(st.last_err < 0 ? -st.last_err : st.last_err));
+        console_write(" tx_abrt=0x"); write_hex_pad(st.last_tx_abrt, 8);
+        if (st.poller_stopped) { console_write(" [FALLBACK TO PS/2]"); }
+        console_putc('\n');
+        for (uint8_t r = 0U; r < st.ring_count && r < 4U; r++) {
+            console_write("  pkt["); write_u64(r); console_write("]:");
+            size_t show = (st.ring_lens[r] < 14U) ? st.ring_lens[r] : 14U;
+            for (size_t k = 0U; k < show; k++) {
+                console_putc(' ');
+                write_hex_pad(st.ring_pkts[r][k], 2);
+            }
+            console_putc('\n');
+        }
     } else {
         console_write("I2C-HID Touchpad: not detected (using PS/2 mouse)\n");
     }

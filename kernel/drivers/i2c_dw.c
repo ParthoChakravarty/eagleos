@@ -1,12 +1,14 @@
 /*
- * EagleOS v0.12.0 Intel LPSS + Synopsys DesignWare I2C Master Driver
+ * EagleOS v0.12.1 Intel LPSS + Synopsys DesignWare I2C Master Driver
+ * Interrupt-friendly atomic bus serialization (never holds cli during I2C waits)
+ * with hot IC_TAR/IC_ENABLE fast path for low-latency I2C-HID polling.
  */
 #include <eagleos/i2c.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
 #include <eagleos/pci.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
-#include <eagleos/spinlock.h>
 #include <eagleos/string.h>
 #include <eagleos/vmm.h>
 
@@ -57,7 +59,9 @@
 struct dw_i2c_bus {
     struct i2c_bus_info info;
     volatile uint8_t *mmio;
-    spinlock_t lock;
+    volatile uint32_t busy;
+    uint8_t active_addr;
+    bool enabled;
 };
 
 static struct dw_i2c_bus buses[I2C_MAX_BUSES];
@@ -98,6 +102,19 @@ static inline void dw_wr(volatile uint8_t *base, uint32_t reg, uint32_t val)
     *(volatile uint32_t *)(base + reg) = val;
 }
 
+static void bus_lock(struct dw_i2c_bus *b)
+{
+    while (__atomic_exchange_n(&b->busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        if (sched_is_initialized()) { sched_yield(); }
+        else { __asm__ volatile ("pause" ::: "memory"); }
+    }
+}
+
+static void bus_unlock(struct dw_i2c_bus *b)
+{
+    __atomic_store_n(&b->busy, 0U, __ATOMIC_RELEASE);
+}
+
 static void pci_wake_d0(const struct pci_device *dev)
 {
     uint16_t status = pci_read_config16(dev->bus, dev->slot, dev->func, 0x06U);
@@ -136,14 +153,18 @@ static bool is_intel_lpss_i2c(const struct pci_device *dev)
     return false;
 }
 
-static bool dw_set_enable(volatile uint8_t *mmio, bool enable)
+static bool dw_set_enable(struct dw_i2c_bus *b, bool enable)
 {
     uint32_t want = enable ? 1U : 0U;
-    dw_wr(mmio, DW_IC_ENABLE, want);
+    dw_wr(b->mmio, DW_IC_ENABLE, want);
     for (uint32_t tries = 0U; tries < 2000U; tries++) {
-        if ((dw_rd(mmio, DW_IC_ENABLE_STATUS) & 1U) == want) { return true; }
-        i2c_delay_us(5U);
+        if ((dw_rd(b->mmio, DW_IC_ENABLE_STATUS) & 1U) == want) {
+            b->enabled = enable;
+            return true;
+        }
+        i2c_delay_us(2U);
     }
+    b->enabled = (dw_rd(b->mmio, DW_IC_ENABLE_STATUS) & 1U) != 0U;
     return false;
 }
 
@@ -179,7 +200,11 @@ static bool dw_init_controller(struct dw_i2c_bus *b, const struct pci_device *pc
         return false;
     }
 
-    (void)dw_set_enable(mmio, false);
+    memset(b, 0, sizeof(*b));
+    b->mmio = mmio;
+    b->active_addr = 0xFFU;
+
+    (void)dw_set_enable(b, false);
     dw_wr(mmio, DW_IC_INTR_MASK, 0U);
     (void)dw_rd(mmio, DW_IC_CLR_INTR);
 
@@ -199,9 +224,6 @@ static bool dw_init_controller(struct dw_i2c_bus *b, const struct pci_device *pc
         dw_wr(mmio, DW_IC_SDA_HOLD, 28U);
     }
 
-    memset(b, 0, sizeof(*b));
-    spinlock_init(&b->lock);
-    b->mmio = mmio;
     b->info.active = true;
     b->info.bus_index = (uint8_t)bus_count;
     b->info.pci_bus = pci->bus;
@@ -247,12 +269,16 @@ bool i2c_get_bus_info(size_t index, struct i2c_bus_info *out)
 
 static bool dw_wait_idle(volatile uint8_t *mmio)
 {
-    for (uint32_t t = 0U; t < 5000U; t++) {
+    for (uint32_t t = 0U; t < 50000U; t++) {
         uint32_t st = dw_rd(mmio, DW_IC_STATUS);
         if ((st & DW_STAT_TFE) != 0U && (st & DW_STAT_MST_ACTIVITY) == 0U) {
             return true;
         }
-        i2c_delay_us(5U);
+        if ((dw_rd(mmio, DW_IC_RAW_INTR_STAT) & DW_INTR_TX_ABRT) != 0U) {
+            return false;
+        }
+        if (t > 200U && (t & 63U) == 0U) { i2c_delay_us(2U); }
+        else { __asm__ volatile ("pause" ::: "memory"); }
     }
     return false;
 }
@@ -270,20 +296,29 @@ int i2c_xfer(size_t bus_idx, uint8_t addr7,
 
     struct dw_i2c_bus *b = &buses[bus_idx];
     volatile uint8_t *mmio = b->mmio;
-    uint64_t irq = spinlock_irq_save(&b->lock);
+    bus_lock(b);
 
-    if (!dw_set_enable(mmio, false)) {
-        spinlock_irq_restore(&b->lock, irq);
-        return -EBUSY;
-    }
-
-    dw_wr(mmio, DW_IC_TAR, (uint32_t)(addr7 & 0x7FU));
-    (void)dw_rd(mmio, DW_IC_CLR_INTR);
-    (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
-
-    if (!dw_set_enable(mmio, true)) {
-        spinlock_irq_restore(&b->lock, irq);
-        return -EIO;
+    /* Fast path: keep controller enabled if target addr7 matches and bus is clean */
+    if (!b->enabled || b->active_addr != addr7) {
+        if (!dw_set_enable(b, false)) {
+            bus_unlock(b);
+            return -EBUSY;
+        }
+        dw_wr(mmio, DW_IC_TAR, (uint32_t)(addr7 & 0x7FU));
+        b->active_addr = addr7;
+        (void)dw_rd(mmio, DW_IC_CLR_INTR);
+        (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
+        if (!dw_set_enable(b, true)) {
+            bus_unlock(b);
+            return -EIO;
+        }
+    } else {
+        (void)dw_rd(mmio, DW_IC_CLR_INTR);
+        (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
+        /* Drain any stale RX FIFO bytes before starting new transfer */
+        for (uint32_t drain = 0U; drain < 32U && (dw_rd(mmio, DW_IC_STATUS) & DW_STAT_RFNE) != 0U; drain++) {
+            (void)dw_rd(mmio, DW_IC_DATA_CMD);
+        }
     }
 
     for (size_t i = 0U; i < write_len; i++) {
@@ -292,21 +327,20 @@ int i2c_xfer(size_t bus_idx, uint8_t addr7,
             if ((dw_rd(mmio, DW_IC_RAW_INTR_STAT) & DW_INTR_TX_ABRT) != 0U) {
                 b->info.tx_abrt_last = dw_rd(mmio, DW_IC_TX_ABRT_SOURCE);
                 (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
-                (void)dw_set_enable(mmio, false);
-                spinlock_irq_restore(&b->lock, irq);
+                (void)dw_set_enable(b, false);
+                bus_unlock(b);
                 return -EIO;
             }
-            if (++wait > 4000U) {
-                (void)dw_set_enable(mmio, false);
-                spinlock_irq_restore(&b->lock, irq);
+            if (++wait > 50000U) {
+                (void)dw_set_enable(b, false);
+                bus_unlock(b);
                 return -ETIMEDOUT;
             }
-            i2c_delay_us(5U);
+            if ((wait & 63U) == 0U) { i2c_delay_us(2U); }
+            else { __asm__ volatile ("pause" ::: "memory"); }
         }
         uint32_t cmd = (uint32_t)write_buf[i];
-        if (read_len == 0U && i + 1U == write_len) {
-            cmd |= DW_CMD_STOP;
-        }
+        if (read_len == 0U && i + 1U == write_len) { cmd |= DW_CMD_STOP; }
         dw_wr(mmio, DW_IC_DATA_CMD, cmd);
     }
 
@@ -318,8 +352,8 @@ int i2c_xfer(size_t bus_idx, uint8_t addr7,
         if ((dw_rd(mmio, DW_IC_RAW_INTR_STAT) & DW_INTR_TX_ABRT) != 0U) {
             b->info.tx_abrt_last = dw_rd(mmio, DW_IC_TX_ABRT_SOURCE);
             (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
-            (void)dw_set_enable(mmio, false);
-            spinlock_irq_restore(&b->lock, irq);
+            (void)dw_set_enable(b, false);
+            bus_unlock(b);
             return -EIO;
         }
 
@@ -341,12 +375,13 @@ int i2c_xfer(size_t bus_idx, uint8_t addr7,
         }
 
         if (!progress) {
-            if (++stalls > 10000U) {
-                (void)dw_set_enable(mmio, false);
-                spinlock_irq_restore(&b->lock, irq);
+            if (++stalls > 100000U) {
+                (void)dw_set_enable(b, false);
+                bus_unlock(b);
                 return -ETIMEDOUT;
             }
-            i2c_delay_us(5U);
+            if ((stalls & 63U) == 0U) { i2c_delay_us(2U); }
+            else { __asm__ volatile ("pause" ::: "memory"); }
         } else {
             stalls = 0U;
         }
@@ -356,13 +391,13 @@ int i2c_xfer(size_t bus_idx, uint8_t addr7,
     if ((dw_rd(mmio, DW_IC_RAW_INTR_STAT) & DW_INTR_TX_ABRT) != 0U) {
         b->info.tx_abrt_last = dw_rd(mmio, DW_IC_TX_ABRT_SOURCE);
         (void)dw_rd(mmio, DW_IC_CLR_TX_ABRT);
-        (void)dw_set_enable(mmio, false);
-        spinlock_irq_restore(&b->lock, irq);
+        (void)dw_set_enable(b, false);
+        bus_unlock(b);
         return -EIO;
     }
 
-    (void)dw_set_enable(mmio, false);
-    spinlock_irq_restore(&b->lock, irq);
+    if (!idle_ok) { (void)dw_set_enable(b, false); }
+    bus_unlock(b);
     return idle_ok ? 0 : -ETIMEDOUT;
 }
 

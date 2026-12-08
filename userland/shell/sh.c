@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "mount", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "mount", "alloc",
     "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };

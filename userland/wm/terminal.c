@@ -506,10 +506,16 @@ int main(void)
                         running = false;
                     }
                 } else if (ev.type == WM_MSG_MOUSE) {
+                    bool need_redraw = false;
                     if (w.input.wheel_dz != 0) {
                         term->scroll_back += (int)w.input.wheel_dz * 3;
+                        need_redraw = true;
                     }
-                    dirty = true;
+                    if (w.input.buttons != w.input.prev_buttons || term->sb_dragging ||
+                        w.input.mx >= w.surf.width - 18) {
+                        need_redraw = true;
+                    }
+                    if (need_redraw) { dirty = true; }
                 } else if (ev.type == WM_MSG_KEY && w.input.key_pressed) {
                     uint16_t sc = w.input.key_scancode;
                     uint32_t cp = w.input.key_cp;

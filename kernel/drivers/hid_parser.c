@@ -234,7 +234,9 @@ bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_tou
                                     set_bf(&sl->y, b_off, b_sz, g.logical_min, g.logical_max);
                                 }
                             } else {
-                                if (up == 0x0DU && ui == 0x54U) {
+                                if (up == 0x0DU && ui == 0x56U) {
+                                    set_bf(&out->scan_time, b_off, b_sz, g.logical_min, g.logical_max);
+                                } else if (up == 0x0DU && ui == 0x54U) {
                                     set_bf(&out->contact_count, b_off, b_sz, g.logical_min, g.logical_max);
                                 } else if (up == 0x09U && ui >= 1U && ui <= 3U) {
                                     set_bf(&ptp_raw_btn[ui], b_off, b_sz, g.logical_min, g.logical_max);

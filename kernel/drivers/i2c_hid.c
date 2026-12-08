@@ -1,5 +1,8 @@
 /*
- * EagleOS v0.12.0 I2C-HID v1.0 Transport Driver
+ * EagleOS v0.12.1 I2C-HID v1.0 Transport Driver
+ * Proper reset-sentinel wait, verified PTP mode switching (with automatic
+ * re-assertion if Mouse Mode 0x01 arrives), stale-packet deduplication,
+ * and rich live telemetry for the `i2c` diagnostic command.
  */
 #include <eagleos/i2c_hid.h>
 #include <eagleos/acpi.h>
@@ -68,7 +71,7 @@ static void hid_log_hex16(uint16_t v)
 static void hid_delay_ms(uint32_t ms)
 {
     for (uint32_t m = 0U; m < ms; m++) {
-        for (uint32_t u = 0U; u < 1000U; u++) {
+        for (uint32_t u = 0U; u < 1200U; u++) {
             uint8_t dummy;
             __asm__ volatile ("inb $0x80, %0" : "=a"(dummy) : : "memory");
         }
@@ -140,9 +143,21 @@ static bool i2c_hid_set_feature_byte(size_t bus_idx, uint8_t addr7, uint8_t repo
     return i2c_xfer(bus_idx, addr7, frame, sizeof(frame), NULL, 0U) == 0;
 }
 
+static bool i2c_hid_enable_ptp_mode(size_t bus_idx, uint8_t addr7)
+{
+    if (!hid_layout.has_ptp || !hid_layout.has_input_mode) { return false; }
+    bool ok = i2c_hid_set_feature_byte(bus_idx, addr7, hid_layout.input_mode_report_id, 0x03U);
+    if (ok && hid_layout.has_selective_rep) {
+        hid_delay_ms(2U);
+        (void)i2c_hid_set_feature_byte(bus_idx, addr7, hid_layout.selective_rep_report_id, 0x03U);
+    }
+    return ok;
+}
+
 static void on_touchpad_emit(int16_t dx, int16_t dy, int8_t dz, uint8_t buttons)
 {
     hid_status.events_emitted++;
+    if (dz != 0) { hid_status.scroll_events++; }
     mouse_push_event(dx, dy, dz, buttons);
 }
 
@@ -201,13 +216,20 @@ bool i2c_hid_init(bool verbose)
     hid_log(" reg="); hid_log_hex16(found_reg);
     hid_log("\n");
 
+    /* Power ON + RESET, then poll up to 120 ms until reset sentinel 0x0000 is drained */
     (void)i2c_hid_send_cmd(found_bus, found_addr, 0x00U, I2C_HID_OPCODE_SET_PWR);
-    hid_delay_ms(5U);
+    hid_delay_ms(10U);
     (void)i2c_hid_send_cmd(found_bus, found_addr, 0x00U, I2C_HID_OPCODE_RESET);
-    hid_delay_ms(30U);
+    hid_delay_ms(60U);
 
-    uint8_t sentinel[2] = { 0U, 0U };
-    (void)i2c_xfer(found_bus, found_addr, NULL, 0U, sentinel, 2U);
+    for (int tries = 0; tries < 10; tries++) {
+        uint8_t sentinel[2] = { 0xFFU, 0xFFU };
+        if (i2c_xfer(found_bus, found_addr, NULL, 0U, sentinel, 2U) == 0 &&
+            sentinel[0] == 0x00U && sentinel[1] == 0x00U) {
+            break;
+        }
+        hid_delay_ms(10U);
+    }
 
     uint16_t rlen = hid_desc.wReportDescLength;
     uint8_t *rdesc = (uint8_t *)kmalloc(rlen);
@@ -230,17 +252,8 @@ bool i2c_hid_init(bool verbose)
         return false;
     }
 
-    bool ptp_ok = false;
-    if (hid_layout.has_ptp && hid_layout.has_input_mode) {
-        if (i2c_hid_set_feature_byte(found_bus, found_addr, hid_layout.input_mode_report_id, 0x03U)) {
-            ptp_ok = true;
-            if (hid_layout.has_selective_rep) {
-                (void)i2c_hid_set_feature_byte(found_bus, found_addr,
-                                               hid_layout.selective_rep_report_id, 0x03U);
-            }
-            hid_delay_ms(5U);
-        }
-    }
+    bool ptp_ok = i2c_hid_enable_ptp_mode(found_bus, found_addr);
+    hid_delay_ms(10U);
 
     touchpad_init(&hid_layout, on_touchpad_emit);
 
@@ -252,11 +265,48 @@ bool i2c_hid_init(bool verbose)
     hid_status.product_id = hid_desc.wProductID;
     hid_status.report_desc_len = rlen;
     hid_status.max_input_len = hid_desc.wMaxInputLength;
+    hid_status.w_input_reg = hid_desc.wInputRegister;
+    hid_status.w_cmd_reg = hid_desc.wCommandRegister;
+    hid_status.w_data_reg = hid_desc.wDataRegister;
     hid_status.ptp_mode_active = ptp_ok;
 
     hid_log(ptp_ok ? "  [i2c-hid] Precision Touchpad multi-touch mode ENABLED.\n"
                    : "  [i2c-hid] Mouse compatibility mode enabled.\n");
     return true;
+}
+
+static int i2c_hid_read_input_raw(uint8_t *buf, size_t read_len)
+{
+    int rc;
+    if (hid_status.use_input_reg_read) {
+        uint8_t ireg[2] = {
+            (uint8_t)(hid_desc.wInputRegister & 0xFFU),
+            (uint8_t)((hid_desc.wInputRegister >> 8) & 0xFFU)
+        };
+        rc = i2c_xfer(hid_status.bus_idx, hid_status.addr7, ireg, 2U, buf, read_len);
+    } else {
+        rc = i2c_xfer(hid_status.bus_idx, hid_status.addr7, NULL, 0U, buf, read_len);
+        if (rc != 0 && hid_status.reports_rx == 0ULL) {
+            uint8_t ireg[2] = {
+                (uint8_t)(hid_desc.wInputRegister & 0xFFU),
+                (uint8_t)((hid_desc.wInputRegister >> 8) & 0xFFU)
+            };
+            int rc2 = i2c_xfer(hid_status.bus_idx, hid_status.addr7, ireg, 2U, buf, read_len);
+            if (rc2 == 0) {
+                hid_status.use_input_reg_read = true;
+                return 0;
+            }
+            rc = rc2;
+        }
+    }
+    if (rc != 0) {
+        hid_status.last_err = (int32_t)rc;
+        struct i2c_bus_info bi;
+        if (i2c_get_bus_info(hid_status.bus_idx, &bi)) {
+            hid_status.last_tx_abrt = bi.tx_abrt_last;
+        }
+    }
+    return rc;
 }
 
 static void i2c_hid_poll_loop(void *arg)
@@ -267,29 +317,69 @@ static void i2c_hid_poll_loop(void *arg)
     if (read_len > 64U) { read_len = 64U; }
 
     uint8_t buf[64];
+    uint8_t prev_buf[64];
+    size_t prev_len = 0U;
     bool ps2_muted = false;
+    uint32_t reassert_budget = 5U;
+    uint32_t consec_errs = 0U;
 
     for (;;) {
-        for (int burst = 0; burst < 8; burst++) {
+        for (int burst = 0; burst < 6; burst++) {
             memset(buf, 0, read_len);
-            if (i2c_xfer(hid_status.bus_idx, hid_status.addr7, NULL, 0U, buf, read_len) != 0) {
+            if (i2c_hid_read_input_raw(buf, read_len) != 0) {
+                hid_status.xfer_errors++;
+                consec_errs++;
                 break;
             }
+            consec_errs = 0U;
+
             uint16_t pkt_len = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-            if (pkt_len == 0U || pkt_len == 0xFFFFU || pkt_len < 3U || pkt_len > read_len) {
+            if (pkt_len == 0U || pkt_len == 0xFFFFU || pkt_len < 3U || pkt_len > hid_desc.wMaxInputLength) {
                 break;
+            }
+            size_t avail = (pkt_len <= read_len) ? (size_t)pkt_len : read_len;
+            if (avail == prev_len && memcmp(buf, prev_buf, avail) == 0) { break; }
+            memcpy(prev_buf, buf, avail);
+            prev_len = avail;
+
+            uint8_t rid = buf[2];
+            hid_status.reports_rx++;
+            hid_status.last_rid = rid;
+            hid_status.last_pkt_len = (uint8_t)avail;
+            size_t copy_diag = (avail < sizeof(hid_status.last_pkt)) ? avail : sizeof(hid_status.last_pkt);
+            memcpy(hid_status.last_pkt, buf, copy_diag);
+            uint8_t rslot = (uint8_t)(hid_status.reports_rx & 3U);
+            memcpy(hid_status.ring_pkts[rslot], buf, copy_diag);
+            hid_status.ring_lens[rslot] = (uint8_t)copy_diag;
+            if (hid_status.ring_count < 4U) { hid_status.ring_count++; }
+
+            if (hid_layout.has_ptp && rid == hid_layout.ptp_report_id) {
+                hid_status.ptp_reports++;
+            } else if (hid_layout.has_mouse && rid == hid_layout.mouse_report_id) {
+                hid_status.mouse_reports++;
+                if (hid_layout.has_ptp && reassert_budget > 0U) {
+                    reassert_budget--;
+                    (void)i2c_hid_enable_ptp_mode(hid_status.bus_idx, hid_status.addr7);
+                }
             }
 
-            hid_status.reports_rx++;
             if (!ps2_muted) {
                 mouse_set_ps2_suppressed(true);
                 ps2_muted = true;
             }
-
             uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
-            touchpad_process_report(buf + 2U, (size_t)(pkt_len - 2U), now_ms);
+            touchpad_process_report(buf + 2U, avail - 2U, now_ms);
         }
 
+        if (hid_status.reports_rx == 0ULL && consec_errs >= 150U) {
+            if (hid_layout.has_input_mode) {
+                (void)i2c_hid_set_feature_byte(hid_status.bus_idx, hid_status.addr7,
+                                               hid_layout.input_mode_report_id, 0x00U);
+            }
+            mouse_set_ps2_suppressed(false);
+            hid_status.poller_stopped = true;
+            kthread_exit();
+        }
         sched_sleep_ms(10ULL);
     }
 }

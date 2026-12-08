@@ -307,7 +307,7 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.12.0 compositor & native desktop apps against -leagleui..."
+    echo "Compiling EagleOS v0.12.1 compositor & native desktop apps against -leagleui..."
     for wm_app in eagledm terminal files sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
@@ -325,7 +325,7 @@ build_mlibc_and_verify() {
 format = "eagleos-pkg-v1"
 [package]
 name = "terminal"
-version = "0.12.0"
+version = "0.12.1"
 type = "app"
 bundle = "Terminal.app"
 description = "EagleOS native GUI Terminal emulator"
@@ -339,7 +339,7 @@ EOF
 format = "eagleos-pkg-v1"
 [package]
 name = "files"
-version = "0.12.0"
+version = "0.12.1"
 type = "app"
 bundle = "Files.app"
 description = "EagleOS native GUI File Manager"
