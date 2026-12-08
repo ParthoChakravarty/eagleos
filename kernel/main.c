@@ -20,6 +20,7 @@
 #include <eagleos/mouse.h>
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
+#include <eagleos/usb.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
 #include <eagleos/pci.h>
@@ -41,7 +42,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.12.3"
+#define EAGLEOS_VERSION "0.13.0-13.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -87,6 +88,7 @@ extern void fpu_enable_hw(void);
 static bool boot_verbose = false;
 static bool boot_disable_e1000e = false;
 static bool boot_disable_i2chid = false;
+static bool boot_disable_xhci = false;
 
 static bool cmdline_has_token(const char *cmd, const char *tok)
 {
@@ -166,6 +168,7 @@ void kmain(void)
         boot_verbose = cmdline_has_token(cl, "-v") || cmdline_has_token(cl, "verbose");
         boot_disable_e1000e = cmdline_has_token(cl, "noe1000e");
         boot_disable_i2chid = cmdline_has_token(cl, "noi2chid");
+        boot_disable_xhci = cmdline_has_token(cl, "noxhci");
     }
     if (boot_verbose) {
         boot_log("[OK] Verbose boot enabled (-v).\n");
@@ -339,6 +342,15 @@ void kmain(void)
             boot_log(i2c_hid_ready
                          ? "[OK] I2C-HID Precision Touchpad online (native 2-finger scroll).\n"
                          : "[INFO] Intel LPSS I2C online; no I2C-HID touchpad detected.\n");
+        }
+    }
+
+    if (boot_disable_xhci) {
+        boot_log("[INFO] USB xHCI probe skipped (noxhci).\n");
+    } else if (memory_ready && heap_ready) {
+        boot_log("[..] Probing USB 3.0 xHCI host controller...\n");
+        if (xhci_init(boot_verbose)) {
+            boot_log("[OK] USB xHCI controller online (run 'usb' to inspect devices).\n");
         }
     }
 

@@ -42,6 +42,7 @@ SOURCES := \
     kernel/drivers/touchpad.c \
     kernel/drivers/virtio_blk.c \
     kernel/drivers/virtio_net.c \
+    kernel/drivers/xhci.c \
     kernel/core/console.c \
     kernel/core/elf.c \
     kernel/core/exception.c \
@@ -170,8 +171,9 @@ QEMU_DISK_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=ra
 QEMU_AHCI_ARGS  := -drive if=none,id=disk0,file=$(abspath $(DISK_IMG)),format=raw -device ide-hd,drive=disk0,bus=ide.1
 QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off
 QEMU_E1000E_ARGS := -netdev user,id=net0 -device e1000e,netdev=net0
+QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0
 
-.PHONY: all kernel userland initramfs disk image iso repo run run-ahci run-e1000e run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso repo run run-ahci run-e1000e run-xhci run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -188,6 +190,7 @@ help:
 	@echo "  run       Boot UEFI image in QEMU (VirtIO-blk persistent ext2 disk)"
 	@echo "  run-ahci  Boot UEFI image in QEMU with SATA AHCI ICH9 (8086:2922) ext2 disk"
 	@echo "  run-e1000e Boot UEFI image in QEMU with SATA AHCI + Intel e1000e (8086:10D3) NIC"
+	@echo "  run-xhci   Boot UEFI image in QEMU with xHCI + USB Keyboard, Mouse, & Mass Storage"
 
 font:
 	$(PYTHON3) scripts/gen_font.py "$(FONT_TTF)" kernel/drivers/console_font.h
@@ -258,7 +261,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.12.3!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.13.0-13.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -317,6 +320,15 @@ run-e1000e: image $(DISK_IMG)
 	    $(QEMU_VIDEO_ARGS) \
 	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
 	    $(QEMU_AHCI_ARGS) $(QEMU_E1000E_ARGS) \
+	    -serial stdio -monitor vc
+
+run-xhci: image $(DISK_IMG)
+	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
+	@if [ ! -f "$(BUILD)/usb_test.img" ]; then truncate -s 16M "$(BUILD)/usb_test.img"; fi
+	$(QEMU) -machine q35 -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
+	    $(QEMU_VIDEO_ARGS) \
+	    -drive format=raw,file=fat:rw:$(abspath $(ESP)) \
+	    $(QEMU_AHCI_ARGS) $(QEMU_E1000E_ARGS) $(QEMU_XHCI_ARGS) \
 	    -serial stdio -monitor vc
 
 run-iso: iso $(DISK_IMG)

@@ -6,6 +6,7 @@
 #include <eagleos/pci.h>
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
+#include <eagleos/usb.h>
 #include <eagleos/mouse.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
@@ -31,7 +32,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.12.3"
+#define VERSION_STRING "0.13.0-13.1"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -816,6 +817,72 @@ static void diag_i2c(void)
     }
 }
 
+
+static void diag_usb(void)
+{
+    struct xhci_controller_info ci;
+    if (!xhci_get_controller_info(&ci)) {
+        out_write("USB xHCI controller: not detected (or disabled via noxhci)\n");
+        return;
+    }
+
+    out_write("USB xHCI Controller: PCI ");
+    write_hex_pad(ci.pci_bus, 2); out_putc(':');
+    write_hex_pad(ci.pci_slot, 2); out_putc('.');
+    write_u64(ci.pci_func);
+    out_write("  ");
+    write_hex_pad(ci.vendor_id, 4); out_putc(':');
+    write_hex_pad(ci.device_id, 4);
+    out_write("  BAR0=0x"); write_hex_pad(ci.bar0_phys, 8);
+    out_write("  xHCI v");
+    write_hex_pad(ci.hci_version >> 8, 1); out_putc('.');
+    write_hex_pad(ci.hci_version & 0xFFU, 2);
+    out_putc('\n');
+
+    out_write("  ports="); write_u64(ci.max_ports);
+    out_write(" (USB2="); write_u64(ci.usb2_ports);
+    out_write(" USB3="); write_u64(ci.usb3_ports);
+    out_write(")  ctx="); write_u64(ci.context_size);
+    out_write("B  scratch="); write_u64(ci.scratchpad_count);
+    out_write("  handoff="); out_write(ci.bios_handoff_done ? "yes" : "n/a");
+    out_write("  cmds="); write_u64(ci.cmd_completed);
+    out_write("  xfers="); write_u64(ci.xfer_completed);
+    out_putc('\n');
+
+    size_t ndev = xhci_device_count();
+    out_write("Enumerated USB devices: ");
+    write_u64(ndev);
+    out_putc('\n');
+
+    for (size_t i = 0U; i < ndev; i++) {
+        struct usb_device_info d;
+        if (!xhci_get_device(i, &d)) { continue; }
+        out_write("  Port "); write_u64(d.port_id);
+        out_write(" [Slot "); write_u64(d.slot_id);
+        out_write("] "); out_write(usb_speed_name(d.speed));
+        out_write("  ");
+        write_hex_pad(d.vendor_id, 4); out_putc(':');
+        write_hex_pad(d.product_id, 4);
+        if (d.manufacturer[0] != '\0' || d.product[0] != '\0') {
+            out_write("  ");
+            if (d.manufacturer[0] != '\0') { out_write(d.manufacturer); out_putc(' '); }
+            if (d.product[0] != '\0') { out_write(d.product); }
+        }
+        out_putc('\n');
+
+        for (uint8_t k = 0U; k < d.iface_count; k++) {
+            const struct usb_interface_info *ifc = &d.ifaces[k];
+            out_write("    If "); write_u64(ifc->iface_num);
+            out_write(": class=0x"); write_hex_pad(ifc->class_code, 2);
+            out_write("/0x"); write_hex_pad(ifc->subclass, 2);
+            out_write("/0x"); write_hex_pad(ifc->protocol, 2);
+            out_write(" ("); out_write(usb_class_name(ifc->class_code));
+            out_write(") eps="); write_u64(ifc->num_endpoints);
+            out_putc('\n');
+        }
+    }
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -834,6 +901,7 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_MOUNTS:   diag_mounts(); return 0;
         case SYSCTL_NETINFO:  diag_net(); return 0;
         case SYSCTL_I2CINFO:  diag_i2c(); return 0;
+        case SYSCTL_USBINFO:  diag_usb(); return 0;
         default:              return -EINVAL;
     }
 }

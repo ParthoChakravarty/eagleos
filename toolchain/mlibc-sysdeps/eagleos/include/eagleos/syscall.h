@@ -99,6 +99,7 @@
 #define SYSCTL_NETINFO  13U
 #define SYSCTL_POWEROFF 14U
 #define SYSCTL_I2CINFO  15U
+#define SYSCTL_USBINFO  16U
 
 /* Standard POSIX signals */
 #define SIGHUP   1

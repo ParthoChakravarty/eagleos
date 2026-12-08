@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.12.3 (Desktop Ergonomics & Intellihide Dock)
+# Build and validation status — EagleOS v0.13.0-13.1 (Phase 13.1: USB xHCI Core & Enumeration)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 57 objects, 0 unresolved, 0 SSE/x87). Includes `sysctl` `fd 1` stdout routing for Ring 3 processes and refined velocity-accelerated I2C-HID touchpad gestures.
-- **Unit Tests:** Verified `hid_parser.c` + `touchpad.c` + `libeagleui.so` against the exact 339-byte `DELL081A:00` descriptor (tap-no-drift, double-tap-and-drag, velocity acceleration, 2-finger scroll, and `ui_win_poll()` button-edge preservation).
-- **Desktop & Native Apps:** `eagledm` (fixed traffic lights, 8-way resize + resize cursors, Ubuntu-style Intellihide Dock), `Files.app` (real RAMFS & ext2 Trash + Restore + `/Applications` fallback), `Terminal.app`, `SysMon.app`, `FontView.app`, and `libeagleui.so` all compiled cleanly with `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 58 objects, 0 unresolved, 0 SSE/x87). Includes PCI `0C:03:30` xHCI driver (`CSZ` 32B/64B dynamic contexts, `USBLEGSUP` handoff, scratchpad buffers, USB 2.0/3.0 enumeration, and `xhci_control_xfer()`).
+- **Unit Tests:** Verified `usb_parse_config_descriptor()` against multi-interface USB HID (Keyboard + Mouse) and USB Mass Storage (Bulk-Only Transport) descriptors, plus the 6-case `DELL081A:00` touchpad test.
+- **Userland & Desktop:** `libeagle.a`, all 17 native binaries (including `usb`/`lsusb` in `sh`), `/lib/libeagleui.so`, and all 7 dynamically linked GUI apps compiled cleanly with `-Werror`.

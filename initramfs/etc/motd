@@ -1,3 +1,3 @@
-Welcome to EagleOS v0.12.3!
-Interrupt-driven I2C-HID touchpad (accel + tap-drag), Intellihide Dock, 8-way resize, /Applications, & sysctl stdout!
-Try: i2c, mem, ps, abitest, eagledm --demo, shutdown!
+Welcome to EagleOS v0.13.0-13.1!
+USB 3.0 xHCI host controller & enumeration, IOAPIC I2C-HID touchpad, Intellihide Dock, & macOS-style eagledm!
+Try: usb, i2c, mem, abitest, eagledm --demo, shutdown!

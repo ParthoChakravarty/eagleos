@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "mount", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "mount", "alloc",
     "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };
@@ -573,6 +573,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "cpu") == 0)      { (void)sys_sysctl(SYSCTL_CPUINFO); return 0; }
     if (strcmp(cmd, "pci") == 0 || strcmp(cmd, "lspci") == 0) { (void)sys_sysctl(SYSCTL_PCIINFO); return 0; }
     if (strcmp(cmd, "i2c") == 0)      { (void)sys_sysctl(SYSCTL_I2CINFO); return 0; }
+    if (strcmp(cmd, "usb") == 0 || strcmp(cmd, "lsusb") == 0) { (void)sys_sysctl(SYSCTL_USBINFO); return 0; }
     if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
     if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
