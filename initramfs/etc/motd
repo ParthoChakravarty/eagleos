@@ -1,2 +1,2 @@
-Welcome to EagleOS v0.19.0 (Full Parallel SMP Multi-Core Scheduler & Lock-Audited Kernel)!
-Try: cpu, ps, apic, cat /proc/stat, abitest, play --chime, eagledm --demo, shutdown!
+Welcome to EagleOS v0.20.0-20.1 (Phase 20.1: Zero-Flicker Triple-Buffered SMP Compositor & IPI Balancing)!
+Try: cpu, ps, cat /proc/stat, abitest, play --chime, eagledm --demo, shutdown!

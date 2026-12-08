@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.19.0 Files.app (/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.20.0-20.1 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
  *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
  *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
@@ -500,7 +500,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.19.0 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.20.0-20.1 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");

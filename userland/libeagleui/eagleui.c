@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -855,31 +856,73 @@ static bool recv_all(int fd, void *buf, size_t len)
     return true;
 }
 
-static bool remap_window_shm(struct ui_window *w, int new_w, int new_h, const char *new_path)
+static uint32_t *shm_ring_buf_ptr(const struct ui_window *w, uint32_t idx)
+{
+    return (uint32_t *)((uint8_t *)w->shm_base + WM_SHM_HDR_BYTES +
+                        (size_t)idx * w->frame_stride_bytes);
+}
+
+static bool remap_window_shm(struct ui_window *w, int new_w, int new_h,
+                             uint32_t wm_flags, const char *new_path)
 {
     if (!w || new_w <= 0 || new_h <= 0 || !new_path || new_path[0] == '\0') { return false; }
     int sfd = open(new_path, O_RDWR);
     if (sfd < 0) { return false; }
 
-    size_t sz = (size_t)new_w * (size_t)new_h * sizeof(uint32_t);
-    size_t aligned = (sz + 4095U) & ~4095U;
-    void *mem = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    size_t frame_bytes = (size_t)new_w * (size_t)new_h * sizeof(uint32_t);
+    size_t frame_stride = (frame_bytes + 4095U) & ~4095U;
+    bool use_ring = (wm_flags & WM_FLAG_SHM_RING) != 0U;
+
+    size_t map_size = frame_stride;
+    if (use_ring) {
+        struct stat st;
+        if (fstat(sfd, &st) == 0 && (size_t)st.st_size >= WM_SHM_HDR_BYTES + frame_stride * 2U) {
+            map_size = ((size_t)st.st_size + 4095U) & ~4095U;
+        } else {
+            map_size = WM_SHM_HDR_BYTES + frame_stride * 3U;
+        }
+    }
+
+    void *mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     if (mem == MAP_FAILED || mem == NULL) {
         close(sfd);
         return false;
     }
 
-    if (w->surf.pixels != NULL && w->shm_size > 0U) {
-        munmap(w->surf.pixels, w->shm_size);
+    uint32_t num_bufs = 1U;
+    uint32_t back_buf = 0U;
+    uint32_t *initial_px = (uint32_t *)mem;
+    if (use_ring) {
+        struct eagle_wm_shm_hdr *hdr = (struct eagle_wm_shm_hdr *)mem;
+        if (hdr->magic == EAGLE_SHM_MAGIC && hdr->num_bufs >= 2U && hdr->num_bufs <= 3U &&
+            hdr->frame_stride_bytes >= frame_stride &&
+            WM_SHM_HDR_BYTES + (size_t)hdr->num_bufs * (size_t)hdr->frame_stride_bytes <= map_size) {
+            num_bufs = hdr->num_bufs;
+            frame_stride = (size_t)hdr->frame_stride_bytes;
+            back_buf = 1U % num_bufs;
+            initial_px = (uint32_t *)((uint8_t *)mem + WM_SHM_HDR_BYTES +
+                                      (size_t)back_buf * frame_stride);
+        } else {
+            use_ring = false;
+        }
+    }
+
+    if (w->shm_base != NULL && w->shm_size > 0U) {
+        munmap(w->shm_base, w->shm_size);
     }
     if (w->shm_fd >= 0) {
         close(w->shm_fd);
     }
 
     w->shm_fd = sfd;
-    w->shm_size = aligned;
+    w->shm_base = mem;
+    w->shm_size = map_size;
+    w->frame_stride_bytes = frame_stride;
+    w->num_bufs = num_bufs;
+    w->back_buf = back_buf;
+    w->use_shm_ring = use_ring;
     snprintf(w->shm_path, sizeof(w->shm_path), "%.95s", new_path);
-    ui_surface_init_rgb(&w->surf, (uint32_t *)mem, new_w, new_h, new_w);
+    ui_surface_init_rgb(&w->surf, initial_px, new_w, new_h, new_w);
     return true;
 }
 
@@ -917,7 +960,7 @@ bool ui_win_create(struct ui_window *w, const char *title, int width, int height
     struct eagle_wm_msg rep;
     if (!recv_all(fd, &rep, sizeof(rep)) ||
         rep.magic != EAGLE_WM_MAGIC || rep.type != WM_MSG_CREATED ||
-        !remap_window_shm(w, rep.a, rep.b, rep.text)) {
+        !remap_window_shm(w, rep.a, rep.b, rep.flags, rep.text)) {
         close(fd);
         return false;
     }
@@ -989,12 +1032,46 @@ bool ui_win_damage_all(struct ui_window *w)
 void ui_win_begin_frame(struct ui_window *w)
 {
     if (!w) { return; }
+    if (w->use_shm_ring && w->shm_base != NULL && w->num_bufs >= 2U) {
+        struct eagle_wm_shm_hdr *hdr = (struct eagle_wm_shm_hdr *)w->shm_base;
+        uint32_t chosen = w->back_buf % w->num_bufs;
+
+        if (w->num_bufs >= 3U) {
+            /* Wait-free triple-buffer selection: guaranteed free slot != latest_buf && != comp_buf */
+            uint32_t latest = __atomic_load_n(&hdr->latest_buf, __ATOMIC_SEQ_CST);
+            int32_t  comp   = __atomic_load_n(&hdr->comp_buf,   __ATOMIC_SEQ_CST);
+            for (uint32_t b = 0U; b < w->num_bufs; b++) {
+                if (b != latest && (int32_t)b != comp) {
+                    chosen = b;
+                    break;
+                }
+            }
+        } else {
+            /* Double-buffer fallback: pick != latest_buf and wait briefly if compositor is blitting it */
+            uint32_t latest = __atomic_load_n(&hdr->latest_buf, __ATOMIC_SEQ_CST);
+            chosen = (latest == 0U) ? 1U : 0U;
+            for (int wait_i = 0; wait_i < 20; wait_i++) {
+                if (__atomic_load_n(&hdr->comp_buf, __ATOMIC_SEQ_CST) != (int32_t)chosen) {
+                    break;
+                }
+                (void)poll(NULL, 0, 1);
+            }
+        }
+
+        w->back_buf = chosen;
+        w->surf.pixels = shm_ring_buf_ptr(w, chosen);
+    }
     ui_surface_reset_clip(&w->surf);
 }
 
 void ui_win_end_frame(struct ui_window *w)
 {
     if (!w) { return; }
+    if (w->use_shm_ring && w->shm_base != NULL && w->num_bufs >= 2U) {
+        struct eagle_wm_shm_hdr *hdr = (struct eagle_wm_shm_hdr *)w->shm_base;
+        __atomic_store_n(&hdr->latest_buf, w->back_buf, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&hdr->frame_seq, 1U, __ATOMIC_RELEASE);
+    }
     w->input.prev_buttons = w->input.buttons;
     w->input.wheel_dz = 0;
     w->input.key_pressed = false;
@@ -1037,7 +1114,7 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
                 break;
             }
         }
-        (void)remap_window_shm(w, out->a, out->b, out->text);
+        (void)remap_window_shm(w, out->a, out->b, out->flags, out->text);
         return 1;
     }
 
@@ -1098,8 +1175,9 @@ void ui_win_destroy(struct ui_window *w)
         close(w->sock_fd);
         w->sock_fd = -1;
     }
-    if (w->surf.pixels != NULL && w->shm_size > 0U) {
-        munmap(w->surf.pixels, w->shm_size);
+    if (w->shm_base != NULL && w->shm_size > 0U) {
+        munmap(w->shm_base, w->shm_size);
+        w->shm_base = NULL;
         w->surf.pixels = NULL;
     }
     if (w->shm_fd >= 0) {

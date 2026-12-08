@@ -78,6 +78,11 @@ struct ui_window {
     int shm_fd;
     uint32_t id;
     size_t shm_size;
+    void *shm_base;
+    size_t frame_stride_bytes;
+    uint32_t num_bufs;
+    uint32_t back_buf;
+    bool use_shm_ring;
     char shm_path[96];
     struct ui_surface surf;
     struct ui_input_state input;

@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SHMFS_MAX_PAGES 4096U /* 16 MiB per shared memory object */
+#define SHMFS_MAX_PAGES 8192U /* 32 MiB per shared memory object (fits 1080p triple-buf) */
 #define SHMFS_MAX_SIZE  ((uint64_t)SHMFS_MAX_PAGES * PMM_PAGE_SIZE)
 
 struct shmfs_entry {

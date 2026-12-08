@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.19.0 — /proc Virtual Filesystem
+ * EagleOS v0.20.0-20.1 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
@@ -157,7 +157,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.19.0 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.20.0-20.1 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {

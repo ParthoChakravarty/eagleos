@@ -105,6 +105,7 @@ int main(void)
 
     render_fontview(&w, f12, f14, f18, f26, fmono, &tb, &sb, &progress);
 
+    int last_zone = -1;
     struct eagle_wm_msg ev;
     for (;;) {
         int rc = ui_win_poll(&w, &ev, 250);
@@ -121,6 +122,15 @@ int main(void)
             } else if (ev.a == 2) {
                 break;
             }
+        } else if (ev.type == WM_MSG_MOUSE) {
+            int zone = (w.input.my >= w.surf.height - 46) ? (w.input.mx / 72)
+                       : ((w.input.mx >= w.surf.width - 26) ? 100 : -1);
+            bool need = (w.input.buttons != w.input.prev_buttons) ||
+                        (w.input.wheel_dz != 0) ||
+                        sb.dragging ||
+                        (zone != last_zone);
+            last_zone = zone;
+            if (!need) { continue; }
         }
         render_fontview(&w, f12, f14, f18, f26, fmono, &tb, &sb, &progress);
     }

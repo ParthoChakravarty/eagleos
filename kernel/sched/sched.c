@@ -213,6 +213,8 @@ static bool cpu_is_currently_idle_locked(uint32_t cpu_idx)
     return (cl->idle_slot >= 0) && (cl->current_slot == cl->idle_slot);
 }
 
+static uint32_t rr_idle_cursor = 0U;
+
 static uint32_t enqueue_thread_locked(size_t slot)
 {
     if (slot >= SCHED_MAX_THREADS) { return 0U; }
@@ -228,23 +230,22 @@ static uint32_t enqueue_thread_locked(size_t slot)
     uint32_t det = (uint32_t)smp_detected_count();
     if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
 
+    /* 1. Round-robin across idle peer CPUs so periodic wakeups & IPIs balance evenly */
     uint32_t target = 0U;
     bool found_idle = false;
-    if (t->last_cpu < det && t->last_cpu != me && cpu_is_currently_idle_locked(t->last_cpu)) {
-        target = t->last_cpu;
-        found_idle = true;
-    } else {
-        for (uint32_t c = 0U; c < det; c++) {
-            if (c != me && cpu_is_currently_idle_locked(c)) {
-                target = c;
-                found_idle = true;
-                break;
-            }
-        }
-        if (!found_idle && cpu_is_currently_idle_locked(me)) {
-            target = me;
+    uint32_t start = rr_idle_cursor % det;
+    for (uint32_t off = 0U; off < det; off++) {
+        uint32_t c = (start + off) % det;
+        if (c != me && cpu_is_currently_idle_locked(c)) {
+            target = c;
             found_idle = true;
+            rr_idle_cursor = (c + 1U) % det;
+            break;
         }
+    }
+    if (!found_idle && cpu_is_currently_idle_locked(me)) {
+        target = me;
+        found_idle = true;
     }
 
     if (found_idle) {
@@ -252,6 +253,7 @@ static uint32_t enqueue_thread_locked(size_t slot)
         return (target != me) ? (1U << target) : 0U;
     }
 
+    /* 2. All CPUs busy: place on the shortest online runqueue (tie-break: last_cpu affinity) */
     uint32_t best = (t->last_cpu < det && smp_cpu_is_online(t->last_cpu)) ? t->last_cpu : 0U;
     uint32_t best_cnt = cpu_rqs[best].count;
     for (uint32_t c = 0U; c < det; c++) {

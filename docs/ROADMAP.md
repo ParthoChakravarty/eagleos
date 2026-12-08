@@ -205,10 +205,15 @@ open-source software compiles cleanly for EagleOS.
   - Wired lock-free synchronous IPI TLB shootdowns (`smp_tlb_shootdown()`) into `vmm_clone_address_space_cow`, `vmm_handle_cow_fault`, `vmm_unmap_page_in`, and `vmm_protect_range`, plus AP freeze (`smp_halt_other_cpus()`) on `kpanic()`.
   - Upgraded `/proc/cpuinfo`, `/proc/stat`, `cpu`, `apic`, `SysMon.app`, `abitest` (Suite #21 TLB shootdown stress), `limine.conf` (`Safe -v nosmp`), and added **`make run-smp`** (`-smp 4`).
 
-- **v0.19.0 (Current — Phase 19.2: Kernel Lock Audit, Per-CPU Scheduler Runqueues, Parallel AP Execution, & Live Core Meters)**:
+- **v0.19.0 (Phase 19.2: Kernel Lock Audit, Per-CPU Scheduler Runqueues, Parallel AP Execution, & Live Core Meters)**:
   - Completed full kernel lock audit: converted `kernel/fs/ext2.c` from IRQ-disabling spinlock to a yield-friendly atomic mutex (matching `fat32.c`/`xhci.c`), re-enabled IRQs (`sti`) around Ring 3 CoW page faults in `kernel/core/exception.c`, serialized `serial.c` TX with `serial_tx_lock` + `serial_force_unlock()`, added per-address-space `mm_busy` locking for `brk`/`mmap`/`mprotect`/`munmap`/`fork`, and baked in IRQ-safe `smp_tlb_shootdown()` (`cli` while holding `tlb_lock`).
   - Replaced the single-core scheduler with **per-CPU FIFO runqueues + work-stealing** (`SCHED_MAX_THREADS=96`, per-CPU `current_slot`/`idle_slot`/`prev_slot` in `struct cpu_local`, atomic `sched_finish_switch_locked()`, `IRQ_IPI_RESCHED_VECTOR=241` idle-CPU wakeups, SMP-safe sibling exit teardown, and parallel `sched_on_tick()` across all online APs).
   - Added Linux-standard `cpuN <busy> 0 0 <idle>` + `ctxt` telemetry to `/proc/stat`, per-core `busy`/`idle`/`sw`/`tlb`/`ipi` columns in `cpu`, `CPU` column in `ps`, live 1 Hz per-core utilization bars (`C0`–`C3`) in **`SysMon.app`**, **Suite #22** (4-worker parallel SMP stress) in `/bin/abitest`, and hardened `scripts/setup-toolchain.sh` with `~/.local/eagleos-toolchain` auto-detection.
+
+- **v0.20.0-20.1 (Current — Phase 20.1: Lock-Free Triple-Buffered `/dev/shm` Compositor, Desktop Hover/Scroll Throttling, & Round-Robin SMP IPI Balancing)**:
+  - Implemented a wait-free, linearizable **triple-buffered `/dev/shm` mailbox** (`struct eagle_wm_shm_hdr`, `WM_FLAG_SHM_RING`) across `include/eagleos/wm.h`, `include/eagleos/ui.h`, `userland/libeagleui/eagleui.c`, and `userland/wm/eagledm.c` (plus `SHMFS_MAX_PAGES = 8192` / 32 MiB in `kernel/fs/shmfs.c`), eliminating all mid-draw tearing and flickering under parallel SMP execution.
+  - Decoupled `/proc` telemetry sampling from UI rendering in **`SysMon.app`** (`userland/wm/sysmon.c`: steady 1 Hz `CLOCK_MONOTONIC` cadence + button-only hover zone diffing), eliminating 100% CPU hover spikes; added clamped scroll-wheel & hover-zone filtering to **`Notes.app`** and **`FontView.app`**.
+  - Added a round-robin idle-CPU wakeup cursor (`rr_idle_cursor`) to `enqueue_thread_locked()` in `kernel/sched/sched.c` so periodic kernel daemon wakeups and reschedule IPIs balance evenly across all online APs.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

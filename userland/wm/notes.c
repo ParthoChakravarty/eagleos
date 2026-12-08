@@ -505,9 +505,23 @@ int main(int argc, char **argv)
             continue;
         }
         if (ev.type == WM_MSG_MOUSE) {
-            int zone = (w.input.my < 38) ? (w.input.mx / 56) : -1;
+            int zone = -1;
+            if (w.input.my < 38) {
+                zone = 100 + (w.input.mx / 56);
+            } else if (w.input.mx >= w.surf.width - 22) {
+                zone = 200;
+            }
+            bool wheel_moves = false;
+            if (w.input.wheel_dz != 0) {
+                int max_s = (app->sb.content_h > app->sb.view_h)
+                                ? (app->sb.content_h - app->sb.view_h) : 0;
+                int next_s = app->sb.scroll_y - (int)w.input.wheel_dz * 24;
+                if (next_s < 0) { next_s = 0; }
+                if (next_s > max_s) { next_s = max_s; }
+                wheel_moves = (next_s != app->sb.scroll_y);
+            }
             bool need = (w.input.buttons != w.input.prev_buttons) ||
-                        (w.input.wheel_dz != 0) ||
+                        wheel_moves ||
                         app->sb.dragging ||
                         (zone != last_zone);
             last_zone = zone;

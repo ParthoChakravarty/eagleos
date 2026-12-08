@@ -1,5 +1,5 @@
 NAME="EagleOS"
-VERSION="0.19.0"
+VERSION="0.20.0-20.1"
 ID=eagleos
-PRETTY_NAME="EagleOS v0.19.0 (x86_64 Parallel SMP)"
+PRETTY_NAME="EagleOS v0.20.0-20.1 (x86_64 Parallel SMP)"
 HOME_URL="https://github.com/ParthoChakravarty/eagleos"

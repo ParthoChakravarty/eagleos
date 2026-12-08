@@ -1,7 +1,8 @@
 /*
- * EagleOS v0.19.0 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
- * Reads live multi-core CPU busy/idle deltas from /proc/stat, memory from
- * /proc/meminfo, model from /proc/cpuinfo, and NIC telemetry via SYS_NET_INFO.
+ * EagleOS v0.20.0-20.1 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
+ * Reads live multi-core CPU busy/idle deltas from /proc/stat on a steady 1 Hz
+ * monotonic cadence (decoupled from mouse hover events so cursor motion never
+ * triggers /proc spikes or redundant repaints).
  */
 #include <eagleos/syscall.h>
 #include <eagleos/ui.h>
@@ -12,7 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYSMON_MAX_CPUS 8
+#define SYSMON_MAX_CPUS      8
+#define SYSMON_SAMPLE_MS     1000LL
 
 struct cpu_sample {
     unsigned long long busy;
@@ -36,7 +38,18 @@ struct proc_telemetry {
     char uptime_str[32];
     struct cpu_sample cores[SYSMON_MAX_CPUS];
     int core_count;
+    bool has_net;
+    struct eagleos_net_info net;
+    struct utsname uts;
 };
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
 
 static int64_t query_net_info(uint32_t idx, struct eagleos_net_info *out)
 {
@@ -60,6 +73,8 @@ static void read_proc_telemetry(struct proc_telemetry *pt, struct cpu_sample *pr
     memset(pt, 0, sizeof(*pt));
     snprintf(pt->cpu_model, sizeof(pt->cpu_model), "x86-64 CPU");
     snprintf(pt->uptime_str, sizeof(pt->uptime_str), "0.00s");
+    (void)uname(&pt->uts);
+    pt->has_net = (query_net_info(0U, &pt->net) == 0);
 
     FILE *fp = fopen("/proc/meminfo", "r");
     if (fp) {
@@ -109,12 +124,12 @@ static void read_proc_telemetry(struct proc_telemetry *pt, struct cpu_sample *pr
                     pt->cores[cidx].valid = true;
                     if ((int)cidx + 1 > pt->core_count) { pt->core_count = (int)cidx + 1; }
                 }
-            } else if (sscanf(line, "ctxt %llu", &v) == 1)             { pt->ctxt = v; }
-            else if (sscanf(line, "processes %llu", &v) == 1)          { pt->procs = v; }
-            else if (sscanf(line, "procs_running %llu", &v) == 1)      { pt->running = v; }
-            else if (sscanf(line, "ptys_active %llu", &v) == 1)        { pt->ptys = v; }
-            else if (sscanf(line, "cpus_online %llu", &v) == 1)        { pt->cpus_online = v; }
-            else if (sscanf(line, "tlb_shootdowns %llu", &v) == 1)     { pt->tlb_shootdowns = v; }
+            } else if (sscanf(line, "ctxt %llu", &v) == 1)         { pt->ctxt = v; }
+            else if (sscanf(line, "processes %llu", &v) == 1)      { pt->procs = v; }
+            else if (sscanf(line, "procs_running %llu", &v) == 1)  { pt->running = v; }
+            else if (sscanf(line, "ptys_active %llu", &v) == 1)    { pt->ptys = v; }
+            else if (sscanf(line, "cpus_online %llu", &v) == 1)    { pt->cpus_online = v; }
+            else if (sscanf(line, "tlb_shootdowns %llu", &v) == 1) { pt->tlb_shootdowns = v; }
         }
         fclose(fp);
     }
@@ -145,39 +160,44 @@ static void read_proc_telemetry(struct proc_telemetry *pt, struct cpu_sample *pr
     }
 }
 
-static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
-                          bool *compact, uint32_t *pulse, struct cpu_sample *prev)
+static int sysmon_hover_zone(const struct ui_window *w)
 {
+    int by = w->surf.height - 36;
+    if (w->input.my >= by && w->input.my < by + 26) {
+        if (w->input.mx >= 12 && w->input.mx < 120)  { return 1; }
+        if (w->input.mx >= 130 && w->input.mx < 258) { return 2; }
+    }
+    return 0;
+}
+
+static bool render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
+                          const struct proc_telemetry *pt, bool *compact)
+{
+    bool refresh_clicked = false;
     ui_win_begin_frame(w);
     struct ui_surface *s = &w->surf;
     ui_fill_rect(s, 0, 0, s->width, s->height, UI_COL_BG);
 
-    struct proc_telemetry pt;
-    read_proc_telemetry(&pt, prev);
-
-    struct utsname u;
-    memset(&u, 0, sizeof(u));
-    (void)uname(&u);
-
     int cw = s->width - 24;
     char line[128];
 
-    int show_cores = pt.core_count;
+    int show_cores = pt->core_count;
     if (show_cores < 1) { show_cores = 1; }
     if (show_cores > 4) { show_cores = 4; }
     int cpu_rows = (show_cores + 1) / 2;
     int cpu_card_h = 98 + cpu_rows * 24;
 
     ui_card(s, sans, 12, 10, cw, cpu_card_h, "SMP Cores & Telemetry (/proc)");
-    snprintf(line, sizeof(line), "OS: %.24s %.16s (%.10s)", u.sysname, u.release, u.machine);
+    snprintf(line, sizeof(line), "OS: %.24s %.16s (%.10s)",
+             pt->uts.sysname, pt->uts.release, pt->uts.machine);
     ui_draw_text_clipped(s, mono, 22, 38, cw - 20, line, UI_COL_TEXT);
 
     snprintf(line, sizeof(line), "CPU(%llux): %.36s",
-             pt.cpus_online ? pt.cpus_online : (unsigned long long)show_cores, pt.cpu_model);
+             pt->cpus_online ? pt->cpus_online : (unsigned long long)show_cores, pt->cpu_model);
     ui_draw_text_clipped(s, mono, 22, 56, cw - 20, line, UI_COL_ACCENT_LIGHT);
 
     snprintf(line, sizeof(line), "Up:%s Tasks:%llu Ctx:%llu TLB:%llu",
-             pt.uptime_str, pt.procs, pt.ctxt, pt.tlb_shootdowns);
+             pt->uptime_str, pt->procs, pt->ctxt, pt->tlb_shootdowns);
     ui_draw_text_clipped(s, mono, 22, 74, cw - 20, line, 0xA7F3D0U);
 
     int col_w = (cw - 28) / 2;
@@ -186,7 +206,7 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
         int row = i >> 1;
         int bx = 22 + col * (col_w + 8);
         int by_bar = 96 + row * 24;
-        int pct = pt.cores[i].pct;
+        int pct = pt->cores[i].pct;
         char clbl[24];
         snprintf(clbl, sizeof(clbl), "C%d %d%%", i, pct);
         uint32_t bar_col = (pct > 80) ? UI_COL_WARN : ((pct > 40) ? UI_COL_ACCENT_LIGHT : UI_COL_SUCCESS);
@@ -196,13 +216,13 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
     int mem_y = 10 + cpu_card_h + 8;
     ui_card(s, sans, 12, mem_y, cw, 78, "Memory (/proc/meminfo)");
     int mem_pct = 0;
-    if (pt.mem_total_kb > 0ULL) {
-        mem_pct = (int)((pt.mem_used_kb * 100ULL) / pt.mem_total_kb);
+    if (pt->mem_total_kb > 0ULL) {
+        mem_pct = (int)((pt->mem_used_kb * 100ULL) / pt->mem_total_kb);
         if (mem_pct > 100) { mem_pct = 100; }
     }
     snprintf(line, sizeof(line), "RAM: %llu / %llu MiB  (Free: %llu MiB, Heap: %llu KiB)",
-             pt.mem_used_kb / 1024ULL, pt.mem_total_kb / 1024ULL,
-             pt.mem_free_kb / 1024ULL, pt.heap_used_kb);
+             pt->mem_used_kb / 1024ULL, pt->mem_total_kb / 1024ULL,
+             pt->mem_free_kb / 1024ULL, pt->heap_used_kb);
     ui_draw_text_clipped(s, mono, 22, mem_y + 28, cw - 20, line, UI_COL_TEXT_DIM);
 
     char mlbl[32];
@@ -214,19 +234,18 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
         int net_y = mem_y + 86;
         if (net_y + 84 <= s->height - 42) {
             ui_card(s, sans, 12, net_y, cw, 82, "Network Interface");
-            struct eagleos_net_info ni;
-            memset(&ni, 0, sizeof(ni));
-            if (query_net_info(0U, &ni) == 0) {
+            if (pt->has_net) {
+                const struct eagleos_net_info *ni = &pt->net;
                 snprintf(line, sizeof(line), "%s: %u.%u.%u.%u  [%s]  RX:%llu TX:%llu",
-                         ni.name,
-                         (ni.ip >> 24) & 0xFFU, (ni.ip >> 16) & 0xFFU,
-                         (ni.ip >> 8) & 0xFFU, ni.ip & 0xFFU,
-                         (ni.flags & EAGLEOS_NET_FLAG_LINK) ? "UP" : "DOWN",
-                         (unsigned long long)ni.rx_packets, (unsigned long long)ni.tx_packets);
+                         ni->name,
+                         (ni->ip >> 24) & 0xFFU, (ni->ip >> 16) & 0xFFU,
+                         (ni->ip >> 8) & 0xFFU, ni->ip & 0xFFU,
+                         (ni->flags & EAGLEOS_NET_FLAG_LINK) ? "UP" : "DOWN",
+                         (unsigned long long)ni->rx_packets, (unsigned long long)ni->tx_packets);
                 ui_draw_text_clipped(s, mono, 22, net_y + 30, cw - 20, line, UI_COL_ACCENT_LIGHT);
 
                 snprintf(line, sizeof(line), "MAC: %02x:%02x:%02x:%02x:%02x:%02x  PTYs: %llu",
-                         ni.mac[0], ni.mac[1], ni.mac[2], ni.mac[3], ni.mac[4], ni.mac[5], pt.ptys);
+                         ni->mac[0], ni->mac[1], ni->mac[2], ni->mac[3], ni->mac[4], ni->mac[5], pt->ptys);
                 ui_draw_text_clipped(s, mono, 22, net_y + 50, cw - 20, line, UI_COL_TEXT_DIM);
             } else {
                 ui_draw_text(s, sans, 22, net_y + 36, "No active network interface", UI_COL_MUTED);
@@ -236,7 +255,7 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
 
     int by = s->height - 36;
     if (ui_button(s, sans, &w->input, 12, by, 108, 26, "Refresh", UI_COL_ACCENT_LIGHT)) {
-        (*pulse)++;
+        refresh_clicked = true;
     }
     if (ui_button(s, sans, &w->input, 130, by, 128, 26,
                   *compact ? "Full View" : "Compact View", UI_COL_SUCCESS)) {
@@ -244,6 +263,7 @@ static void render_sysmon(struct ui_window *w, ui_font_t *sans, ui_font_t *mono,
     }
 
     ui_win_end_frame(w);
+    return refresh_clicked;
 }
 
 int main(void)
@@ -259,27 +279,60 @@ int main(void)
     ui_font_t *mono = ui_font_load(UI_FONT_MONO_PATH, 12);
 
     bool compact = false;
-    uint32_t pulse = 0U;
     struct cpu_sample prev[SYSMON_MAX_CPUS];
+    struct proc_telemetry pt;
     memset(prev, 0, sizeof(prev));
-    render_sysmon(&w, sans, mono, &compact, &pulse, prev);
+    read_proc_telemetry(&pt, prev);
+    int64_t next_sample_ms = monotonic_ms() + SYSMON_SAMPLE_MS;
+    (void)render_sysmon(&w, sans, mono, &pt, &compact);
 
+    int last_zone = 0;
     struct eagle_wm_msg ev;
     for (;;) {
-        int rc = ui_win_poll(&w, &ev, 1000);
+        int64_t now = monotonic_ms();
+        int64_t wait_ms = next_sample_ms - now;
+        if (wait_ms < 10LL) { wait_ms = 10LL; }
+        if (wait_ms > SYSMON_SAMPLE_MS) { wait_ms = SYSMON_SAMPLE_MS; }
+
+        int rc = ui_win_poll(&w, &ev, (int)wait_ms);
         if (rc < 0) { break; }
-        if (rc == 0) {
-            pulse++;
-            render_sysmon(&w, sans, mono, &compact, &pulse, prev);
-            continue;
+
+        now = monotonic_ms();
+        bool need_sample = (now >= next_sample_ms);
+        bool need_draw = need_sample;
+
+        if (rc > 0) {
+            if (ev.type == WM_MSG_CLOSE_REQ) { break; }
+            if (ev.type == WM_MSG_MENU_ACT) {
+                if (ev.a == 0) { need_sample = true; need_draw = true; }
+                else if (ev.a == 1) { compact = !compact; need_draw = true; }
+                else if (ev.a == 2) { break; }
+            } else if (ev.type == WM_MSG_RESIZE || ev.type == WM_MSG_FOCUS) {
+                need_draw = true;
+            } else if (ev.type == WM_MSG_MOUSE) {
+                int zone = sysmon_hover_zone(&w);
+                if (w.input.buttons != w.input.prev_buttons || zone != last_zone) {
+                    need_draw = true;
+                }
+                last_zone = zone;
+            }
         }
-        if (ev.type == WM_MSG_CLOSE_REQ) { break; }
-        if (ev.type == WM_MSG_MENU_ACT) {
-            if (ev.a == 0) { pulse++; }
-            else if (ev.a == 1) { compact = !compact; }
-            else if (ev.a == 2) { break; }
+
+        if (need_sample) {
+            read_proc_telemetry(&pt, prev);
+            next_sample_ms = now + SYSMON_SAMPLE_MS;
         }
-        render_sysmon(&w, sans, mono, &compact, &pulse, prev);
+        if (need_draw) {
+            bool prev_compact = compact;
+            bool manual_refresh = render_sysmon(&w, sans, mono, &pt, &compact);
+            if (manual_refresh) {
+                read_proc_telemetry(&pt, prev);
+                next_sample_ms = monotonic_ms() + SYSMON_SAMPLE_MS;
+                (void)render_sysmon(&w, sans, mono, &pt, &compact);
+            } else if (compact != prev_compact) {
+                (void)render_sysmon(&w, sans, mono, &pt, &compact);
+            }
+        }
     }
 
     ui_font_free(mono);

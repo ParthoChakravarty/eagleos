@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.19.0 macOS-Style Compositor (/bin/eagledm)
+ * EagleOS v0.20.0-20.1 macOS-Style Compositor (/bin/eagledm)
  * Features:
  *   - Multi-rect dirty compositing + pre-rendered mesh-gradient wallpaper
  *   - 8-way live window resizing (all 4 edges + all 4 corners) with dedicated resize cursors
@@ -172,7 +172,9 @@ struct comp_window {
     int client_fd;
     int shm_fd;
     size_t shm_size;
-    uint32_t *pixels;
+    size_t frame_stride_bytes;
+    uint32_t num_bufs;
+    void *shm_base;
     char shm_path[96];
 
     int x, y;
@@ -610,7 +612,9 @@ static bool resize_window_slot(int slot, int new_cw, int new_ch)
     if (new_cw == w->cw && new_ch == w->ch) { return true; }
 
     size_t raw_sz = (size_t)new_cw * (size_t)new_ch * sizeof(uint32_t);
-    size_t aligned = (raw_sz + 4095U) & ~4095U;
+    size_t frame_stride = (raw_sz + 4095U) & ~4095U;
+    uint32_t num_bufs = (WM_SHM_HDR_BYTES + frame_stride * 3U <= 30U * 1024U * 1024U) ? 3U : 2U;
+    size_t aligned = WM_SHM_HDR_BYTES + frame_stride * (size_t)num_bufs;
     uint32_t gen = ++w->shm_gen;
     char new_path[96];
     snprintf(new_path, sizeof(new_path), "/dev/shm/wm_%u_%u", w->id, gen);
@@ -628,27 +632,45 @@ static bool resize_window_slot(int slot, int new_cw, int new_ch)
         return false;
     }
 
-    uint32_t *new_px = (uint32_t *)mem;
+    struct eagle_wm_shm_hdr *nhdr = (struct eagle_wm_shm_hdr *)mem;
+    memset(nhdr, 0, sizeof(*nhdr));
+    nhdr->magic = EAGLE_SHM_MAGIC;
+    nhdr->num_bufs = num_bufs;
+    nhdr->frame_stride_bytes = (uint32_t)frame_stride;
+    nhdr->width = (uint32_t)new_cw;
+    nhdr->height = (uint32_t)new_ch;
+    nhdr->latest_buf = 0U;
+    nhdr->comp_buf = -1;
+    nhdr->frame_seq = 0U;
+
+    uint32_t *new_px = (uint32_t *)((uint8_t *)mem + WM_SHM_HDR_BYTES);
     for (int i = 0; i < new_cw * new_ch; i++) { new_px[i] = UI_COL_BG; }
-    if (w->pixels != NULL) {
+    if (w->shm_base != NULL) {
+        struct eagle_wm_shm_hdr *ohdr = (struct eagle_wm_shm_hdr *)w->shm_base;
+        uint32_t ob = __atomic_load_n(&ohdr->latest_buf, __ATOMIC_ACQUIRE);
+        if (ob >= w->num_bufs) { ob = 0U; }
+        const uint32_t *old_px = (const uint32_t *)((const uint8_t *)w->shm_base +
+                                                    WM_SHM_HDR_BYTES + (size_t)ob * w->frame_stride_bytes);
         int copy_w = (w->cw < new_cw) ? w->cw : new_cw;
         int copy_h = (w->ch < new_ch) ? w->ch : new_ch;
         for (int r = 0; r < copy_h; r++) {
             memcpy(&new_px[(size_t)r * (size_t)new_cw],
-                   &w->pixels[(size_t)r * (size_t)w->cw],
+                   &old_px[(size_t)r * (size_t)w->cw],
                    (size_t)copy_w * sizeof(uint32_t));
         }
     }
 
     mark_window_dirty(w);
 
-    if (w->pixels != NULL && w->shm_size > 0U) { munmap(w->pixels, w->shm_size); }
+    if (w->shm_base != NULL && w->shm_size > 0U) { munmap(w->shm_base, w->shm_size); }
     if (w->shm_fd >= 0) { close(w->shm_fd); }
     if (w->shm_path[0] != '\0') { (void)unlink(w->shm_path); }
 
     w->shm_fd = sfd;
     w->shm_size = aligned;
-    w->pixels = new_px;
+    w->frame_stride_bytes = frame_stride;
+    w->num_bufs = num_bufs;
+    w->shm_base = mem;
     w->cw = new_cw;
     w->ch = new_ch;
     snprintf(w->shm_path, sizeof(w->shm_path), "%s", new_path);
@@ -660,6 +682,7 @@ static bool resize_window_slot(int slot, int new_cw, int new_ch)
     rmsg.magic = EAGLE_WM_MAGIC;
     rmsg.type = WM_MSG_RESIZE;
     rmsg.win_id = w->id;
+    rmsg.flags = WM_FLAG_SHM_RING;
     rmsg.a = new_cw;
     rmsg.b = new_ch;
     snprintf(rmsg.text, sizeof(rmsg.text), "%s", new_path);
@@ -704,7 +727,7 @@ static void destroy_window_slot(int slot)
     struct comp_window *w = &g_dm.wins[slot];
     mark_window_dirty(w);
 
-    if (w->pixels != NULL && w->shm_size > 0U) { munmap(w->pixels, w->shm_size); }
+    if (w->shm_base != NULL && w->shm_size > 0U) { munmap(w->shm_base, w->shm_size); }
     if (w->shm_fd >= 0) { close(w->shm_fd); }
     if (w->shm_path[0] != '\0') { (void)unlink(w->shm_path); }
     if (w->client_fd >= 0) { close(w->client_fd); }
@@ -770,7 +793,9 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
             if (ch > max_h) { ch = max_h; }
 
             size_t raw_sz = (size_t)cw * (size_t)ch * sizeof(uint32_t);
-            size_t aligned = (raw_sz + 4095U) & ~4095U;
+            size_t frame_stride = (raw_sz + 4095U) & ~4095U;
+            uint32_t num_bufs = (WM_SHM_HDR_BYTES + frame_stride * 3U <= 30U * 1024U * 1024U) ? 3U : 2U;
+            size_t aligned = WM_SHM_HDR_BYTES + frame_stride * (size_t)num_bufs;
             uint32_t wid = ++g_dm.next_win_id;
             char spath[96];
             snprintf(spath, sizeof(spath), "/dev/shm/wm_%u_0", wid);
@@ -796,12 +821,28 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
                 return;
             }
 
+            struct eagle_wm_shm_hdr *hdr = (struct eagle_wm_shm_hdr *)mem;
+            memset(hdr, 0, sizeof(*hdr));
+            hdr->magic = EAGLE_SHM_MAGIC;
+            hdr->num_bufs = num_bufs;
+            hdr->frame_stride_bytes = (uint32_t)frame_stride;
+            hdr->width = (uint32_t)cw;
+            hdr->height = (uint32_t)ch;
+            hdr->latest_buf = 0U;
+            hdr->comp_buf = -1;
+            hdr->frame_seq = 0U;
+
+            uint32_t *buf0 = (uint32_t *)((uint8_t *)mem + WM_SHM_HDR_BYTES);
+            for (int pi = 0; pi < cw * ch; pi++) { buf0[pi] = UI_COL_BG; }
+
             int old_focus = focused_window_slot();
             w->id = wid;
             w->shm_gen = 0U;
             w->shm_fd = sfd;
             w->shm_size = aligned;
-            w->pixels = (uint32_t *)mem;
+            w->frame_stride_bytes = frame_stride;
+            w->num_bufs = num_bufs;
+            w->shm_base = mem;
             snprintf(w->shm_path, sizeof(w->shm_path), "%s", spath);
             w->cw = cw;
             w->ch = ch;
@@ -830,6 +871,7 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
             rep.magic = EAGLE_WM_MAGIC;
             rep.type = WM_MSG_CREATED;
             rep.win_id = wid;
+            rep.flags = WM_FLAG_SHM_RING;
             rep.a = cw;
             rep.b = ch;
             snprintf(rep.text, sizeof(rep.text), "%s", spath);
@@ -1088,7 +1130,7 @@ static void draw_traffic_lights(struct ui_surface *s, const struct comp_window *
 static void blit_window(int slot, bool is_focused)
 {
     struct comp_window *w = &g_dm.wins[slot];
-    if (!w->active || w->minimized || w->pixels == NULL) { return; }
+    if (!w->active || w->minimized || w->shm_base == NULL) { return; }
 
     int total_w = w->cw + 2;
     int total_h = TITLEBAR_H + w->ch + 1;
@@ -1122,11 +1164,25 @@ static void blit_window(int slot, bool is_focused)
     ui_draw_text_clipped(s, g_dm.ui_font, tx, ty, max_tw, w->title,
                          is_focused ? UI_COL_TEXT : UI_COL_MUTED);
 
-    if (rad > 0) {
-        ui_blit_rgb_rounded_bottom(s, w->x + 1, w->y + TITLEBAR_H, w->pixels, w->cw, w->ch, rad - 1);
-    } else {
-        ui_blit_rgb_buffer(s, w->x + 1, w->y + TITLEBAR_H, w->pixels, w->cw, w->ch);
+    struct eagle_wm_shm_hdr *hdr = (struct eagle_wm_shm_hdr *)w->shm_base;
+    uint32_t front_idx = 0U;
+    for (int tries = 0; tries < 8; tries++) {
+        front_idx = __atomic_load_n(&hdr->latest_buf, __ATOMIC_ACQUIRE);
+        if (front_idx >= w->num_bufs) { front_idx = 0U; }
+        __atomic_store_n(&hdr->comp_buf, (int32_t)front_idx, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&hdr->latest_buf, __ATOMIC_SEQ_CST) == front_idx) {
+            break;
+        }
     }
+    const uint32_t *front_px = (const uint32_t *)((const uint8_t *)w->shm_base +
+                                                  WM_SHM_HDR_BYTES +
+                                                  (size_t)front_idx * w->frame_stride_bytes);
+    if (rad > 0) {
+        ui_blit_rgb_rounded_bottom(s, w->x + 1, w->y + TITLEBAR_H, front_px, w->cw, w->ch, rad - 1);
+    } else {
+        ui_blit_rgb_buffer(s, w->x + 1, w->y + TITLEBAR_H, front_px, w->cw, w->ch);
+    }
+    __atomic_store_n(&hdr->comp_buf, -1, __ATOMIC_RELEASE);
 
     if (is_focused && !w->maximized) {
         int gx = w->x + total_w - 9;
