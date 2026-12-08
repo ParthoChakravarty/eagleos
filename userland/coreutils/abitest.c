@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.10.0-10.2 mlibc ABI self-tests...");
+    println("Running EagleOS v0.10.0-10.3 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -610,6 +610,65 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 10.2 AF_INET UDP");
     if (!udp_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.10.0-10.2 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+
+    /* 16. Phase 10.3 AF_INET SOCK_STREAM syscalls (TCP handshake, stream, FIN EOF, RST) */
+    bool tcp_ok = false;
+    {
+        int srv = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+        int cli = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+        if (srv >= 0 && cli >= 0) {
+            struct eagleos_sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = EAGLEOS_AF_INET;
+            sa.sin_port = 0U;
+            sa.sin_addr = 0x0100007FU; /* 127.0.0.1 */
+
+            bool ok = (sys_bind(srv, &sa, sizeof(sa)) == 0) && (sys_listen(srv, 4) == 0);
+            struct eagleos_sockaddr_in bound;
+            uint32_t blen = (uint32_t)sizeof(bound);
+            ok = ok && (sys_getsockname(srv, &bound, &blen) == 0) && (bound.sin_port != 0U);
+            ok = ok && (sys_connect(cli, &bound, sizeof(bound)) == 0);
+
+            struct eagleos_pollfd tpfd = { srv, EAGLEOS_POLLIN, 0 };
+            ok = ok && (sys_poll(&tpfd, 1U, 100) == 1) && ((tpfd.revents & EAGLEOS_POLLIN) != 0);
+
+            struct eagleos_sockaddr_in peer;
+            uint32_t plen = (uint32_t)sizeof(peer);
+            int acc = ok ? sys_accept(srv, &peer, &plen, 0U) : -1;
+            if (ok && acc >= 0) {
+                char msg[16];
+                memset(msg, 0, sizeof(msg));
+                ok = (sys_write(cli, "TCP!", 4U) == 4) &&
+                     (sys_read(acc, msg, sizeof(msg)) == 4) &&
+                     (memcmp(msg, "TCP!", 4U) == 0) &&
+                     (sys_shutdown(acc, EAGLEOS_SHUT_WR) == 0) &&
+                     (sys_read(cli, msg, sizeof(msg)) == 0);
+                (void)sys_close(acc);
+            } else {
+                ok = false;
+            }
+
+            int ref = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+            if (ok && ref >= 0) {
+                struct eagleos_sockaddr_in closed_sa;
+                memset(&closed_sa, 0, sizeof(closed_sa));
+                closed_sa.sin_family = EAGLEOS_AF_INET;
+                closed_sa.sin_port = 0x0100U; /* Port 1 network byte order */
+                closed_sa.sin_addr = 0x0100007FU;
+                ok = (sys_connect(ref, &closed_sa, sizeof(closed_sa)) == -ECONNREFUSED);
+                (void)sys_close(ref);
+            } else {
+                ok = false;
+            }
+            tcp_ok = ok;
+        }
+        if (cli >= 0) { (void)sys_close(cli); }
+        if (srv >= 0) { (void)sys_close(srv); }
+    }
+    println(tcp_ok ? "  [PASS] Phase 10.3 AF_INET TCP (handshake/stream/FIN EOF/RST ECONNREFUSED)"
+                   : "  [FAIL] Phase 10.3 AF_INET TCP");
+    if (!tcp_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.10.0-10.3 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

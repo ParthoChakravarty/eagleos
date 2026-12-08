@@ -686,7 +686,7 @@ int sys_msg_send(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
     }
     uint8_t tmp[4096];
     size_t total = 0;
-    for (int i = 0; i < hdr->msg_iovlen; i++) {
+    for (size_t i = 0; i < static_cast<size_t>(hdr->msg_iovlen); i++) {
         if (total + hdr->msg_iov[i].iov_len > sizeof(tmp)) return EMSGSIZE;
         memcpy(tmp + total, hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len);
         total += hdr->msg_iov[i].iov_len;
@@ -706,7 +706,7 @@ int sys_msg_recv(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
     }
     uint8_t tmp[4096];
     size_t cap = 0;
-    for (int i = 0; i < hdr->msg_iovlen; i++) cap += hdr->msg_iov[i].iov_len;
+    for (size_t i = 0; i < static_cast<size_t>(hdr->msg_iovlen); i++) cap += hdr->msg_iov[i].iov_len;
     if (cap > sizeof(tmp)) cap = sizeof(tmp);
     ssize_t got = 0;
     int err = static_cast<int>(sys_recvfrom(fd, tmp, cap, flags,
@@ -714,7 +714,7 @@ int sys_msg_recv(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
     if (err != 0) return err;
     if (hdr->msg_name) hdr->msg_namelen = alen;
     size_t off = 0;
-    for (int i = 0; i < hdr->msg_iovlen && off < static_cast<size_t>(got); i++) {
+    for (size_t i = 0; i < static_cast<size_t>(hdr->msg_iovlen) && off < static_cast<size_t>(got); i++) {
         size_t chunk = hdr->msg_iov[i].iov_len;
         if (chunk > static_cast<size_t>(got) - off) chunk = static_cast<size_t>(got) - off;
         memcpy(hdr->msg_iov[i].iov_base, tmp + off, chunk);

@@ -21,6 +21,7 @@ void net_init(void)
     arp_init();
     icmp_init();
     udp_init();
+    tcp_init();
 }
 
 bool netdev_register(struct netdev *dev)
@@ -96,6 +97,7 @@ void net_poll(void)
             (void)dev->ops->poll_rx(dev);
         }
     }
+    tcp_timer_tick();
 }
 
 void net_rx_frame(struct netdev *dev, const uint8_t *frame, size_t len)

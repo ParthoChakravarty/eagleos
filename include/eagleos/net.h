@@ -137,6 +137,31 @@ int udp_socket_setsockopt(struct vfs_fd_table *table, int fd, int level, int opt
 int udp_socket_getsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
                           void *optval, size_t *optlen_inout);
 
+
+/* Layer 4: TCP */
+void tcp_init(void);
+void tcp_timer_tick(void);
+void tcp_input(struct netdev *dev, uint32_t src_ip, uint32_t dst_ip,
+               const uint8_t *payload, size_t len);
+bool tcp_socket_is_vnode(const struct vfs_node *node);
+int tcp_socket_create(struct vfs_fd_table *table, int type, int protocol);
+int tcp_socket_bind(struct vfs_fd_table *table, int fd, const struct eagleos_sockaddr_in *addr);
+int tcp_socket_listen(struct vfs_fd_table *table, int fd, int backlog);
+int tcp_socket_accept(struct vfs_fd_table *table, int fd, struct eagleos_sockaddr_in *peer_out,
+                      uint32_t flags);
+int tcp_socket_connect(struct vfs_fd_table *table, int fd, const struct eagleos_sockaddr_in *addr);
+int tcp_socket_shutdown(struct vfs_fd_table *table, int fd, int how);
+int64_t tcp_socket_sendto(struct vfs_fd_table *table, int fd, const void *buf, size_t len,
+                          uint32_t flags);
+int64_t tcp_socket_recvfrom(struct vfs_fd_table *table, int fd, void *buf, size_t len,
+                            uint32_t flags);
+int tcp_socket_getsockname(struct vfs_fd_table *table, int fd, struct eagleos_sockaddr_in *out);
+int tcp_socket_getpeername(struct vfs_fd_table *table, int fd, struct eagleos_sockaddr_in *out);
+int tcp_socket_setsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                          const void *optval, size_t optlen);
+int tcp_socket_getsockopt(struct vfs_fd_table *table, int fd, int level, int optname,
+                          void *optval, size_t *optlen_inout);
+
 /* Unified AF_UNIX + AF_INET socket dispatcher (kernel/net/socket.c) */
 int net_sock_create(struct vfs_fd_table *table, int domain, int type, int protocol);
 int net_sock_bind(struct vfs_fd_table *table, const char *cwd, int fd,

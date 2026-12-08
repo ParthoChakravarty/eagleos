@@ -40,7 +40,10 @@ static bool read_resolv_nameserver(char out[64])
             while (*end && !isspace((unsigned char)*end)) { end++; }
             *end = '\0';
             if (*p != '\0') {
-                snprintf(out, 64, "%s", p);
+                size_t nlen = (size_t)(end - p);
+                if (nlen >= 64U) { nlen = 63U; }
+                memcpy(out, p, nlen);
+                out[nlen] = '\0';
                 ok = true;
                 break;
             }

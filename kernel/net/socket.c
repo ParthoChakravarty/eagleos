@@ -9,7 +9,8 @@
 enum sock_kind {
     SOCK_KIND_NONE = 0,
     SOCK_KIND_UNIX = 1,
-    SOCK_KIND_UDP  = 2
+    SOCK_KIND_UDP  = 2,
+    SOCK_KIND_TCP  = 3
 };
 
 static int classify_fd(struct vfs_fd_table *table, int fd, enum sock_kind *kind_out)
@@ -24,6 +25,8 @@ static int classify_fd(struct vfs_fd_table *table, int fd, enum sock_kind *kind_
         *kind_out = SOCK_KIND_UNIX;
     } else if (udp_socket_is_vnode(f->node)) {
         *kind_out = SOCK_KIND_UDP;
+    } else if (tcp_socket_is_vnode(f->node)) {
+        *kind_out = SOCK_KIND_TCP;
     } else {
         vfs_file_put(f);
         return -ENOTSOCK;
@@ -58,6 +61,9 @@ int net_sock_create(struct vfs_fd_table *table, int domain, int type, int protoc
         if (base_type == EAGLEOS_SOCK_DGRAM) {
             return udp_socket_create(table, type, protocol);
         }
+        if (base_type == EAGLEOS_SOCK_STREAM) {
+            return tcp_socket_create(table, type, protocol);
+        }
         return -EPROTONOSUPPORT;
     }
     return -EAFNOSUPPORT;
@@ -76,11 +82,12 @@ int net_sock_bind(struct vfs_fd_table *table, const char *cwd, int fd,
         if (rc < 0) { return rc; }
         return unix_socket_bind(table, cwd, fd, path);
     }
-    if (kind == SOCK_KIND_UDP) {
+    if (kind == SOCK_KIND_UDP || kind == SOCK_KIND_TCP) {
         if (addr == NULL || addrlen < sizeof(struct eagleos_sockaddr_in)) { return -EINVAL; }
         struct eagleos_sockaddr_in sin;
         memcpy(&sin, addr, sizeof(sin));
-        return udp_socket_bind(table, fd, &sin);
+        return (kind == SOCK_KIND_UDP) ? udp_socket_bind(table, fd, &sin)
+                                       : tcp_socket_bind(table, fd, &sin);
     }
     return -ENOTSOCK;
 }
@@ -92,6 +99,9 @@ int net_sock_listen(struct vfs_fd_table *table, int fd, int backlog)
     if (rc < 0) { return rc; }
     if (kind == SOCK_KIND_UNIX) {
         return unix_socket_listen(table, fd, backlog);
+    }
+    if (kind == SOCK_KIND_TCP) {
+        return tcp_socket_listen(table, fd, backlog);
     }
     return -EOPNOTSUPP;
 }
@@ -119,6 +129,19 @@ int net_sock_accept(struct vfs_fd_table *table, int fd, void *addr_out,
         }
         return newfd;
     }
+    if (kind == SOCK_KIND_TCP) {
+        struct eagleos_sockaddr_in peer;
+        memset(&peer, 0, sizeof(peer));
+        int newfd = tcp_socket_accept(table, fd, &peer, flags);
+        if (newfd < 0) { return newfd; }
+        if (addr_out != NULL && addrlen_inout != NULL) {
+            uint32_t actual = (uint32_t)sizeof(peer);
+            uint32_t copy_n = (*addrlen_inout < actual) ? *addrlen_inout : actual;
+            memcpy(addr_out, &peer, copy_n);
+            *addrlen_inout = actual;
+        }
+        return newfd;
+    }
     return -EOPNOTSUPP;
 }
 
@@ -135,11 +158,12 @@ int net_sock_connect(struct vfs_fd_table *table, const char *cwd, int fd,
         if (rc < 0) { return rc; }
         return unix_socket_connect(table, cwd, fd, path);
     }
-    if (kind == SOCK_KIND_UDP) {
+    if (kind == SOCK_KIND_UDP || kind == SOCK_KIND_TCP) {
         if (addr == NULL || addrlen < sizeof(struct eagleos_sockaddr_in)) { return -EINVAL; }
         struct eagleos_sockaddr_in sin;
         memcpy(&sin, addr, sizeof(sin));
-        return udp_socket_connect(table, fd, &sin);
+        return (kind == SOCK_KIND_UDP) ? udp_socket_connect(table, fd, &sin)
+                                       : tcp_socket_connect(table, fd, &sin);
     }
     return -ENOTSOCK;
 }
@@ -154,6 +178,9 @@ int net_sock_shutdown(struct vfs_fd_table *table, int fd, int how)
     }
     if (kind == SOCK_KIND_UDP) {
         return 0;
+    }
+    if (kind == SOCK_KIND_TCP) {
+        return tcp_socket_shutdown(table, fd, how);
     }
     return -ENOTSOCK;
 }
@@ -177,6 +204,9 @@ int64_t net_sock_sendto(struct vfs_fd_table *table, int fd, const void *buf, siz
             sin_ptr = &sin;
         }
         return udp_socket_sendto(table, fd, buf, len, flags, sin_ptr);
+    }
+    if (kind == SOCK_KIND_TCP) {
+        return tcp_socket_sendto(table, fd, buf, len, flags);
     }
     return -ENOTSOCK;
 }
@@ -206,6 +236,22 @@ int64_t net_sock_recvfrom(struct vfs_fd_table *table, int fd, void *buf, size_t 
         }
         return n;
     }
+    if (kind == SOCK_KIND_TCP) {
+        int64_t n = tcp_socket_recvfrom(table, fd, buf, len, flags);
+        if (n < 0) { return n; }
+        if (addr_out != NULL && addrlen_inout != NULL) {
+            struct eagleos_sockaddr_in peer;
+            if (tcp_socket_getpeername(table, fd, &peer) == 0) {
+                uint32_t actual = (uint32_t)sizeof(peer);
+                uint32_t copy_n = (*addrlen_inout < actual) ? *addrlen_inout : actual;
+                memcpy(addr_out, &peer, copy_n);
+                *addrlen_inout = actual;
+            } else {
+                *addrlen_inout = 0U;
+            }
+        }
+        return n;
+    }
     return -ENOTSOCK;
 }
 
@@ -217,9 +263,10 @@ int net_sock_getsockname(struct vfs_fd_table *table, int fd, void *addr_out,
     int rc = classify_fd(table, fd, &kind);
     if (rc < 0) { return rc; }
 
-    if (kind == SOCK_KIND_UDP) {
+    if (kind == SOCK_KIND_UDP || kind == SOCK_KIND_TCP) {
         struct eagleos_sockaddr_in sin;
-        rc = udp_socket_getsockname(table, fd, &sin);
+        rc = (kind == SOCK_KIND_UDP) ? udp_socket_getsockname(table, fd, &sin)
+                                     : tcp_socket_getsockname(table, fd, &sin);
         if (rc < 0) { return rc; }
         uint32_t actual = (uint32_t)sizeof(sin);
         uint32_t copy_n = (*addrlen_inout < actual) ? *addrlen_inout : actual;
@@ -248,9 +295,10 @@ int net_sock_getpeername(struct vfs_fd_table *table, int fd, void *addr_out,
     int rc = classify_fd(table, fd, &kind);
     if (rc < 0) { return rc; }
 
-    if (kind == SOCK_KIND_UDP) {
+    if (kind == SOCK_KIND_UDP || kind == SOCK_KIND_TCP) {
         struct eagleos_sockaddr_in sin;
-        rc = udp_socket_getpeername(table, fd, &sin);
+        rc = (kind == SOCK_KIND_UDP) ? udp_socket_getpeername(table, fd, &sin)
+                                     : tcp_socket_getpeername(table, fd, &sin);
         if (rc < 0) { return rc; }
         uint32_t actual = (uint32_t)sizeof(sin);
         uint32_t copy_n = (*addrlen_inout < actual) ? *addrlen_inout : actual;
@@ -271,6 +319,9 @@ int net_sock_setsockopt(struct vfs_fd_table *table, int fd, int level, int optna
     if (kind == SOCK_KIND_UDP) {
         return udp_socket_setsockopt(table, fd, level, optname, optval, optlen);
     }
+    if (kind == SOCK_KIND_TCP) {
+        return tcp_socket_setsockopt(table, fd, level, optname, optval, optlen);
+    }
     if (kind == SOCK_KIND_UNIX && level == EAGLEOS_SOL_SOCKET && optname == EAGLEOS_SO_REUSEADDR) {
         return 0;
     }
@@ -285,9 +336,10 @@ int net_sock_getsockopt(struct vfs_fd_table *table, int fd, int level, int optna
     int rc = classify_fd(table, fd, &kind);
     if (rc < 0) { return rc; }
 
-    if (kind == SOCK_KIND_UDP) {
+    if (kind == SOCK_KIND_UDP || kind == SOCK_KIND_TCP) {
         size_t sz = (size_t)*optlen_inout;
-        rc = udp_socket_getsockopt(table, fd, level, optname, optval, &sz);
+        rc = (kind == SOCK_KIND_UDP) ? udp_socket_getsockopt(table, fd, level, optname, optval, &sz)
+                                     : tcp_socket_getsockopt(table, fd, level, optname, optval, &sz);
         if (rc == 0) { *optlen_inout = (uint32_t)sz; }
         return rc;
     }

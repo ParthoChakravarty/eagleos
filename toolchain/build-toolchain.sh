@@ -274,6 +274,17 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/diskfs/bin/udp_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/udp_test"
 
+    echo "Compiling dynamic /bin/fetch & /mnt/bin/tcp_test..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/net/fetch.c" \
+        -o "${REPO_ROOT}/initramfs/bin/fetch"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/fetch"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/examples/tcp_test.c" \
+        -o "${REPO_ROOT}/diskfs/bin/tcp_test"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/tcp_test"
+
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"
     echo "  Compiler:     ${PREFIX}/bin/${TARGET}-gcc"

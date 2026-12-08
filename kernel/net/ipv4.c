@@ -172,6 +172,9 @@ void ipv4_input(struct netdev *dev, const uint8_t *packet, size_t len)
         case IP_PROTO_UDP:
             udp_input(dev, src_ip, dst_ip, payload, payload_len);
             break;
+        case IP_PROTO_TCP:
+            tcp_input(dev, src_ip, dst_ip, payload, payload_len);
+            break;
         default:
             break;
     }

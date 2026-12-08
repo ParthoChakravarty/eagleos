@@ -59,6 +59,7 @@
 #define ETIMEDOUT     110
 #define ECONNREFUSED  111
 #define EHOSTUNREACH  113
+#define EALREADY      114
 #define EINPROGRESS   115
 
 #endif
