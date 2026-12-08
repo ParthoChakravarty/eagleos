@@ -288,16 +288,11 @@ static struct vfs_node *alloc_unix_vnode(bool nonblock)
     return node;
 }
 
-bool unix_socket_is_vnode(const struct vfs_node *node)
-{
-    return node != NULL && node->type == VFS_TYPE_SOCKET && node->ops == &unix_sock_ops;
-}
-
 static int get_socket_from_fd(struct vfs_fd_table *table, int fd, struct vfs_file **file_out, struct unix_socket **sock_out)
 {
     struct vfs_file *f = vfs_fd_get_file(table, fd);
     if (f == NULL) { return -EBADF; }
-    if (!unix_socket_is_vnode(f->node) || f->node->fs_data == NULL) {
+    if (f->node == NULL || f->node->type != VFS_TYPE_SOCKET || f->node->fs_data == NULL) {
         vfs_file_put(f);
         return -ENOTSOCK;
     }

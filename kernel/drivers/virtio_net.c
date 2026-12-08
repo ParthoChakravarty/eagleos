@@ -434,14 +434,14 @@ bool virtio_net_init(void)
          (uint8_t)(VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK));
     outw((uint16_t)(io_base + VIRTIO_REG_QUEUE_NOT), VNET_QUEUE_RX);
 
-    /* 7. Register eth0 unconfigured (0.0.0.0) so /bin/dhcpc (or ifconfig) configures it. */
+    /* 7. Register eth0 with default QEMU user-mode SLIRP IPv4 config (DHCP replaces in 10.2). */
     strlcpy(eth0_state.dev.name, "eth0", sizeof(eth0_state.dev.name));
     eth0_state.dev.mtu = NET_ETH_MTU;
     eth0_state.dev.up = true;
     eth0_state.dev.link_up = link_up;
-    eth0_state.dev.ip_addr = 0U;
-    eth0_state.dev.netmask = 0U;
-    eth0_state.dev.gateway = 0U;
+    eth0_state.dev.ip_addr = IPV4_ADDR(10, 0, 2, 15);
+    eth0_state.dev.netmask = IPV4_ADDR(255, 255, 255, 0);
+    eth0_state.dev.gateway = IPV4_ADDR(10, 0, 2, 2);
     eth0_state.dev.ops = &virtio_net_ops;
     eth0_state.dev.driver_data = &eth0_state;
 

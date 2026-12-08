@@ -62,18 +62,11 @@ open-source software compiles cleanly for EagleOS.
 
 ---
 
-- **v0.10.0-10.1 (Phase 10.1: `VirtIO-net` & L2/L3 Core)**:
+- **v0.10.0-10.1 (Current — Phase 10.1: `VirtIO-net` & L2/L3 Core)**:
   - Driver-agnostic `struct netdev` layer (`kernel/net/netdev.c`) with background `netrx` polling thread.
   - Legacy PCI `VirtIO-net` (`1AF4:1000`) driver (`kernel/drivers/virtio_net.c`) with 10-byte legacy header, 32-slot RX ring, and 16-slot TX ring.
   - Ethernet II (`eth.c`), 32-entry ARP cache + responder (`arp.c`), IPv4 + RFC 1071 checksums + loopback (`ipv4.c`), and ICMP Echo Request/Reply (`icmp.c`).
   - Network syscalls (`SYS_NET_INFO`, `SYS_NET_CONFIG`, `SYS_NET_PING`), `/bin/ifconfig`, `/bin/ping`, and expanded 14-suite `/bin/abitest`.
-
-- **v0.10.0-10.2 (Current — Phase 10.2: `AF_INET` Socket Dispatcher, Kernel UDP, DHCP, & DNS)**:
-  - Unified `AF_UNIX` + `AF_INET` socket router (`kernel/net/socket.c`) and syscalls `SYS_SENDTO` (`72`), `SYS_RECVFROM` (`73`), `SYS_GETSOCKNAME` (`74`), `SYS_GETPEERNAME` (`75`), `SYS_SETSOCKOPT` (`76`), `SYS_GETSOCKOPT` (`77`).
-  - Kernel UDP (`kernel/net/udp.c`) with RFC 768 checksums, ephemeral port allocator, broadcast TX/RX (`SO_BROADCAST`), receive timeouts (`SO_RCVTIMEO`), and `SYS_POLL` integration.
-  - Full `mlibc` `AF_INET` socket sysdeps (`sys_sendto`, `sys_recvfrom`, `sys_msg_send`, `sys_msg_recv`, `sys_sockname`, `sys_peername`, `sys_setsockopt`, `sys_getsockopt`) enabling standard POSIX `getaddrinfo()`.
-  - User-space `/bin/dhcpc` (managed by `eagled` PID 1, replacing hardcoded `eth0` IPs and generating `/etc/resolv.conf`), `/bin/nslookup`, `/mnt/bin/udp_test`, and 15-suite `/bin/abitest`.
-  - Fixed PID 1 assignment (spawn `eagled` before `netrx` kernel thread) and guarded `SIG_DFL`/`SIG_IGN` in `syscall.h`.
 
 ## Upcoming Milestones
 

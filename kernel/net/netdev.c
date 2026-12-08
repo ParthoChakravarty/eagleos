@@ -20,7 +20,6 @@ void net_init(void)
     memset(netdevs, 0, sizeof(netdevs));
     arp_init();
     icmp_init();
-    udp_init();
 }
 
 bool netdev_register(struct netdev *dev)

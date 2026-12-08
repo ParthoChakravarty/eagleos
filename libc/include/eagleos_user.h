@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.10.0 ABI: 0..77) */
+/* Syscall wrappers (v0.10.0 ABI: 0..71) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);
@@ -40,22 +40,16 @@ int sys_gettid(void);
 int sys_futex_wait(volatile int *addr, int expected, const struct eagleos_timespec *timeout);
 int sys_futex_wake(volatile int *addr, int max_wake);
 int sys_socket(int domain, int type, int protocol);
-int sys_bind(int fd, const void *addr, size_t addrlen);
+int sys_bind(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen);
 int sys_listen(int fd, int backlog);
-int sys_accept(int fd, void *addr, uint32_t *addrlen, uint32_t flags);
-int sys_connect(int fd, const void *addr, size_t addrlen);
+int sys_accept(int fd, struct eagleos_sockaddr_un *addr, uint32_t *addrlen, uint32_t flags);
+int sys_connect(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen);
 int sys_socketpair(int domain, int type, int protocol, int fds[2]);
 int sys_shutdown(int fd, int how);
 int sys_poll(struct eagleos_pollfd *fds, size_t nfds, int timeout_ms);
 int sys_net_info(uint32_t index, struct eagleos_net_info *out);
 int sys_net_config(const struct eagleos_net_config *cfg);
 int sys_net_ping(struct eagleos_ping_req *req);
-int64_t sys_sendto(int fd, const void *buf, size_t len, uint32_t flags, const void *addr, size_t addrlen);
-int64_t sys_recvfrom(int fd, void *buf, size_t len, uint32_t flags, void *addr, uint32_t *addrlen);
-int sys_getsockname(int fd, void *addr, uint32_t *addrlen);
-int sys_getpeername(int fd, void *addr, uint32_t *addrlen);
-int sys_setsockopt(int fd, int level, int optname, const void *optval, size_t optlen);
-int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optlen);
 int64_t sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_getpid(void);

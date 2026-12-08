@@ -36,7 +36,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.10.0-10.2"
+#define EAGLEOS_VERSION "0.10.0-10.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -264,6 +264,8 @@ void kmain(void)
 
     __asm__ volatile ("sti" ::: "memory");
 
+    net_start_rx_thread();
+
     if (vfs_ready && sched_ready) {
         const char *pid1_path = "/bin/eagled";
         const char *eagled_argv[] = { "/bin/eagled" };
@@ -274,7 +276,6 @@ void kmain(void)
             init_pid = process_spawn("/", "/bin/init", init_argv, 1U, NULL, 0U);
         }
         if (init_pid > 0) {
-            net_start_rx_thread();
             serial_write("[OK] Launched Ring 3 ");
             serial_write(pid1_path);
             serial_write(".\n");

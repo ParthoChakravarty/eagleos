@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.10.0-10.2 mlibc ABI self-tests...");
+    println("Running EagleOS v0.10.0-10.1 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -572,44 +572,6 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 10.1 L2/L3 net");
     if (!net_ok) { failures++; }
 
-
-    /* 15. Phase 10.2 AF_INET SOCK_DGRAM syscalls (SYS_SENDTO/RECVFROM/GETSOCKNAME/POLL) */
-    bool udp_ok = false;
-    {
-        int s1 = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_DGRAM, 0);
-        int s2 = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_DGRAM, 0);
-        if (s1 >= 0 && s2 >= 0) {
-            struct eagleos_sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = EAGLEOS_AF_INET;
-            sa.sin_port = 0U;
-            sa.sin_addr = 0x0100007FU; /* 127.0.0.1 in network byte order */
-
-            bool ok = (sys_bind(s1, &sa, sizeof(sa)) == 0);
-            struct eagleos_sockaddr_in bound;
-            uint32_t blen = (uint32_t)sizeof(bound);
-            ok = ok && (sys_getsockname(s1, &bound, &blen) == 0) && (bound.sin_port != 0U);
-            ok = ok && (sys_sendto(s2, "UDP!", 4U, 0U, &bound, sizeof(bound)) == 4);
-
-            struct eagleos_pollfd upfd = { s1, EAGLEOS_POLLIN, 0 };
-            ok = ok && (sys_poll(&upfd, 1U, 100) == 1) && ((upfd.revents & EAGLEOS_POLLIN) != 0);
-
-            char rbuf[16];
-            memset(rbuf, 0, sizeof(rbuf));
-            struct eagleos_sockaddr_in from;
-            uint32_t flen = (uint32_t)sizeof(from);
-            ok = ok && (sys_recvfrom(s1, rbuf, sizeof(rbuf), 0U, &from, &flen) == 4) &&
-                 (memcmp(rbuf, "UDP!", 4U) == 0) && (from.sin_addr == 0x0100007FU);
-
-            udp_ok = ok;
-        }
-        if (s1 >= 0) { (void)sys_close(s1); }
-        if (s2 >= 0) { (void)sys_close(s2); }
-    }
-    println(udp_ok ? "  [PASS] Phase 10.2 AF_INET UDP (bind/getsockname/sendto/poll/recvfrom)"
-                   : "  [FAIL] Phase 10.2 AF_INET UDP");
-    if (!udp_ok) { failures++; }
-
-    println(failures == 0 ? "All v0.10.0-10.2 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    println(failures == 0 ? "All v0.10.0-10.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }
