@@ -1,0 +1,18 @@
+# EagleOS interactive shell defaults.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOSTNAME="${HOSTNAME:-eagleos}"
+export TERM="${TERM:-linux}"
+export PS1='eagleos:\w# '
+umask 022
+
+alias ll='ls -lah'
+alias ..='cd ..'
+
+# Show the EagleOS logo and hardware/system summary automatically at login.
+case "$-" in
+  *i*)
+    if [ -x /usr/bin/fastfetch ]; then
+      /usr/bin/fastfetch --config /etc/fastfetch/config.jsonc
+    fi
+    ;;
+esac

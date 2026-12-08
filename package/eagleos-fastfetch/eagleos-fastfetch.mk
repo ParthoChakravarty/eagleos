@@ -1,0 +1,52 @@
+################################################################################
+# EagleOS Fastfetch
+################################################################################
+
+EAGLEOS_FASTFETCH_VERSION = 2.72.0
+EAGLEOS_FASTFETCH_SITE = https://github.com/fastfetch-cli/fastfetch.git
+EAGLEOS_FASTFETCH_SITE_METHOD = git
+EAGLEOS_FASTFETCH_LICENSE = MIT
+EAGLEOS_FASTFETCH_LICENSE_FILES = LICENSE
+
+# This build is deliberately console-only. Disable integrations that would
+# otherwise pull in graphics stacks, desktop services, GPU APIs or databases.
+EAGLEOS_FASTFETCH_CONF_OPTS += \
+	-DCMAKE_BUILD_TYPE=MinSizeRel \
+	-DIS_MUSL=ON \
+	-DENABLE_VULKAN=OFF \
+	-DENABLE_WAYLAND=OFF \
+	-DENABLE_XCB_RANDR=OFF \
+	-DENABLE_XRANDR=OFF \
+	-DENABLE_DRM=OFF \
+	-DENABLE_VADRM=OFF \
+	-DENABLE_VAX11=OFF \
+	-DENABLE_VDPAU=OFF \
+	-DENABLE_GIO=OFF \
+	-DENABLE_DCONF=OFF \
+	-DENABLE_EET=OFF \
+	-DENABLE_DBUS=OFF \
+	-DENABLE_SQLITE3=OFF \
+	-DENABLE_RPM=OFF \
+	-DENABLE_EGL=OFF \
+	-DENABLE_GLX=OFF \
+	-DENABLE_OPENCL=OFF \
+	-DENABLE_ELF=OFF \
+	-DENABLE_THREADS=OFF \
+	-DENABLE_IMAGE_LOGO=OFF \
+	-DENABLE_ZLIB=OFF \
+	-DENABLE_LTO=OFF \
+	-DENABLE_SYSTEM_YYJSON=OFF \
+	-DENABLE_ASAN=OFF \
+	-DENABLE_TRACER=OFF \
+	-DENABLE_EMBEDDED_PCIIDS=OFF \
+	-DENABLE_EMBEDDED_AMDGPUIDS=OFF \
+	-DENABLE_WORDEXP=OFF \
+	-DENABLE_LUA=OFF \
+	-DENABLE_LIBZFS=OFF \
+	-DENABLE_WCWIDTH=OFF \
+	-DBUILD_FLASHFETCH=OFF \
+	-DBUILD_TESTS=OFF \
+	-DSET_TWEAK=OFF \
+	-DINSTALL_LICENSE=OFF
+
+$(eval $(cmake-package))

@@ -1,0 +1,5 @@
+menu "EagleOS packages"
+
+source "$BR2_EXTERNAL_EAGLEOS_PATH/package/eagleos-fastfetch/Config.in"
+
+endmenu

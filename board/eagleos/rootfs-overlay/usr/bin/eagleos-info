@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/fastfetch --config /etc/fastfetch/config.jsonc "$@"
