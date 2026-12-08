@@ -47,6 +47,7 @@ void kpanic(const char *file, int line, const char *message)
     }
 
     smp_halt_other_cpus();
+    serial_force_unlock();
     console_force_unlock();
 
     console_write("\n========================================\n");

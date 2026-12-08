@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.19.0-19.1 — Intel High Definition Audio (HDA) Driver
+ * EagleOS v0.19.0 — Intel High Definition Audio (HDA) Driver
  * Supports PCI 04:03 controllers including Intel Sunrise Point-LP (8086:9D71)
  * with Realtek ALC3246 (0x10EC0256, Dell 1028:081A) and QEMU intel-hda / hda-duplex.
  *   - CORB/RIRB DMA command transport

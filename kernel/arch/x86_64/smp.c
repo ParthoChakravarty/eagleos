@@ -1,6 +1,6 @@
 /*
- * EagleOS v0.19.0 (Phase 19.1) — SMP Multi-Core AP Bring-Up, Per-CPU Architecture,
- * AP LAPIC Timers, & Synchronous IPI TLB Shootdowns.
+ * EagleOS v0.19.0 (Phase 19.2) — SMP Multi-Core AP Bring-Up, Per-CPU Execution,
+ * AP LAPIC Timers, Reschedule IPIs, & IRQ-Safe Synchronous IPI TLB Shootdowns.
  */
 #include <eagleos/smp.h>
 #include <eagleos/console.h>
@@ -8,6 +8,7 @@
 #include <eagleos/idt.h>
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
+#include <eagleos/sched.h>
 #include <eagleos/serial.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/string.h>
@@ -43,6 +44,13 @@ static inline void smp_wrmsr(uint32_t msr, uint64_t value)
     uint32_t low  = (uint32_t)(value & 0xFFFFFFFFU);
     uint32_t high = (uint32_t)(value >> 32);
     __asm__ volatile ("wrmsr" : : "c"(msr), "a"(low), "d"(high) : "memory");
+}
+
+static inline uint64_t smp_read_rflags(void)
+{
+    uint64_t f;
+    __asm__ volatile ("pushfq\n\tpopq %0" : "=r"(f) : : "memory");
+    return f;
 }
 
 static inline void smp_load_gs_base(struct cpu_local *cpu)
@@ -97,8 +105,17 @@ void smp_init_bsp(void)
     memset(cpus, 0, sizeof(cpus));
     spinlock_init(&tlb_lock);
 
-    cpus[0].self         = &cpus[0];
-    cpus[0].cpu_index    = 0U;
+    for (uint32_t i = 0U; i < SMP_MAX_CPUS; i++) {
+        cpus[i].self         = &cpus[i];
+        cpus[i].cpu_index    = i;
+        cpus[i].current_slot = -1;
+        cpus[i].idle_slot    = -1;
+        cpus[i].prev_slot    = -1;
+    }
+
+    cpus[0].current_slot = 0;
+    cpus[0].idle_slot    = 1;
+    cpus[0].prev_slot    = -1;
     cpus[0].lapic_id     = 0U;
     cpus[0].processor_id = 0U;
     cpus[0].online       = 1U;
@@ -120,9 +137,34 @@ struct cpu_local *smp_current_cpu(void)
     return (ptr != NULL) ? ptr : &cpus[0];
 }
 
+struct cpu_local *smp_cpu_by_index(uint32_t cpu_index)
+{
+    if (cpu_index >= SMP_MAX_CPUS) { return NULL; }
+    return &cpus[cpu_index];
+}
+
 uint32_t smp_current_cpu_index(void)
 {
-    return smp_current_cpu()->cpu_index;
+    if (!smp_bsp_gs_ready) { return 0U; }
+    uint32_t idx;
+    __asm__ volatile ("movl %%gs:36, %0" : "=r"(idx));
+    return (idx < SMP_MAX_CPUS) ? idx : 0U;
+}
+
+int32_t smp_current_slot(void)
+{
+    if (!smp_bsp_gs_ready) { return 0; }
+    int32_t slot;
+    __asm__ volatile ("movl %%gs:24, %0" : "=r"(slot));
+    return slot;
+}
+
+int32_t smp_current_idle_slot(void)
+{
+    if (!smp_bsp_gs_ready) { return 1; }
+    int32_t slot;
+    __asm__ volatile ("movl %%gs:28, %0" : "=r"(slot));
+    return slot;
 }
 
 bool smp_is_bsp(void)
@@ -130,11 +172,12 @@ bool smp_is_bsp(void)
     return smp_current_cpu_index() == 0U;
 }
 
-/*
- * Application Processor (AP) entry point invoked by Limine MP protocol.
- * Limine enters with 64-bit long mode, higher-half mapping, interrupts disabled,
- * and a dedicated 64 KiB bootstrap stack per AP.
- */
+bool smp_cpu_is_online(uint32_t cpu_index)
+{
+    if (cpu_index >= SMP_MAX_CPUS) { return false; }
+    return __atomic_load_n(&cpus[cpu_index].online, __ATOMIC_ACQUIRE) != 0U;
+}
+
 static __attribute__((noreturn)) void smp_ap_entry(struct limine_mp_info *info)
 {
     __asm__ volatile ("cli" ::: "memory");
@@ -144,38 +187,36 @@ static __attribute__((noreturn)) void smp_ap_entry(struct limine_mp_info *info)
         for (;;) { __asm__ volatile ("cli; hlt" ::: "memory"); }
     }
 
-    /* 1. Adopt kernel PML4 and Write-Combining IA32_PAT configuration */
     if (vmm_is_initialized()) {
         vmm_switch_address_space(vmm_kernel_space());
         vmm_init_ap_pat();
     }
 
-    /* 2. Load this AP's private GDT, TSS, and 16 KiB IST1 double-fault stack */
     gdt_init_cpu(idx);
-
-    /* 3. Share the kernel's read-only IDT */
     idt_load();
-
-    /* 4. Enable FPU/SSE/FXSAVE on this AP */
     fpu_enable_hw();
 
-    /* 5. Anchor per-CPU cpu_local at IA32_GS_BASE (must follow gdt_load!) */
     cpus[idx].self      = &cpus[idx];
     cpus[idx].cpu_index = idx;
+    cpus[idx].prev_slot = -1;
     smp_load_gs_base(&cpus[idx]);
 
-    /* 6. Configure SYSCALL/SYSRET MSRs on this AP */
     syscall_init_cpu();
 
-    /* 7. Enable this AP's Local APIC and periodic 100 Hz LAPIC timer */
     (void)lapic_init_ap((uint8_t)IRQ_TIMER_VECTOR, TIMER_HZ, idx);
     cpus[idx].lapic_id = lapic_current_id();
 
-    /* 8. Announce AP online to BSP */
+    if (sched_is_initialized()) {
+        sched_ap_register(idx);
+    }
+
     __atomic_store_n(&cpus[idx].online, 1U, __ATOMIC_RELEASE);
     __atomic_fetch_add(&online_cpus, 1U, __ATOMIC_ACQ_REL);
 
-    /* 9. Enable interrupts so this AP services LAPIC timers and IPI TLB shootdowns */
+    if (sched_is_initialized()) {
+        sched_ap_enter();
+    }
+
     __asm__ volatile ("sti" ::: "memory");
     for (;;) {
         __asm__ volatile ("hlt" ::: "memory");
@@ -214,6 +255,9 @@ size_t smp_init(const struct limine_mp_response *mp_resp, bool verbose)
         memset(&cpus[idx], 0, sizeof(cpus[idx]));
         cpus[idx].self         = &cpus[idx];
         cpus[idx].cpu_index    = idx;
+        cpus[idx].current_slot = -1;
+        cpus[idx].idle_slot    = -1;
+        cpus[idx].prev_slot    = -1;
         cpus[idx].lapic_id     = info->lapic_id;
         cpus[idx].processor_id = info->processor_id;
         cpus[idx].online       = 0U;
@@ -221,7 +265,6 @@ size_t smp_init(const struct limine_mp_response *mp_resp, bool verbose)
         info->extra_argument = (uint64_t)idx;
         __atomic_store_n(&info->goto_address, smp_ap_entry, __ATOMIC_RELEASE);
 
-        /* Wait up to 250 ms for this AP to come online */
         for (uint32_t ms = 0U; ms < 250U; ms++) {
             if (__atomic_load_n(&cpus[idx].online, __ATOMIC_ACQUIRE) != 0U) {
                 break;
@@ -265,6 +308,9 @@ bool smp_get_cpu_info(size_t index, struct smp_cpu_info *out)
     out->online         = (__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) != 0U);
     out->is_bsp         = (index == 0U);
     out->timer_ticks    = __atomic_load_n(&c->timer_ticks, __ATOMIC_RELAXED);
+    out->busy_ticks     = __atomic_load_n(&c->busy_ticks, __ATOMIC_RELAXED);
+    out->idle_ticks     = __atomic_load_n(&c->idle_ticks, __ATOMIC_RELAXED);
+    out->ctx_switches   = __atomic_load_n(&c->ctx_switches, __ATOMIC_RELAXED);
     out->tlb_shootdowns = __atomic_load_n(&c->tlb_shootdowns, __ATOMIC_RELAXED);
     out->ipi_rescheds   = __atomic_load_n(&c->ipi_rescheds, __ATOMIC_RELAXED);
     return true;
@@ -277,15 +323,24 @@ uint64_t smp_total_tlb_shootdowns(void)
 
 void smp_on_timer_tick(void)
 {
-    struct cpu_local *c = smp_current_cpu();
-    __atomic_fetch_add(&c->timer_ticks, 1ULL, __ATOMIC_RELAXED);
+    uint32_t idx = smp_current_cpu_index();
+    __atomic_fetch_add(&cpus[idx].timer_ticks, 1ULL, __ATOMIC_RELAXED);
 }
 
-static inline uint64_t smp_read_rflags(void)
+void smp_account_tick(bool was_idle)
 {
-    uint64_t f;
-    __asm__ volatile ("pushfq\n\tpopq %0" : "=r"(f) : : "memory");
-    return f;
+    uint32_t idx = smp_current_cpu_index();
+    if (was_idle) {
+        __atomic_fetch_add(&cpus[idx].idle_ticks, 1ULL, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&cpus[idx].busy_ticks, 1ULL, __ATOMIC_RELAXED);
+    }
+}
+
+void smp_account_switch(void)
+{
+    uint32_t idx = smp_current_cpu_index();
+    __atomic_fetch_add(&cpus[idx].ctx_switches, 1ULL, __ATOMIC_RELAXED);
 }
 
 void smp_tlb_shootdown(uint64_t virt_addr, size_t page_count)
@@ -296,12 +351,6 @@ void smp_tlb_shootdown(uint64_t virt_addr, size_t page_count)
     }
     uint32_t expected_acks = on - 1U;
 
-    /*
-     * Disable local IRQs while holding tlb_lock so a timer tick can NEVER
-     * preempt the holder into another thread that faults (with IF=0) and
-     * spins forever on tlb_lock. Between retries, restore caller's IF so
-     * concurrent shootdown IPIs from another CPU can still be serviced.
-     */
     uint64_t saved_rflags = smp_read_rflags();
     for (;;) {
         __asm__ volatile ("cli" ::: "memory");
@@ -335,10 +384,18 @@ void smp_tlb_shootdown(uint64_t virt_addr, size_t page_count)
     }
 }
 
+void smp_send_resched_ipi(uint32_t target_cpu_index)
+{
+    if (target_cpu_index >= SMP_MAX_CPUS || !lapic_is_initialized()) { return; }
+    if (__atomic_load_n(&cpus[target_cpu_index].online, __ATOMIC_ACQUIRE) == 0U) { return; }
+    if (target_cpu_index == smp_current_cpu_index()) { return; }
+    lapic_send_ipi(cpus[target_cpu_index].lapic_id, (uint8_t)IRQ_IPI_RESCHED_VECTOR);
+}
+
 void smp_handle_tlb_ipi(void)
 {
-    uint64_t va = tlb_req_virt;
-    size_t pages = tlb_req_pages;
+    uint64_t va = __atomic_load_n(&tlb_req_virt, __ATOMIC_RELAXED);
+    size_t pages = __atomic_load_n(&tlb_req_pages, __ATOMIC_RELAXED);
 
     if (pages == 0U || pages > SMP_TLB_INVLPG_LIMIT) {
         smp_flush_cr3_local();
@@ -348,22 +405,22 @@ void smp_handle_tlb_ipi(void)
         }
     }
 
-    struct cpu_local *c = smp_current_cpu();
-    __atomic_fetch_add(&c->tlb_shootdowns, 1ULL, __ATOMIC_RELAXED);
+    uint32_t idx = smp_current_cpu_index();
+    __atomic_fetch_add(&cpus[idx].tlb_shootdowns, 1ULL, __ATOMIC_RELAXED);
     __atomic_fetch_add(&tlb_req_acks, 1U, __ATOMIC_RELEASE);
 }
 
 void smp_handle_resched_ipi(void)
 {
-    struct cpu_local *c = smp_current_cpu();
-    __atomic_fetch_add(&c->ipi_rescheds, 1ULL, __ATOMIC_RELAXED);
+    uint32_t idx = smp_current_cpu_index();
+    __atomic_fetch_add(&cpus[idx].ipi_rescheds, 1ULL, __ATOMIC_RELAXED);
 }
 
 __attribute__((noreturn)) void smp_handle_halt_ipi(void)
 {
     __asm__ volatile ("cli" ::: "memory");
-    struct cpu_local *c = smp_current_cpu();
-    __atomic_store_n(&c->online, 0U, __ATOMIC_RELEASE);
+    uint32_t idx = smp_current_cpu_index();
+    __atomic_store_n(&cpus[idx].online, 0U, __ATOMIC_RELEASE);
     for (;;) {
         __asm__ volatile ("cli; hlt" ::: "memory");
     }

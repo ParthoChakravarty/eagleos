@@ -14,6 +14,7 @@
 #define SERIAL_TX_TIMEOUT  100000U
 
 static spinlock_t serial_rx_lock = SPINLOCK_INIT;
+static spinlock_t serial_tx_lock = SPINLOCK_INIT;
 static volatile char rx_buffer[SERIAL_BUFFER_SIZE];
 static volatile uint8_t rx_head = 0;
 static volatile uint8_t rx_tail = 0;
@@ -91,6 +92,7 @@ static bool drain_rx(void)
 void serial_init(void)
 {
     spinlock_init(&serial_rx_lock);
+    spinlock_init(&serial_tx_lock);
     rx_head = 0;
     rx_tail = 0;
     previous_was_cr = false;
@@ -144,10 +146,9 @@ void serial_handle_irq(void)
     if (got_any) { sched_wake_console(); }
 }
 
-void serial_putc(char c)
+static void serial_putc_unlocked(char c)
 {
-    if (!serial_present) { return; }
-    if (c == '\n') { serial_putc('\r'); }
+    if (c == '\n') { serial_putc_unlocked('\r'); }
     for (uint32_t i = 0; i < SERIAL_TX_TIMEOUT; i++) {
         uint8_t lsr = inb(COM1 + 5);
         if (lsr == 0xFFU) { return; }
@@ -156,10 +157,25 @@ void serial_putc(char c)
     }
 }
 
+void serial_putc(char c)
+{
+    if (!serial_present) { return; }
+    uint64_t flags = spinlock_irq_save(&serial_tx_lock);
+    serial_putc_unlocked(c);
+    spinlock_irq_restore(&serial_tx_lock, flags);
+}
+
 void serial_write(const char *text)
 {
     if (!serial_present || text == 0) { return; }
-    while (*text != '\0') { serial_putc(*text++); }
+    uint64_t flags = spinlock_irq_save(&serial_tx_lock);
+    while (*text != '\0') { serial_putc_unlocked(*text++); }
+    spinlock_irq_restore(&serial_tx_lock, flags);
+}
+
+void serial_force_unlock(void)
+{
+    spinlock_init(&serial_tx_lock);
 }
 
 bool serial_try_getc(char *character)

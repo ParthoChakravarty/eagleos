@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.19.0-19.1 — /proc Virtual Filesystem
+ * EagleOS v0.19.0 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
@@ -135,15 +135,19 @@ static char proc_state_char(enum kthread_state st)
 
 static bool find_pid_info(uint32_t pid, struct kthread_info *out)
 {
-    struct kthread_info snap[SCHED_MAX_THREADS];
+    struct kthread_info *snap = (struct kthread_info *)kmalloc(SCHED_MAX_THREADS * sizeof(*snap));
+    if (snap == NULL) { return false; }
     size_t n = sched_snapshot(snap, SCHED_MAX_THREADS);
+    bool found = false;
     for (size_t i = 0U; i < n; i++) {
         if (snap[i].pid == pid) {
             if (out != NULL) { *out = snap[i]; }
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    kfree(snap);
+    return found;
 }
 
 static void format_proc_content(const struct proc_node_data *pd, struct proc_buf *b)
@@ -153,7 +157,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.19.0-19.1 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.19.0 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {
@@ -280,8 +284,8 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
         }
 
         case PROC_STAT: {
-            struct kthread_info snap[SCHED_MAX_THREADS];
-            size_t n = sched_snapshot(snap, SCHED_MAX_THREADS);
+            struct kthread_info *snap = (struct kthread_info *)kmalloc(SCHED_MAX_THREADS * sizeof(*snap));
+            size_t n = (snap != NULL) ? sched_snapshot(snap, SCHED_MAX_THREADS) : 0U;
             uint64_t running = 0ULL;
             uint64_t total_ticks = timer_get_ticks();
             for (size_t i = 0U; i < n; i++) {
@@ -289,24 +293,36 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
                     running++;
                 }
             }
+            if (snap != NULL) { kfree(snap); }
+
             size_t ncpus = smp_detected_count();
-            uint64_t sum_ticks = 0ULL;
+            uint64_t sum_busy = 0ULL, sum_idle = 0ULL, sum_ctxt = 0ULL;
             for (size_t ci = 0U; ci < ncpus; ci++) {
                 struct smp_cpu_info sci;
                 if (smp_get_cpu_info(ci, &sci) && sci.online) {
-                    sum_ticks += sci.timer_ticks;
+                    sum_busy += sci.busy_ticks;
+                    sum_idle += sci.idle_ticks;
+                    sum_ctxt += sci.ctx_switches;
                 }
             }
-            if (sum_ticks == 0ULL) { sum_ticks = total_ticks; }
+            if (sum_busy == 0ULL && sum_idle == 0ULL) { sum_busy = total_ticks; }
 
-            pb_puts(b, "cpu  "); pb_put_u64(b, sum_ticks); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
+            /* Linux-compatible /proc/stat: user nice system idle iowait irq softirq ... */
+            pb_puts(b, "cpu  "); pb_put_u64(b, sum_busy); pb_puts(b, " 0 0 ");
+            pb_put_u64(b, sum_idle); pb_puts(b, " 0 0 0 0 0 0\n");
             for (size_t ci = 0U; ci < ncpus; ci++) {
                 struct smp_cpu_info sci;
                 if (!smp_get_cpu_info(ci, &sci) || !sci.online) { continue; }
-                uint64_t ct = (sci.timer_ticks > 0ULL || ci > 0U) ? sci.timer_ticks : total_ticks;
+                uint64_t cb = sci.busy_ticks;
+                uint64_t id = sci.idle_ticks;
+                if (cb == 0ULL && id == 0ULL) {
+                    cb = (sci.timer_ticks > 0ULL || ci > 0U) ? sci.timer_ticks : total_ticks;
+                }
                 pb_puts(b, "cpu"); pb_put_u64(b, (uint64_t)ci); pb_putc(b, ' ');
-                pb_put_u64(b, ct); pb_puts(b, " 0 0 0 0 0 0 0 0 0\n");
+                pb_put_u64(b, cb); pb_puts(b, " 0 0 ");
+                pb_put_u64(b, id); pb_puts(b, " 0 0 0 0 0 0\n");
             }
+            pb_puts(b, "ctxt "); pb_put_u64(b, sum_ctxt); pb_putc(b, '\n');
             pb_puts(b, "cpus_online "); pb_put_u64(b, (uint64_t)smp_online_count()); pb_putc(b, '\n');
             pb_puts(b, "tlb_shootdowns "); pb_put_u64(b, smp_total_tlb_shootdowns()); pb_putc(b, '\n');
             pb_puts(b, "processes "); pb_put_u64(b, (uint64_t)n); pb_putc(b, '\n');
@@ -533,7 +549,8 @@ static int proc_root_lookup(struct vfs_node *dir, const char *name, struct vfs_n
 
 static size_t collect_unique_pids(uint32_t *pids_out, size_t max_pids)
 {
-    struct kthread_info snap[SCHED_MAX_THREADS];
+    struct kthread_info *snap = (struct kthread_info *)kmalloc(SCHED_MAX_THREADS * sizeof(*snap));
+    if (snap == NULL) { return 0U; }
     size_t n = sched_snapshot(snap, SCHED_MAX_THREADS);
     size_t count = 0U;
     for (size_t i = 0U; i < n && count < max_pids; i++) {
@@ -544,6 +561,7 @@ static size_t collect_unique_pids(uint32_t *pids_out, size_t max_pids)
         }
         if (!dup) { pids_out[count++] = pid; }
     }
+    kfree(snap);
     return count;
 }
 

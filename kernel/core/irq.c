@@ -67,6 +67,7 @@ void irq_dispatch(uint64_t vector)
     if (vector == IRQ_IPI_RESCHED_VECTOR) {
         smp_handle_resched_ipi();
         lapic_send_eoi();
+        sched_on_resched_ipi();
         return;
     }
     if (vector == IRQ_IPI_HALT_VECTOR) {
@@ -110,7 +111,7 @@ void irq_dispatch(uint64_t vector)
         pic_send_eoi(irq);
     }
 
-    if (is_timer && is_bsp) {
+    if (is_timer) {
         sched_on_tick();
     }
 }

@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.19.0-19.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.19.0 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -901,6 +901,57 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] Phase 19.1 SMP /proc/stat & IPI TLB shootdown stress");
     if (!smp_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.19.0-19.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 22. Phase 19.2 Parallel SMP Multi-Core Stress (4 forked workers + shared atomics + mmap/CoW) */
+    bool smp_par_ok = false;
+    {
+        volatile uint32_t *sh = (volatile uint32_t *)sys_mmap(
+            NULL, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+            EAGLEOS_MAP_SHARED | EAGLEOS_MAP_ANONYMOUS);
+        if (sh != NULL) {
+            sh[0] = 0U; /* atomic counter incremented by all 4 workers */
+            sh[1] = 0U; /* done workers */
+            int wpids[4] = { -1, -1, -1, -1 };
+            bool spawned = true;
+            for (int w = 0; w < 4; w++) {
+                int cpid = sys_fork();
+                if (cpid == 0) {
+                    /* Each worker exercises private CoW/mmap/mprotect + shared atomic contention */
+                    void *priv = sys_mmap(NULL, 8192U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                          EAGLEOS_MAP_PRIVATE | EAGLEOS_MAP_ANONYMOUS);
+                    if (priv == NULL) { sys_exit(2); }
+                    volatile uint32_t *pp = (volatile uint32_t *)priv;
+                    for (uint32_t k = 0U; k < 2500U; k++) {
+                        pp[k & 511U] = k ^ (uint32_t)(w * 31);
+                        __atomic_add_fetch(&sh[0], 1U, __ATOMIC_RELAXED);
+                    }
+                    if (sys_mprotect(priv, 8192U, EAGLEOS_PROT_READ) != 0) { sys_exit(3); }
+                    if (sys_munmap(priv, 8192U) != 0) { sys_exit(4); }
+                    __atomic_add_fetch(&sh[1], 1U, __ATOMIC_ACQ_REL);
+                    sys_exit(0);
+                } else if (cpid > 0) {
+                    wpids[w] = cpid;
+                } else {
+                    spawned = false;
+                    break;
+                }
+            }
+            bool all_zero = spawned;
+            for (int w = 0; w < 4; w++) {
+                if (wpids[w] > 0) {
+                    int wst = -1;
+                    if (sys_waitpid(wpids[w], &wst) != wpids[w] || wst != 0) {
+                        all_zero = false;
+                    }
+                }
+            }
+            smp_par_ok = all_zero && (sh[0] == 10000U) && (sh[1] == 4U);
+            (void)sys_munmap((void *)sh, 4096U);
+        }
+    }
+    println(smp_par_ok ? "  [PASS] Phase 19.2 Parallel SMP stress (4 concurrent workers, 10000 atomics, CoW/mmap)"
+                       : "  [FAIL] Phase 19.2 Parallel SMP stress");
+    if (!smp_par_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.19.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

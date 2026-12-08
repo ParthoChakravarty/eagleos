@@ -9,6 +9,7 @@
 #include <eagleos/heap.h>
 #include <eagleos/panic.h>
 #include <eagleos/pmm.h>
+#include <eagleos/smp.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/string.h>
 #include <eagleos/syscall.h>
@@ -37,6 +38,12 @@ struct kthread {
     uint32_t ppid;
     uint32_t pgid;
     enum kthread_state state;
+    int32_t on_cpu;
+    uint32_t last_cpu;
+    bool in_runq;
+    uint32_t runq_cpu;
+    int32_t rq_prev;
+    int32_t rq_next;
     uint64_t *rsp;
     void *stack_base;
     uint64_t kernel_stack_top;
@@ -77,17 +84,192 @@ extern void fork_child_return(const struct syscall_frame *frame) __attribute__((
 extern void fpu_save_state(void *buf512);
 extern void fpu_restore_state(const void *buf512);
 
+struct cpu_runq {
+    int32_t head;
+    int32_t tail;
+    uint32_t count;
+};
+
 static spinlock_t sched_lock = SPINLOCK_INIT;
 static struct kthread threads[SCHED_MAX_THREADS] __attribute__((aligned(16)));
+static struct cpu_runq cpu_rqs[SMP_MAX_CPUS];
 static uint8_t default_fpu_state[512] __attribute__((aligned(16)));
-static size_t current_slot = 0;
-static size_t idle_slot = 1;
 static uint32_t next_tid = 1;
 static volatile uint32_t console_wake_seq = 0;
 static volatile uint32_t i2c_hid_wake_seq = 0;
+static volatile bool sched_smp_enabled = false;
 static bool sched_ready = false;
 
-static void schedule_locked(void);
+static uint32_t schedule_locked(void);
+
+static inline size_t cur_slot(void)
+{
+    int32_t s = smp_current_slot();
+    return (s >= 0 && (size_t)s < SCHED_MAX_THREADS) ? (size_t)s : 0U;
+}
+
+static inline struct kthread *cur_thread(void)
+{
+    return &threads[cur_slot()];
+}
+
+static void mm_lock(struct vmm_address_space *space)
+{
+    if (space == NULL) { return; }
+    while (__atomic_exchange_n(&space->mm_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        if (sched_ready) { sched_yield(); }
+        else { __asm__ volatile ("pause" ::: "memory"); }
+    }
+}
+
+static void mm_unlock(struct vmm_address_space *space)
+{
+    if (space == NULL) { return; }
+    __atomic_store_n(&space->mm_busy, 0U, __ATOMIC_RELEASE);
+}
+
+static void sched_kick_cpus(uint32_t cpu_mask)
+{
+    if (cpu_mask == 0U || !__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t me = smp_current_cpu_index();
+    size_t det = smp_detected_count();
+    if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+    for (uint32_t c = 0U; c < (uint32_t)det; c++) {
+        if (c != me && (cpu_mask & (1U << c)) != 0U && smp_cpu_is_online(c)) {
+            smp_send_resched_ipi(c);
+        }
+    }
+}
+
+static void rq_init_all(void)
+{
+    for (uint32_t c = 0U; c < SMP_MAX_CPUS; c++) {
+        cpu_rqs[c].head  = -1;
+        cpu_rqs[c].tail  = -1;
+        cpu_rqs[c].count = 0U;
+    }
+}
+
+static void rq_push_locked(uint32_t cpu, size_t slot)
+{
+    if (cpu >= SMP_MAX_CPUS || slot >= SCHED_MAX_THREADS) { return; }
+    struct kthread *t = &threads[slot];
+    if (t->is_idle || t->in_runq || t->on_cpu >= 0) { return; }
+
+    struct cpu_runq *rq = &cpu_rqs[cpu];
+    t->rq_prev  = rq->tail;
+    t->rq_next  = -1;
+    t->in_runq  = true;
+    t->runq_cpu = cpu;
+
+    if (rq->tail >= 0) {
+        threads[rq->tail].rq_next = (int32_t)slot;
+    } else {
+        rq->head = (int32_t)slot;
+    }
+    rq->tail = (int32_t)slot;
+    rq->count++;
+}
+
+static void rq_remove_locked(size_t slot)
+{
+    if (slot >= SCHED_MAX_THREADS) { return; }
+    struct kthread *t = &threads[slot];
+    if (!t->in_runq) { return; }
+
+    struct cpu_runq *rq = &cpu_rqs[t->runq_cpu];
+    if (t->rq_prev >= 0) {
+        threads[t->rq_prev].rq_next = t->rq_next;
+    } else {
+        rq->head = t->rq_next;
+    }
+    if (t->rq_next >= 0) {
+        threads[t->rq_next].rq_prev = t->rq_prev;
+    } else {
+        rq->tail = t->rq_prev;
+    }
+    if (rq->count > 0U) { rq->count--; }
+    t->in_runq = false;
+    t->rq_prev = -1;
+    t->rq_next = -1;
+}
+
+static int32_t rq_pop_locked(uint32_t cpu)
+{
+    if (cpu >= SMP_MAX_CPUS) { return -1; }
+    struct cpu_runq *rq = &cpu_rqs[cpu];
+    int32_t slot = rq->head;
+    if (slot < 0) { return -1; }
+    rq_remove_locked((size_t)slot);
+    return slot;
+}
+
+static bool cpu_is_currently_idle_locked(uint32_t cpu_idx)
+{
+    struct cpu_local *cl = smp_cpu_by_index(cpu_idx);
+    if (cl == NULL || !smp_cpu_is_online(cpu_idx)) { return false; }
+    return (cl->idle_slot >= 0) && (cl->current_slot == cl->idle_slot);
+}
+
+static uint32_t enqueue_thread_locked(size_t slot)
+{
+    if (slot >= SCHED_MAX_THREADS) { return 0U; }
+    struct kthread *t = &threads[slot];
+    if (t->is_idle || t->in_runq || t->on_cpu >= 0) { return 0U; }
+
+    if (!__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE) || smp_online_count() <= 1U) {
+        rq_push_locked(0U, slot);
+        return 0U;
+    }
+
+    uint32_t me = smp_current_cpu_index();
+    uint32_t det = (uint32_t)smp_detected_count();
+    if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+
+    uint32_t target = 0U;
+    bool found_idle = false;
+    if (t->last_cpu < det && t->last_cpu != me && cpu_is_currently_idle_locked(t->last_cpu)) {
+        target = t->last_cpu;
+        found_idle = true;
+    } else {
+        for (uint32_t c = 0U; c < det; c++) {
+            if (c != me && cpu_is_currently_idle_locked(c)) {
+                target = c;
+                found_idle = true;
+                break;
+            }
+        }
+        if (!found_idle && cpu_is_currently_idle_locked(me)) {
+            target = me;
+            found_idle = true;
+        }
+    }
+
+    if (found_idle) {
+        rq_push_locked(target, slot);
+        return (target != me) ? (1U << target) : 0U;
+    }
+
+    uint32_t best = (t->last_cpu < det && smp_cpu_is_online(t->last_cpu)) ? t->last_cpu : 0U;
+    uint32_t best_cnt = cpu_rqs[best].count;
+    for (uint32_t c = 0U; c < det; c++) {
+        if (!smp_cpu_is_online(c)) { continue; }
+        if (cpu_rqs[c].count < best_cnt) {
+            best = c;
+            best_cnt = cpu_rqs[c].count;
+        }
+    }
+    rq_push_locked(best, slot);
+    return 0U;
+}
+
+static uint32_t make_ready_locked(size_t slot)
+{
+    threads[slot].state = KTHREAD_READY;
+    return enqueue_thread_locked(slot);
+}
 
 static void addr_space_ref(struct vmm_address_space *space)
 {
@@ -121,12 +303,31 @@ static void fd_table_unref(struct vfs_fd_table *fds)
     }
 }
 
+static uint32_t sched_finish_switch_locked(void)
+{
+    struct cpu_local *cpu = smp_current_cpu();
+    int32_t prev_idx = cpu->prev_slot;
+    if (prev_idx < 0) { return 0U; }
+    cpu->prev_slot = -1;
+
+    struct kthread *prev = &threads[prev_idx];
+    prev->on_cpu = -1;
+    if (prev->state == KTHREAD_READY && !prev->is_idle) {
+        return enqueue_thread_locked((size_t)prev_idx);
+    }
+    return 0U;
+}
+
 static void idle_thread_main(void *arg)
 {
     (void)arg;
     for (;;) {
-        sched_reap_zombies();
+        if (smp_is_bsp()) {
+            sched_reap_zombies();
+        }
+        __asm__ volatile ("cli" ::: "memory");
         if (sched_has_ready_work()) {
+            __asm__ volatile ("sti" ::: "memory");
             sched_yield();
         } else {
             __asm__ volatile ("sti\n\thlt" ::: "memory");
@@ -137,7 +338,8 @@ static void idle_thread_main(void *arg)
 static void user_process_entry(void *arg)
 {
     (void)arg;
-    struct kthread *cur = &threads[current_slot];
+    __asm__ volatile ("cli" ::: "memory");
+    struct kthread *cur = cur_thread();
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     vmm_switch_address_space(cur->addr_space);
@@ -149,7 +351,8 @@ static void user_process_entry(void *arg)
 static void fork_child_entry(void *arg)
 {
     (void)arg;
-    struct kthread *cur = &threads[current_slot];
+    __asm__ volatile ("cli" ::: "memory");
+    struct kthread *cur = cur_thread();
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     vmm_switch_address_space(cur->addr_space);
@@ -160,25 +363,46 @@ static void fork_child_entry(void *arg)
 
 void kthread_bootstrap(kthread_fn_t entry, void *arg)
 {
+    uint32_t kick = sched_finish_switch_locked();
     spinlock_release(&sched_lock);
     __asm__ volatile ("sti" ::: "memory");
+    sched_kick_cpus(kick);
     if (entry != NULL) { entry(arg); }
     sched_exit_current(0);
 }
 
-static size_t pick_next_slot_locked(void)
+static size_t pick_next_slot_locked(uint32_t cpu_idx, size_t prev_idx)
 {
-    for (size_t offset = 1U; offset <= SCHED_MAX_THREADS; offset++) {
-        size_t idx = (current_slot + offset) % SCHED_MAX_THREADS;
-        if (idx == idle_slot) { continue; }
-        if (threads[idx].state == KTHREAD_READY) { return idx; }
+    int32_t my_idle = smp_current_idle_slot();
+    size_t idle_idx = (my_idle >= 0 && (size_t)my_idle < SCHED_MAX_THREADS) ? (size_t)my_idle : 1U;
+
+    if (cpu_idx > 0U && !__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE)) {
+        return idle_idx;
     }
-    if (current_slot != idle_slot &&
-        (threads[current_slot].state == KTHREAD_READY ||
-         threads[current_slot].state == KTHREAD_RUNNING)) {
-        return current_slot;
+
+    int32_t picked = rq_pop_locked(cpu_idx);
+    if (picked >= 0) { return (size_t)picked; }
+
+    uint32_t det = (uint32_t)smp_detected_count();
+    if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+    uint32_t donor = cpu_idx;
+    uint32_t max_q = 0U;
+    for (uint32_t c = 0U; c < det; c++) {
+        if (c != cpu_idx && cpu_rqs[c].count > max_q) {
+            max_q = cpu_rqs[c].count;
+            donor = c;
+        }
     }
-    return idle_slot;
+    if (max_q > 0U) {
+        picked = rq_pop_locked(donor);
+        if (picked >= 0) { return (size_t)picked; }
+    }
+
+    if (!threads[prev_idx].is_idle && threads[prev_idx].state == KTHREAD_READY) {
+        return prev_idx;
+    }
+
+    return idle_idx;
 }
 
 static void activate_thread_hw_state(struct kthread *prev, const struct kthread *next)
@@ -206,24 +430,36 @@ static void activate_thread_hw_state(struct kthread *prev, const struct kthread 
     }
 }
 
-static void schedule_locked(void)
+static uint32_t schedule_locked(void)
 {
-    size_t prev_idx = current_slot;
+    struct cpu_local *cpu = smp_current_cpu();
+    uint32_t cpu_idx = cpu->cpu_index;
+    size_t prev_idx = (size_t)cpu->current_slot;
     struct kthread *prev = &threads[prev_idx];
-    if (prev->state == KTHREAD_RUNNING) { prev->state = KTHREAD_READY; }
 
-    size_t next_idx = pick_next_slot_locked();
+    if (prev->state == KTHREAD_RUNNING) {
+        prev->state = KTHREAD_READY;
+    }
+
+    size_t next_idx = pick_next_slot_locked(cpu_idx, prev_idx);
     struct kthread *next = &threads[next_idx];
     next->state = KTHREAD_RUNNING;
     next->slice_remaining = SCHED_TIME_SLICE;
 
-    if (next_idx == prev_idx) { return; }
+    if (next_idx == prev_idx) {
+        return 0U;
+    }
 
-    current_slot = next_idx;
+    cpu->prev_slot = (int32_t)prev_idx;
+    cpu->current_slot = (int32_t)next_idx;
+    next->on_cpu = (int32_t)cpu_idx;
+    next->last_cpu = cpu_idx;
     next->switches++;
+    smp_account_switch();
 
     activate_thread_hw_state(prev, next);
     context_switch(&prev->rsp, next->rsp);
+    return sched_finish_switch_locked();
 }
 
 static int allocate_slot_locked(void)
@@ -232,6 +468,14 @@ static int allocate_slot_locked(void)
         if (threads[i].state == KTHREAD_UNUSED) { return (int)i; }
     }
     return -1;
+}
+
+static void init_thread_slot_defaults(struct kthread *t)
+{
+    memset(t, 0, sizeof(*t));
+    t->on_cpu  = -1;
+    t->rq_prev = -1;
+    t->rq_next = -1;
 }
 
 static void setup_thread_stack(struct kthread *t, void *stack_base, kthread_fn_t entry, void *arg)
@@ -258,23 +502,28 @@ bool sched_init(void)
 
     spinlock_init(&sched_lock);
     memset(threads, 0, sizeof(threads));
+    for (size_t i = 0U; i < SCHED_MAX_THREADS; i++) {
+        threads[i].on_cpu  = -1;
+        threads[i].rq_prev = -1;
+        threads[i].rq_next = -1;
+    }
+    rq_init_all();
     fpu_save_state(default_fpu_state);
 
-    /* Next user PID starts at 1 so /bin/init becomes POSIX PID 1! */
     next_tid = 1;
     console_wake_seq = 0;
+    __atomic_store_n(&sched_smp_enabled, false, __ATOMIC_RELEASE);
 
-    /* Slot 0: kernel bootstrap context (PID 0). */
     struct kthread *boot = &threads[0];
     boot->tid = 0;
     boot->ppid = 0;
     boot->state = KTHREAD_RUNNING;
+    boot->on_cpu = 0;
+    boot->last_cpu = 0;
     boot->slice_remaining = SCHED_TIME_SLICE;
     strlcpy(boot->cwd, "/", sizeof(boot->cwd));
     strlcpy(boot->name, "kernel", sizeof(boot->name));
-    current_slot = 0;
 
-    /* Slot 1: dedicated idle loop (PID 0). */
     void *idle_stack = kmalloc(KTHREAD_STACK_SIZE);
     if (idle_stack == NULL) { return false; }
 
@@ -282,15 +531,108 @@ bool sched_init(void)
     idle->tid = 0;
     idle->ppid = 0;
     idle->state = KTHREAD_READY;
+    idle->on_cpu = -1;
+    idle->last_cpu = 0;
     idle->slice_remaining = SCHED_TIME_SLICE;
     idle->is_idle = true;
     strlcpy(idle->cwd, "/", sizeof(idle->cwd));
-    strlcpy(idle->name, "idle", sizeof(idle->name));
+    strlcpy(idle->name, "idle/0", sizeof(idle->name));
     setup_thread_stack(idle, idle_stack, idle_thread_main, NULL);
-    idle_slot = 1;
+
+    struct cpu_local *bsp = smp_current_cpu();
+    bsp->current_slot = 0;
+    bsp->idle_slot    = 1;
+    bsp->prev_slot    = -1;
 
     sched_ready = true;
     return true;
+}
+
+void sched_ap_register(uint32_t cpu_index)
+{
+    if (!sched_ready || cpu_index == 0U || cpu_index >= SMP_MAX_CPUS) { return; }
+
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    int slot = allocate_slot_locked();
+    if (slot < 0) {
+        spinlock_irq_restore(&sched_lock, flags);
+        PANIC("No thread slot for AP idle thread");
+    }
+
+    struct kthread *idle = &threads[slot];
+    init_thread_slot_defaults(idle);
+    idle->tid             = 0U;
+    idle->pid             = 0U;
+    idle->ppid            = 0U;
+    idle->state           = KTHREAD_RUNNING;
+    idle->on_cpu          = (int32_t)cpu_index;
+    idle->last_cpu        = cpu_index;
+    idle->slice_remaining = SCHED_TIME_SLICE;
+    idle->is_idle         = true;
+    idle->stack_base      = NULL;
+    strlcpy(idle->cwd, "/", sizeof(idle->cwd));
+    strlcpy(idle->name, "idle/0", sizeof(idle->name));
+    if (cpu_index < 10U) {
+        idle->name[5] = (char)('0' + (char)cpu_index);
+    } else {
+        idle->name[5] = '1';
+        idle->name[6] = (char)('0' + (char)(cpu_index - 10U));
+        idle->name[7] = '\0';
+    }
+
+    struct cpu_local *ap = smp_current_cpu();
+    ap->current_slot = (int32_t)slot;
+    ap->idle_slot    = (int32_t)slot;
+    ap->prev_slot    = -1;
+    spinlock_irq_restore(&sched_lock, flags);
+}
+
+__attribute__((noreturn)) void sched_ap_enter(void)
+{
+    __asm__ volatile ("sti" ::: "memory");
+    idle_thread_main(NULL);
+    for (;;) { __asm__ volatile ("cli; hlt" ::: "memory"); }
+}
+
+void sched_enable_smp(void)
+{
+    if (!sched_ready || smp_online_count() <= 1U) { return; }
+    __atomic_store_n(&sched_smp_enabled, true, __ATOMIC_RELEASE);
+    uint32_t det = (uint32_t)smp_detected_count();
+    if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+    uint32_t mask = 0U;
+    for (uint32_t c = 1U; c < det; c++) {
+        if (smp_cpu_is_online(c)) { mask |= (1U << c); }
+    }
+    sched_kick_cpus(mask);
+}
+
+bool sched_is_smp_enabled(void)
+{
+    return __atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE);
+}
+
+void sched_on_resched_ipi(void)
+{
+    if (!sched_ready || !__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE)) { return; }
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    uint32_t kick = 0U;
+    if (cur_thread()->is_idle) {
+        uint32_t me = smp_current_cpu_index();
+        bool work = (cpu_rqs[me].count > 0U);
+        if (!work) {
+            uint32_t det = (uint32_t)smp_detected_count();
+            if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+            for (uint32_t c = 0U; c < det; c++) {
+                if (cpu_rqs[c].count > 0U) { work = true; break; }
+            }
+        }
+        if (work) {
+            kick = schedule_locked();
+        }
+    }
+    spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 bool sched_is_initialized(void) { return sched_ready; }
@@ -302,11 +644,10 @@ void sched_reap_zombies(void)
         void *stack_to_free = NULL;
         uint64_t flags = spinlock_irq_save(&sched_lock);
         for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-            if (i == current_slot) { continue; }
             struct kthread *t = &threads[i];
-            if (t->state == KTHREAD_ZOMBIE && !t->joinable) {
+            if (t->state == KTHREAD_ZOMBIE && !t->joinable && t->on_cpu < 0 && !t->in_runq) {
                 stack_to_free = t->stack_base;
-                memset(t, 0, sizeof(*t));
+                init_thread_slot_defaults(t);
                 t->state = KTHREAD_UNUSED;
                 break;
             }
@@ -334,21 +675,23 @@ int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinabl
     }
 
     struct kthread *t = &threads[slot];
-    memset(t, 0, sizeof(*t));
+    init_thread_slot_defaults(t);
     t->tid = next_tid++;
     t->pid = t->tid;
-    t->ppid = threads[current_slot].pid;
+    t->ppid = cur_thread()->pid;
     t->pgid = t->pid;
+    t->last_cpu = smp_current_cpu_index();
     t->is_thread_leader = true;
-    t->state = KTHREAD_READY;
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = joinable;
     strlcpy(t->cwd, "/", sizeof(t->cwd));
     strlcpy(t->name, (name != NULL && name[0] != '\0') ? name : "kthread", sizeof(t->name));
     setup_thread_stack(t, stack, entry, arg);
 
+    uint32_t kick = make_ready_locked((size_t)slot);
     int tid = (int)t->tid;
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return tid;
 }
 
@@ -426,15 +769,15 @@ int process_spawn(const char *cwd, const char *path, const char *const *argv, si
     }
 
     struct kthread *t = &threads[slot];
-    memset(t, 0, sizeof(*t));
+    init_thread_slot_defaults(t);
     space->brk_base = loaded.brk_start;
     space->brk_end = loaded.brk_start;
     space->mmap_next = USER_MMAP_BASE;
     t->tid = next_tid++;
     t->pid = t->tid;
-    t->ppid = threads[current_slot].pid;
+    t->ppid = cur_thread()->pid;
     t->pgid = t->pid;
-    t->state = KTHREAD_READY;
+    t->last_cpu = smp_current_cpu_index();
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = true;
     t->is_user = true;
@@ -448,29 +791,35 @@ int process_spawn(const char *cwd, const char *path, const char *const *argv, si
     strlcpy(t->name, basename_of(normalized), sizeof(t->name));
     setup_thread_stack(t, kstack, user_process_entry, NULL);
 
+    uint32_t kick = make_ready_locked((size_t)slot);
     int pid = (int)t->tid;
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return pid;
 }
 
 int process_fork(const struct syscall_frame *parent_frame)
 {
-    if (!sched_ready || parent_frame == NULL || !threads[current_slot].is_user) {
+    if (!sched_ready || parent_frame == NULL || !cur_thread()->is_user) {
         return -EINVAL;
     }
 
     sched_reap_zombies();
 
-    struct kthread *parent = &threads[current_slot];
+    struct kthread *parent = cur_thread();
 
-    /* Save parent's live FPU/SSE registers so the child inherits them cleanly. */
+    __asm__ volatile ("cli" ::: "memory");
     fpu_save_state(parent->fpu_state);
+    __asm__ volatile ("sti" ::: "memory");
 
     struct vmm_address_space *child_space =
         (struct vmm_address_space *)kcalloc(1U, sizeof(struct vmm_address_space));
     if (child_space == NULL) { return -ENOMEM; }
 
-    if (!vmm_clone_address_space_cow(child_space, parent->addr_space)) {
+    mm_lock(parent->addr_space);
+    bool cloned = vmm_clone_address_space_cow(child_space, parent->addr_space);
+    mm_unlock(parent->addr_space);
+    if (!cloned) {
         kfree(child_space);
         return -ENOMEM;
     }
@@ -511,12 +860,12 @@ int process_fork(const struct syscall_frame *parent_frame)
     }
 
     struct kthread *child = &threads[slot];
-    memset(child, 0, sizeof(*child));
+    init_thread_slot_defaults(child);
     child->tid = next_tid++;
     child->pid = child->tid;
     child->ppid = parent->pid;
     child->pgid = parent->pgid;
-    child->state = KTHREAD_READY;
+    child->last_cpu = smp_current_cpu_index();
     child->slice_remaining = SCHED_TIME_SLICE;
     child->joinable = true;
     child->is_user = true;
@@ -532,19 +881,21 @@ int process_fork(const struct syscall_frame *parent_frame)
     strlcpy(child->name, parent->name, sizeof(child->name));
     setup_thread_stack(child, kstack, fork_child_entry, NULL);
 
+    uint32_t kick = make_ready_locked((size_t)slot);
     int child_pid = (int)child->tid;
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return child_pid;
 }
 
 int process_execve(const char *path, const char *const *argv, size_t argc,
                    const char *const *envp, size_t envc, void *free_before_jump)
 {
-    if (!sched_ready || path == NULL || path[0] == '\0' || !threads[current_slot].is_user) {
+    if (!sched_ready || path == NULL || path[0] == '\0' || !threads[cur_slot()].is_user) {
         return -EINVAL;
     }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
 
     char normalized[VFS_PATH_MAX];
     int rc = vfs_normalize_path(cur->cwd, path, normalized, sizeof(normalized));
@@ -572,6 +923,7 @@ int process_execve(const char *path, const char *const *argv, size_t argc,
     new_space->brk_end = loaded.brk_start;
     new_space->mmap_next = USER_MMAP_BASE;
 
+    __asm__ volatile ("cli" ::: "memory");
     struct vmm_address_space *old_space = cur->addr_space;
     cur->addr_space = new_space;
     cur->user_entry_rip = loaded.entry_rip;
@@ -580,18 +932,18 @@ int process_execve(const char *path, const char *const *argv, size_t argc,
     cur->pending_signals = 0;
     memcpy(cur->fpu_state, default_fpu_state, sizeof(cur->fpu_state));
     strlcpy(cur->name, basename_of(normalized), sizeof(cur->name));
-
     vmm_switch_address_space(new_space);
-    addr_space_unref(old_space);
+    __asm__ volatile ("sti" ::: "memory");
 
+    addr_space_unref(old_space);
     if (cur->fd_table != NULL) { vfs_close_cloexec(cur->fd_table); }
+    if (free_before_jump != NULL) { kfree(free_before_jump); }
+
+    __asm__ volatile ("cli" ::: "memory");
     gdt_set_kernel_stack(cur->kernel_stack_top);
     syscall_set_kernel_stack(cur->kernel_stack_top);
     write_fs_base_msr(0ULL);
     fpu_restore_state(cur->fpu_state);
-
-    if (free_before_jump != NULL) { kfree(free_before_jump); }
-    /* Never returns on success: jumps straight into the new Ring 3 image. */
     enter_usermode(loaded.entry_rip, loaded.user_rsp);
 }
 
@@ -599,7 +951,8 @@ int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
 {
     if (!sched_ready || (pid == 0 || pid < -1)) { return -EINVAL; }
 
-    uint32_t my_pid = threads[current_slot].pid;
+    size_t my_slot = cur_slot();
+    uint32_t my_pid = threads[my_slot].pid;
 
     for (;;) {
         uint64_t flags = spinlock_irq_save(&sched_lock);
@@ -608,7 +961,7 @@ int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
         bool has_matching_child = false;
 
         for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-            if (i == current_slot || threads[i].state == KTHREAD_UNUSED || !threads[i].joinable) {
+            if (i == my_slot || threads[i].state == KTHREAD_UNUSED || !threads[i].joinable) {
                 continue;
             }
 
@@ -621,7 +974,7 @@ int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
 
             if (!match) { continue; }
             has_matching_child = true;
-            if (threads[i].state == KTHREAD_ZOMBIE) {
+            if (threads[i].state == KTHREAD_ZOMBIE && threads[i].on_cpu < 0 && !threads[i].in_runq) {
                 zombie_slot = (int)i;
                 break;
             }
@@ -631,7 +984,7 @@ int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
             int reaped_pid = (int)threads[zombie_slot].pid;
             int exit_code = threads[zombie_slot].exit_code;
             void *stack_to_free = threads[zombie_slot].stack_base;
-            memset(&threads[zombie_slot], 0, sizeof(struct kthread));
+            init_thread_slot_defaults(&threads[zombie_slot]);
             threads[zombie_slot].state = KTHREAD_UNUSED;
             spinlock_irq_restore(&sched_lock, flags);
 
@@ -655,11 +1008,12 @@ int process_waitpid(int pid, int *status_out, uint32_t wait_flags)
             return -EINTR;
         }
 
-        threads[current_slot].waiting_child = true;
-        threads[current_slot].wait_target_pid = pid;
-        threads[current_slot].state = KTHREAD_BLOCKED;
-        schedule_locked();
+        threads[my_slot].waiting_child = true;
+        threads[my_slot].wait_target_pid = pid;
+        threads[my_slot].state = KTHREAD_BLOCKED;
+        uint32_t kick = schedule_locked();
         spinlock_irq_restore(&sched_lock, flags);
+        sched_kick_cpus(kick);
     }
 }
 
@@ -672,7 +1026,7 @@ int kthread_join(int tid)
 
 int process_clone_thread(uint64_t entry_rip, uint64_t user_rsp, uint64_t fs_base)
 {
-    if (!sched_ready || !threads[current_slot].is_user ||
+    if (!sched_ready || !threads[cur_slot()].is_user ||
         entry_rip == 0 || entry_rip >= 0x0000800000000000ULL ||
         user_rsp == 0 || user_rsp >= 0x0000800000000000ULL ||
         fs_base >= 0x0000800000000000ULL) {
@@ -681,7 +1035,7 @@ int process_clone_thread(uint64_t entry_rip, uint64_t user_rsp, uint64_t fs_base
 
     sched_reap_zombies();
 
-    struct kthread *parent = &threads[current_slot];
+    struct kthread *parent = &threads[cur_slot()];
     void *kstack = kmalloc(KTHREAD_STACK_SIZE);
     if (kstack == NULL) { return -ENOMEM; }
 
@@ -697,12 +1051,12 @@ int process_clone_thread(uint64_t entry_rip, uint64_t user_rsp, uint64_t fs_base
     fd_table_ref(parent->fd_table);
 
     struct kthread *t = &threads[slot];
-    memset(t, 0, sizeof(*t));
+    init_thread_slot_defaults(t);
     t->tid = next_tid++;
     t->pid = parent->pid;
     t->ppid = parent->ppid;
     t->pgid = parent->pgid;
-    t->state = KTHREAD_READY;
+    t->last_cpu = smp_current_cpu_index();
     t->slice_remaining = SCHED_TIME_SLICE;
     t->joinable = false;
     t->is_user = true;
@@ -719,8 +1073,10 @@ int process_clone_thread(uint64_t entry_rip, uint64_t user_rsp, uint64_t fs_base
     strlcpy(t->name, parent->name, sizeof(t->name));
     setup_thread_stack(t, kstack, user_process_entry, NULL);
 
+    uint32_t kick = make_ready_locked((size_t)slot);
     int child_tid = (int)t->tid;
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return child_tid;
 }
 
@@ -729,13 +1085,13 @@ void sched_exit_thread(void)
 {
     if (!sched_ready) { PANIC("sched_exit_thread called before sched_init"); }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
     if (cur->is_idle) { PANIC("Idle thread attempted to exit"); }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
     bool siblings_alive = false;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (i != current_slot &&
+        if (i != cur_slot() &&
             threads[i].state != KTHREAD_UNUSED &&
             threads[i].state != KTHREAD_ZOMBIE &&
             threads[i].is_user &&
@@ -772,7 +1128,7 @@ void sched_exit_current(int exit_code)
 {
     if (!sched_ready) { PANIC("sched_exit_current called before sched_init"); }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
     if (cur->is_idle) { PANIC("Idle thread attempted to exit"); }
 
     uint32_t dying_pid = cur->pid;
@@ -785,29 +1141,45 @@ void sched_exit_current(int exit_code)
     struct vfs_fd_table *fds_to_drop[SCHED_MAX_THREADS];
     size_t drop_count = 0;
 
-    uint64_t flags = spinlock_irq_save(&sched_lock);
+    size_t my_slot = cur_slot();
     if (cur->is_user && dying_pid != 0U) {
-        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-            if (i == current_slot || threads[i].state == KTHREAD_UNUSED ||
-                !threads[i].is_user || threads[i].pid != dying_pid) {
-                continue;
+        for (uint32_t wait_try = 0U; wait_try < 200U; wait_try++) {
+            bool any_running_sibling = false;
+            uint32_t kill_kick = 0U;
+            uint64_t flags = spinlock_irq_save(&sched_lock);
+            for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+                if (i == my_slot || threads[i].state == KTHREAD_UNUSED ||
+                    threads[i].state == KTHREAD_ZOMBIE ||
+                    !threads[i].is_user || threads[i].pid != dying_pid) {
+                    continue;
+                }
+                if (threads[i].on_cpu >= 0) {
+                    threads[i].pending_signals |= (1ULL << (uint32_t)(SIGKILL - 1));
+                    kill_kick |= (1U << (uint32_t)threads[i].on_cpu);
+                    any_running_sibling = true;
+                    continue;
+                }
+                rq_remove_locked(i);
+                if (threads[i].addr_space != NULL || threads[i].fd_table != NULL) {
+                    spaces_to_drop[drop_count] = threads[i].addr_space;
+                    fds_to_drop[drop_count] = threads[i].fd_table;
+                    drop_count++;
+                    threads[i].addr_space = NULL;
+                    threads[i].fd_table = NULL;
+                }
+                threads[i].waiting_console = false;
+                threads[i].waiting_child = false;
+                threads[i].waiting_futex = false;
+                threads[i].joinable = false;
+                threads[i].is_thread_leader = false;
+                threads[i].state = KTHREAD_ZOMBIE;
             }
-            if (threads[i].addr_space != NULL || threads[i].fd_table != NULL) {
-                spaces_to_drop[drop_count] = threads[i].addr_space;
-                fds_to_drop[drop_count] = threads[i].fd_table;
-                drop_count++;
-                threads[i].addr_space = NULL;
-                threads[i].fd_table = NULL;
-            }
-            threads[i].waiting_console = false;
-            threads[i].waiting_child = false;
-            threads[i].waiting_futex = false;
-            threads[i].joinable = false;
-            threads[i].is_thread_leader = false;
-            threads[i].state = KTHREAD_ZOMBIE;
+            spinlock_irq_restore(&sched_lock, flags);
+            sched_kick_cpus(kill_kick);
+            if (!any_running_sibling) { break; }
+            sched_yield();
         }
     }
-    spinlock_irq_restore(&sched_lock, flags);
 
     struct vmm_address_space *my_space = cur->addr_space;
     struct vfs_fd_table *my_fds = cur->fd_table;
@@ -835,18 +1207,20 @@ void sched_exit_current(int exit_code)
     cur->exit_code = exit_code;
     cur->state = KTHREAD_ZOMBIE;
 
+    uint32_t wake_kick = 0U;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_child) {
             int want = threads[i].wait_target_pid;
             if ((want == -1 && threads[i].pid == parent_pid) ||
                 (want == (int)dying_pid)) {
                 threads[i].waiting_child = false;
-                threads[i].state = KTHREAD_READY;
+                wake_kick |= make_ready_locked(i);
             }
         }
     }
+    sched_kick_cpus(wake_kick);
 
-    schedule_locked();
+    (void)schedule_locked();
     PANIC("Returned to exited zombie thread");
 }
 
@@ -855,12 +1229,12 @@ void kthread_exit(void) { sched_exit_current(0); }
 
 int sched_futex_wait(uint64_t user_addr, int expected, uint64_t timeout_ms, bool has_timeout)
 {
-    if (!sched_ready || !threads[current_slot].is_user ||
+    if (!sched_ready || !threads[cur_slot()].is_user ||
         user_addr == 0 || (user_addr & 3ULL) != 0ULL) {
         return -EINVAL;
     }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
     if (!vmm_check_user_range(cur->addr_space, user_addr, sizeof(int), false)) {
         return -EFAULT;
     }
@@ -893,7 +1267,7 @@ int sched_futex_wait(uint64_t user_addr, int expected, uint64_t timeout_ms, bool
     cur->futex_timed_out = false;
     cur->wake_tick = has_timeout ? deadline : 0ULL;
     cur->state = KTHREAD_BLOCKED;
-    schedule_locked();
+    uint32_t kick = schedule_locked();
 
     bool timed_out = cur->futex_timed_out;
     cur->waiting_futex = false;
@@ -901,6 +1275,7 @@ int sched_futex_wait(uint64_t user_addr, int expected, uint64_t timeout_ms, bool
     cur->futex_key = 0ULL;
     cur->wake_tick = 0ULL;
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 
     if (timed_out) { return -ETIMEDOUT; }
     if (sched_has_pending_fatal_signal()) { return -EINTR; }
@@ -909,19 +1284,20 @@ int sched_futex_wait(uint64_t user_addr, int expected, uint64_t timeout_ms, bool
 
 int sched_futex_wake(uint64_t user_addr, int max_wake)
 {
-    if (!sched_ready || !threads[current_slot].is_user ||
+    if (!sched_ready || !threads[cur_slot()].is_user ||
         user_addr == 0 || (user_addr & 3ULL) != 0ULL) {
         return -EINVAL;
     }
     if (max_wake <= 0) { return 0; }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
     uint64_t phys_key = 0;
     if (!vmm_translate(cur->addr_space, user_addr, &phys_key)) {
         return 0;
     }
 
     int woke = 0;
+    uint32_t kick = 0U;
     uint64_t flags = spinlock_irq_save(&sched_lock);
     for (size_t i = 0; i < SCHED_MAX_THREADS && woke < max_wake; i++) {
         if (threads[i].state == KTHREAD_BLOCKED &&
@@ -930,20 +1306,17 @@ int sched_futex_wake(uint64_t user_addr, int max_wake)
             threads[i].waiting_futex = false;
             threads[i].futex_timed_out = false;
             threads[i].wake_tick = 0ULL;
-            threads[i].state = KTHREAD_READY;
+            kick |= make_ready_locked(i);
             woke++;
         }
     }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return woke;
 }
 
-int64_t process_brk(uint64_t new_brk)
+static int64_t process_brk_locked(struct kthread *cur, uint64_t new_brk)
 {
-    if (!sched_ready || !threads[current_slot].is_user || threads[current_slot].addr_space == NULL) {
-        return -EINVAL;
-    }
-    struct kthread *cur = &threads[current_slot];
     struct vmm_address_space *space = cur->addr_space;
 
     if (new_brk == 0) {
@@ -995,11 +1368,21 @@ int64_t process_brk(uint64_t new_brk)
     return (int64_t)space->brk_end;
 }
 
-int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset)
+int64_t process_brk(uint64_t new_brk)
 {
-    if (!sched_ready || !threads[current_slot].is_user || len == 0) { return -EINVAL; }
+    if (!sched_ready || !cur_thread()->is_user || cur_thread()->addr_space == NULL) {
+        return -EINVAL;
+    }
+    struct kthread *cur = cur_thread();
+    mm_lock(cur->addr_space);
+    int64_t rc = process_brk_locked(cur, new_brk);
+    mm_unlock(cur->addr_space);
+    return rc;
+}
 
-    struct kthread *cur = &threads[current_slot];
+static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t len,
+                                   uint32_t prot, uint32_t flags, int fd, int64_t offset)
+{
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
     if (aligned_len == 0 || aligned_len > (64ULL * 1024ULL * 1024ULL)) {
         return -ENOMEM;
@@ -1165,45 +1548,63 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
     return (int64_t)base;
 }
 
-int process_mprotect(uint64_t addr, size_t len, uint32_t prot)
+int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, int fd, int64_t offset)
 {
-    if (!sched_ready || !threads[current_slot].is_user || len == 0 ||
-        (addr & (VMM_PAGE_SIZE - 1ULL)) != 0) {
+    if (!sched_ready || !cur_thread()->is_user || cur_thread()->addr_space == NULL || len == 0) {
         return -EINVAL;
     }
+    struct kthread *cur = cur_thread();
+    mm_lock(cur->addr_space);
+    int64_t rc = process_mmap_locked(cur, addr, len, prot, flags, fd, offset);
+    mm_unlock(cur->addr_space);
+    return rc;
+}
+
+int process_mprotect(uint64_t addr, size_t len, uint32_t prot)
+{
+    if (!sched_ready || !cur_thread()->is_user || cur_thread()->addr_space == NULL ||
+        len == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0) {
+        return -EINVAL;
+    }
+    struct kthread *cur = cur_thread();
     bool writable = (prot & EAGLEOS_PROT_WRITE) != 0U;
     bool executable = (prot & EAGLEOS_PROT_EXEC) != 0U;
-    return vmm_protect_range(threads[current_slot].addr_space, addr, len, writable, executable)
-               ? 0 : -ENOMEM;
+    mm_lock(cur->addr_space);
+    bool ok = vmm_protect_range(cur->addr_space, addr, len, writable, executable);
+    mm_unlock(cur->addr_space);
+    return ok ? 0 : -ENOMEM;
 }
 
 int sched_set_fs_base(uint64_t fs_base)
 {
-    if (!sched_ready || !threads[current_slot].is_user) { return -EINVAL; }
+    if (!sched_ready || !cur_thread()->is_user) { return -EINVAL; }
     if (fs_base >= 0x0000800000000000ULL) { return -EINVAL; }
-    threads[current_slot].user_fs_base = fs_base;
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    cur_thread()->user_fs_base = fs_base;
     write_fs_base_msr(fs_base);
+    spinlock_irq_restore(&sched_lock, flags);
     return 0;
 }
 
 uint64_t sched_get_fs_base(void)
 {
-    if (!sched_ready || !threads[current_slot].is_user) { return 0ULL; }
-    return threads[current_slot].user_fs_base;
+    if (!sched_ready || !cur_thread()->is_user) { return 0ULL; }
+    return cur_thread()->user_fs_base;
 }
 
 int process_munmap(uint64_t addr, size_t len)
 {
-    if (!sched_ready || !threads[current_slot].is_user ||
+    if (!sched_ready || !cur_thread()->is_user || cur_thread()->addr_space == NULL ||
         len == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
         addr < USER_MMAP_BASE || addr >= USER_MMAP_LIMIT) {
         return -EINVAL;
     }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = cur_thread();
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
     if (aligned_len > USER_MMAP_LIMIT - addr) { return -EINVAL; }
 
+    mm_lock(cur->addr_space);
     for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
         uint64_t phys = 0;
         if (vmm_unmap_page_in(cur->addr_space, addr + off, &phys) && phys != 0ULL) {
@@ -1211,6 +1612,7 @@ int process_munmap(uint64_t addr, size_t len)
             if (pv != NULL) { (void)pmm_free_page(pv); }
         }
     }
+    mm_unlock(cur->addr_space);
     return 0;
 }
 
@@ -1224,21 +1626,22 @@ static inline uint64_t uncatchable_mask(void)
     return sig_bit(SIGKILL) | sig_bit(SIGSTOP);
 }
 
-static void deliver_signal_locked(struct kthread *t, int sig)
+static uint32_t deliver_signal_locked(size_t slot, int sig)
 {
+    struct kthread *t = &threads[slot];
     uint64_t bit = sig_bit(sig);
     if (sig != SIGKILL && (t->ignored_signals & bit) != 0ULL) {
-        return;
+        return 0U;
     }
     t->pending_signals |= bit;
-    /* Wake target only if the signal is currently deliverable (unblocked or SIGKILL). */
     if ((sig == SIGKILL || (t->blocked_signals & bit) == 0ULL) &&
         (t->state == KTHREAD_SLEEPING || t->state == KTHREAD_BLOCKED)) {
         t->waiting_console = false;
         t->waiting_child = false;
         t->waiting_futex = false;
-        t->state = KTHREAD_READY;
+        return make_ready_locked(slot);
     }
+    return 0U;
 }
 
 int sched_send_signal(int pid, int sig)
@@ -1248,8 +1651,10 @@ int sched_send_signal(int pid, int sig)
     }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    struct kthread *cur = &threads[current_slot];
+    size_t my_slot = cur_slot();
+    struct kthread *cur = &threads[my_slot];
     bool matched = false;
+    uint32_t kick = 0U;
 
     if (pid > 0) {
         for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
@@ -1258,7 +1663,7 @@ int sched_send_signal(int pid, int sig)
                 threads[i].is_user &&
                 ((int)threads[i].pid == pid || (int)threads[i].tid == pid)) {
                 matched = true;
-                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+                if (sig > 0) { kick |= deliver_signal_locked(i, sig); }
                 break;
             }
         }
@@ -1270,7 +1675,7 @@ int sched_send_signal(int pid, int sig)
                 threads[i].is_user &&
                 threads[i].pgid == target_pgid) {
                 matched = true;
-                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+                if (sig > 0) { kick |= deliver_signal_locked(i, sig); }
             }
         }
     } else if (pid < -1) {
@@ -1281,24 +1686,24 @@ int sched_send_signal(int pid, int sig)
                 threads[i].is_user &&
                 threads[i].pgid == target_pgid) {
                 matched = true;
-                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+                if (sig > 0) { kick |= deliver_signal_locked(i, sig); }
             }
         }
     } else {
-        /* pid == -1: all user processes except PID 1 and caller. */
         for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
             if (threads[i].state != KTHREAD_UNUSED &&
                 threads[i].state != KTHREAD_ZOMBIE &&
                 threads[i].is_user &&
                 threads[i].tid > 1U &&
-                i != current_slot) {
+                i != my_slot) {
                 matched = true;
-                if (sig > 0) { deliver_signal_locked(&threads[i], sig); }
+                if (sig > 0) { kick |= deliver_signal_locked(i, sig); }
             }
         }
     }
 
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
     return matched ? 0 : -ESRCH;
 }
 
@@ -1314,10 +1719,10 @@ int sched_set_sigaction(int sig, uint64_t handler)
     uint64_t bit = sig_bit(sig);
     uint64_t flags = spinlock_irq_save(&sched_lock);
     if (handler == SIG_IGN) {
-        threads[current_slot].ignored_signals |= bit;
-        threads[current_slot].pending_signals &= ~bit;
+        threads[cur_slot()].ignored_signals |= bit;
+        threads[cur_slot()].pending_signals &= ~bit;
     } else {
-        threads[current_slot].ignored_signals &= ~bit;
+        threads[cur_slot()].ignored_signals &= ~bit;
     }
     spinlock_irq_restore(&sched_lock, flags);
     return 0;
@@ -1325,12 +1730,12 @@ int sched_set_sigaction(int sig, uint64_t handler)
 
 int sched_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask)
 {
-    if (!sched_ready || !threads[current_slot].is_user) {
+    if (!sched_ready || !threads[cur_slot()].is_user) {
         return -EINVAL;
     }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
 
     if (old_mask != NULL) {
         *old_mask = cur->blocked_signals;
@@ -1357,12 +1762,12 @@ int sched_sigprocmask(int how, const uint64_t *new_mask, uint64_t *old_mask)
 
 int sched_setpgid(int pid, int pgid)
 {
-    if (!sched_ready || !threads[current_slot].is_user || pid < 0 || pgid < 0) {
+    if (!sched_ready || !threads[cur_slot()].is_user || pid < 0 || pgid < 0) {
         return -EINVAL;
     }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = &threads[cur_slot()];
     uint32_t target_pid = (pid == 0) ? cur->tid : (uint32_t)pid;
     uint32_t target_pgid = (pgid == 0) ? target_pid : (uint32_t)pgid;
 
@@ -1394,12 +1799,12 @@ int sched_setpgid(int pid, int pgid)
 
 int sched_getpgid(int pid)
 {
-    if (!sched_ready || !threads[current_slot].is_user || pid < 0) {
+    if (!sched_ready || !threads[cur_slot()].is_user || pid < 0) {
         return -EINVAL;
     }
 
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    uint32_t target_pid = (pid == 0) ? threads[current_slot].tid : (uint32_t)pid;
+    uint32_t target_pid = (pid == 0) ? threads[cur_slot()].tid : (uint32_t)pid;
 
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state != KTHREAD_UNUSED &&
@@ -1427,15 +1832,15 @@ static uint64_t fatal_signal_mask(uint64_t pending, uint64_t ignored, uint64_t b
 
 bool sched_has_pending_fatal_signal(void)
 {
-    if (!sched_ready || !threads[current_slot].is_user) { return false; }
-    struct kthread *cur = &threads[current_slot];
+    if (!sched_ready || !threads[cur_slot()].is_user) { return false; }
+    struct kthread *cur = &threads[cur_slot()];
     return fatal_signal_mask(cur->pending_signals, cur->ignored_signals, cur->blocked_signals) != 0ULL;
 }
 
 void sched_check_pending_signals(void)
 {
-    if (!sched_ready || !threads[current_slot].is_user) { return; }
-    struct kthread *cur = &threads[current_slot];
+    if (!sched_ready || !threads[cur_slot()].is_user) { return; }
+    struct kthread *cur = &threads[cur_slot()];
     uint64_t active = fatal_signal_mask(cur->pending_signals, cur->ignored_signals, cur->blocked_signals);
     if (active == 0ULL) { return; }
 
@@ -1451,30 +1856,30 @@ void sched_check_pending_signals(void)
     }
 }
 
-uint32_t sched_current_pid(void) { return sched_ready ? threads[current_slot].pid : 0; }
-uint32_t sched_current_tid(void) { return sched_ready ? threads[current_slot].tid : 0; }
-uint32_t sched_current_ppid(void) { return sched_ready ? threads[current_slot].ppid : 0; }
-const char *sched_current_name(void) { return sched_ready ? threads[current_slot].name : "kernel"; }
-bool sched_current_is_user(void) { return sched_ready && threads[current_slot].is_user; }
+uint32_t sched_current_pid(void) { return sched_ready ? threads[cur_slot()].pid : 0; }
+uint32_t sched_current_tid(void) { return sched_ready ? threads[cur_slot()].tid : 0; }
+uint32_t sched_current_ppid(void) { return sched_ready ? threads[cur_slot()].ppid : 0; }
+const char *sched_current_name(void) { return sched_ready ? threads[cur_slot()].name : "kernel"; }
+bool sched_current_is_user(void) { return sched_ready && threads[cur_slot()].is_user; }
 
 struct vmm_address_space *sched_current_address_space(void)
 {
     if (!sched_ready) { return vmm_kernel_space(); }
-    return (threads[current_slot].addr_space != NULL)
-               ? threads[current_slot].addr_space : vmm_kernel_space();
+    return (threads[cur_slot()].addr_space != NULL)
+               ? threads[cur_slot()].addr_space : vmm_kernel_space();
 }
 
 struct vfs_fd_table *sched_current_fd_table(void)
 {
     if (!sched_ready) { return vfs_kernel_fd_table(); }
-    return (threads[current_slot].fd_table != NULL)
-               ? threads[current_slot].fd_table : vfs_kernel_fd_table();
+    return (threads[cur_slot()].fd_table != NULL)
+               ? threads[cur_slot()].fd_table : vfs_kernel_fd_table();
 }
 
 const char *sched_current_cwd(void)
 {
-    if (!sched_ready || threads[current_slot].cwd[0] == '\0') { return "/"; }
-    return threads[current_slot].cwd;
+    if (!sched_ready || threads[cur_slot()].cwd[0] == '\0') { return "/"; }
+    return threads[cur_slot()].cwd;
 }
 
 int sched_set_current_cwd(const char *path)
@@ -1489,18 +1894,26 @@ int sched_set_current_cwd(const char *path)
     if (rc < 0) { return rc; }
     if (st.st_type != VFS_TYPE_DIR) { return -ENOTDIR; }
 
-    strlcpy(threads[current_slot].cwd, normalized, sizeof(threads[current_slot].cwd));
+    strlcpy(threads[cur_slot()].cwd, normalized, sizeof(threads[cur_slot()].cwd));
     return 0;
 }
 
 bool sched_has_ready_work(void)
 {
     if (!sched_ready) { return false; }
+    uint32_t me = smp_current_cpu_index();
+    if (me > 0U && !__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    bool found = false;
-    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (i == idle_slot || i == current_slot) { continue; }
-        if (threads[i].state == KTHREAD_READY) { found = true; break; }
+    bool found = (cpu_rqs[me].count > 0U);
+    if (!found) {
+        uint32_t det = (uint32_t)smp_detected_count();
+        if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+        for (uint32_t c = 0U; c < det; c++) {
+            if (cpu_rqs[c].count > 0U) { found = true; break; }
+        }
     }
     spinlock_irq_restore(&sched_lock, flags);
     return found;
@@ -1510,8 +1923,9 @@ void sched_yield(void)
 {
     if (!sched_ready) { return; }
     uint64_t flags = spinlock_irq_save(&sched_lock);
-    schedule_locked();
+    uint32_t kick = schedule_locked();
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 void sched_sleep_ms(uint64_t milliseconds)
@@ -1533,10 +1947,12 @@ void sched_sleep_ms(uint64_t milliseconds)
             spinlock_irq_restore(&sched_lock, flags);
             return;
         }
-        threads[current_slot].wake_tick = target_tick;
-        threads[current_slot].state = KTHREAD_SLEEPING;
-        schedule_locked();
+        struct kthread *cur = cur_thread();
+        cur->wake_tick = target_tick;
+        cur->state = KTHREAD_SLEEPING;
+        uint32_t kick = schedule_locked();
         spinlock_irq_restore(&sched_lock, flags);
+        sched_kick_cpus(kick);
     }
 }
 
@@ -1546,17 +1962,20 @@ void sched_wait_console_timeout(uint64_t deadline_tick, bool has_deadline)
 
     uint32_t seq_before = __atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = spinlock_irq_save(&sched_lock);
+    uint32_t kick = 0U;
     if (__atomic_load_n(&console_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
         !sched_has_pending_fatal_signal() &&
         (!has_deadline || timer_get_ticks() < deadline_tick)) {
-        threads[current_slot].waiting_console = true;
-        threads[current_slot].wake_tick = has_deadline ? deadline_tick : 0ULL;
-        threads[current_slot].state = KTHREAD_BLOCKED;
-        schedule_locked();
-        threads[current_slot].waiting_console = false;
-        threads[current_slot].wake_tick = 0ULL;
+        struct kthread *cur = cur_thread();
+        cur->waiting_console = true;
+        cur->wake_tick = has_deadline ? deadline_tick : 0ULL;
+        cur->state = KTHREAD_BLOCKED;
+        kick = schedule_locked();
+        cur->waiting_console = false;
+        cur->wake_tick = 0ULL;
     }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 void sched_wait_console(void)
@@ -1569,14 +1988,17 @@ void sched_wait_i2c_hid(void)
     if (!sched_ready) { __asm__ volatile ("sti\n\thlt" ::: "memory"); return; }
     uint32_t seq_before = __atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = spinlock_irq_save(&sched_lock);
+    uint32_t kick = 0U;
     if (__atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
         !sched_has_pending_fatal_signal()) {
-        threads[current_slot].waiting_i2c_hid = true;
-        threads[current_slot].state = KTHREAD_BLOCKED;
-        schedule_locked();
-        threads[current_slot].waiting_i2c_hid = false;
+        struct kthread *cur = cur_thread();
+        cur->waiting_i2c_hid = true;
+        cur->state = KTHREAD_BLOCKED;
+        kick = schedule_locked();
+        cur->waiting_i2c_hid = false;
     }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 void sched_wake_i2c_hid(void)
@@ -1584,13 +2006,15 @@ void sched_wake_i2c_hid(void)
     if (!sched_ready) { return; }
     uint64_t flags = spinlock_irq_save(&sched_lock);
     __atomic_add_fetch(&i2c_hid_wake_seq, 1U, __ATOMIC_RELEASE);
+    uint32_t kick = 0U;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_i2c_hid) {
             threads[i].waiting_i2c_hid = false;
-            threads[i].state = KTHREAD_READY;
+            kick |= make_ready_locked(i);
         }
     }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 void sched_wake_console(void)
@@ -1598,68 +2022,83 @@ void sched_wake_console(void)
     if (!sched_ready) { return; }
     uint64_t flags = spinlock_irq_save(&sched_lock);
     __atomic_add_fetch(&console_wake_seq, 1U, __ATOMIC_RELEASE);
+    uint32_t kick = 0U;
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_console) {
             threads[i].waiting_console = false;
             threads[i].wake_tick = 0ULL;
-            threads[i].state = KTHREAD_READY;
+            kick |= make_ready_locked(i);
         }
     }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 void sched_on_tick(void)
 {
     if (!sched_ready) { return; }
-    uint64_t flags = spinlock_irq_save(&sched_lock);
-    uint64_t now = timer_get_ticks();
+    bool is_bsp = smp_is_bsp();
+    uint32_t me = smp_current_cpu_index();
+    if (!is_bsp && !__atomic_load_n(&sched_smp_enabled, __ATOMIC_ACQUIRE)) {
+        smp_account_tick(true);
+        return;
+    }
 
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    uint32_t kick = 0U;
     bool woke_any = false;
-    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-        if (threads[i].state == KTHREAD_SLEEPING && now >= threads[i].wake_tick) {
-            threads[i].state = KTHREAD_READY;
-            woke_any = true;
-        } else if (threads[i].state == KTHREAD_BLOCKED &&
-                   threads[i].waiting_futex &&
-                   threads[i].wake_tick != 0ULL &&
-                   now >= threads[i].wake_tick) {
-            threads[i].waiting_futex = false;
-            threads[i].futex_timed_out = true;
-            threads[i].wake_tick = 0ULL;
-            threads[i].state = KTHREAD_READY;
-            woke_any = true;
-        } else if (threads[i].state == KTHREAD_BLOCKED &&
-                   threads[i].waiting_console &&
-                   threads[i].wake_tick != 0ULL &&
-                   now >= threads[i].wake_tick) {
-            threads[i].waiting_console = false;
-            threads[i].wake_tick = 0ULL;
-            threads[i].state = KTHREAD_READY;
-            woke_any = true;
+
+    if (is_bsp) {
+        uint64_t now = timer_get_ticks();
+        for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+            if (threads[i].state == KTHREAD_SLEEPING && now >= threads[i].wake_tick) {
+                kick |= make_ready_locked(i);
+                woke_any = true;
+            } else if (threads[i].state == KTHREAD_BLOCKED &&
+                       threads[i].waiting_futex &&
+                       threads[i].wake_tick != 0ULL &&
+                       now >= threads[i].wake_tick) {
+                threads[i].waiting_futex = false;
+                threads[i].futex_timed_out = true;
+                threads[i].wake_tick = 0ULL;
+                kick |= make_ready_locked(i);
+                woke_any = true;
+            } else if (threads[i].state == KTHREAD_BLOCKED &&
+                       threads[i].waiting_console &&
+                       threads[i].wake_tick != 0ULL &&
+                       now >= threads[i].wake_tick) {
+                threads[i].waiting_console = false;
+                threads[i].wake_tick = 0ULL;
+                kick |= make_ready_locked(i);
+                woke_any = true;
+            }
         }
     }
 
-    struct kthread *cur = &threads[current_slot];
+    struct kthread *cur = cur_thread();
     cur->ticks++;
+    smp_account_tick(cur->is_idle);
 
     bool should_preempt = false;
     if (cur->is_idle) {
-        should_preempt = woke_any;
+        should_preempt = woke_any || (cpu_rqs[me].count > 0U);
         if (!should_preempt) {
-            for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
-                if (i != idle_slot && threads[i].state == KTHREAD_READY) {
-                    should_preempt = true;
-                    break;
-                }
+            uint32_t det = (uint32_t)smp_detected_count();
+            if (det > SMP_MAX_CPUS) { det = SMP_MAX_CPUS; }
+            for (uint32_t c = 0U; c < det; c++) {
+                if (cpu_rqs[c].count > 0U) { should_preempt = true; break; }
             }
         }
     } else {
-        if (cur->slice_remaining > 0) { cur->slice_remaining--; }
-        if (cur->slice_remaining == 0) { should_preempt = true; }
+        if (cur->slice_remaining > 0U) { cur->slice_remaining--; }
+        if (cur->slice_remaining == 0U) { should_preempt = true; }
     }
 
-    if (should_preempt) { schedule_locked(); }
+    if (should_preempt) {
+        kick |= schedule_locked();
+    }
     spinlock_irq_restore(&sched_lock, flags);
+    sched_kick_cpus(kick);
 }
 
 size_t sched_snapshot(struct kthread_info *out, size_t max_entries)
@@ -1673,6 +2112,7 @@ size_t sched_snapshot(struct kthread_info *out, size_t max_entries)
         out[count].pid = threads[i].pid;
         out[count].ppid = threads[i].ppid;
         out[count].pgid = threads[i].pgid;
+        out[count].last_cpu = threads[i].last_cpu;
         out[count].state = threads[i].state;
         out[count].is_user = threads[i].is_user;
         out[count].ticks = threads[i].ticks;

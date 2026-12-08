@@ -22,6 +22,7 @@ struct vmm_address_space {
     uint64_t pml4_phys;
     spinlock_t lock;
     uint32_t refcount;
+    volatile uint32_t mm_busy;
     uint64_t brk_base;
     uint64_t brk_end;
     uint64_t mmap_next;

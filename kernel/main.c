@@ -47,7 +47,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.19.0-19.1"
+#define EAGLEOS_VERSION "0.19.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -443,6 +443,10 @@ void kmain(void)
             init_pid = process_spawn("/", "/bin/init", init_argv, 1U, NULL, 0U);
         }
         if (init_pid > 0) {
+            if (smp_online_count() > 1U) {
+                sched_enable_smp();
+                boot_log("[OK] Parallel SMP scheduler enabled across all online cores.\n");
+            }
             net_start_rx_thread();
             if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
             if (xhci_ready) { (void)usb_hotplug_start_thread(boot_verbose); }

@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SCHED_MAX_THREADS  64U
+#define SCHED_MAX_THREADS  96U
 #define SCHED_NAME_MAX     32U
 #define SCHED_TIME_SLICE   5U
 
@@ -29,6 +29,7 @@ struct kthread_info {
     uint32_t pid;
     uint32_t ppid;
     uint32_t pgid;
+    uint32_t last_cpu;
     enum kthread_state state;
     bool is_user;
     uint64_t ticks;
@@ -38,6 +39,13 @@ struct kthread_info {
 
 bool sched_init(void);
 bool sched_is_initialized(void);
+
+/* Phase 19.2 Parallel SMP scheduler bring-up */
+void sched_ap_register(uint32_t cpu_index);
+__attribute__((noreturn)) void sched_ap_enter(void);
+void sched_enable_smp(void);
+bool sched_is_smp_enabled(void);
+void sched_on_resched_ipi(void);
 
 int kthread_create(const char *name, kthread_fn_t entry, void *arg, bool joinable);
 int kthread_join(int tid);

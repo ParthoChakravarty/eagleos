@@ -103,8 +103,11 @@ void exception_handler(struct exception_frame *frame)
         frame->vector == 14 &&
         (frame->error_code & 0x7ULL) == 0x7ULL &&
         sched_is_initialized()) {
+        __asm__ volatile ("sti" ::: "memory");
         struct vmm_address_space *space = sched_current_address_space();
-        if (vmm_handle_cow_fault(space, cr2)) {
+        bool resolved = vmm_handle_cow_fault(space, cr2);
+        __asm__ volatile ("cli" ::: "memory");
+        if (resolved) {
             return; /* Resume user instruction transparently! */
         }
     }

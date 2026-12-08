@@ -34,7 +34,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.19.0-19.1"
+#define VERSION_STRING "0.19.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -162,6 +162,10 @@ static void diag_cpu(void)
     out_write(" online  (IPI TLB shootdowns: ");
     write_u64(smp_total_tlb_shootdowns()); out_write(")\n");
 
+    out_write("Scheduler:  ");
+    out_write(sched_is_smp_enabled() ? "Parallel SMP (per-CPU runqueues + work-stealing)\n"
+                                     : "Single-core BSP mode\n");
+
     for (size_t i = 0U; i < det; i++) {
         struct smp_cpu_info sci;
         if (!smp_get_cpu_info(i, &sci)) { continue; }
@@ -169,8 +173,11 @@ static void diag_cpu(void)
         out_write(sci.is_bsp ? " [BSP] " : " [AP ] ");
         out_write(sci.online ? "ONLINE  " : "OFFLINE ");
         out_write("LAPIC="); write_u64(sci.lapic_id);
-        out_write("  ticks="); write_u64(sci.timer_ticks);
-        out_write("  tlb_ipi="); write_u64(sci.tlb_shootdowns);
+        out_write(" busy="); write_u64(sci.busy_ticks);
+        out_write(" idle="); write_u64(sci.idle_ticks);
+        out_write(" sw="); write_u64(sci.ctx_switches);
+        out_write(" tlb="); write_u64(sci.tlb_shootdowns);
+        out_write(" ipi="); write_u64(sci.ipi_rescheds);
         out_putc('\n');
     }
 }
@@ -237,15 +244,18 @@ static void diag_ps(void)
     if (!sched_is_initialized()) { out_write("Scheduler is unavailable.\n"); return; }
     sched_reap_zombies();
 
-    struct kthread_info list[SCHED_MAX_THREADS];
+    struct kthread_info *list = (struct kthread_info *)kmalloc(SCHED_MAX_THREADS * sizeof(*list));
+    if (list == NULL) { out_write("Out of memory.\n"); return; }
     size_t count = sched_snapshot(list, SCHED_MAX_THREADS);
 
-    out_write("PID  PPID  RING  STATE     TICKS    SWITCHES  NAME\n");
+    out_write("PID  PPID  CPU  RING  STATE     TICKS    SWITCHES  NAME\n");
     for (size_t i = 0; i < count; i++) {
         write_u64(list[i].tid);
         out_write(list[i].tid < 10U ? "    " : "   ");
         write_u64(list[i].ppid);
         out_write(list[i].ppid < 10U ? "     " : "    ");
+        write_u64(list[i].last_cpu);
+        out_write(list[i].last_cpu < 10U ? "    " : "   ");
         out_write(list[i].is_user ? "R3    " : "R0    ");
         const char *st = kthread_state_name(list[i].state);
         out_write(st);
@@ -258,6 +268,7 @@ static void diag_ps(void)
         out_write(list[i].name);
         out_putc('\n');
     }
+    kfree(list);
 }
 
 static void diag_apic(void)
