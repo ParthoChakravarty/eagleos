@@ -639,6 +639,10 @@ int64_t vfs_lseek(struct vfs_fd_table *table, int fd, int64_t offset, int whence
     if (!vfs_ready) { return -EINVAL; }
     struct vfs_file *file = fd_get_file(table, fd);
     if (file == NULL) { return -EBADF; }
+    if (file->node == NULL || file->node->type == VFS_TYPE_PIPE) {
+        vfs_file_unref(file);
+        return -ESPIPE;
+    }
 
     uint64_t irq = spinlock_irq_save(&file->lock);
     int64_t base = 0;

@@ -1,31 +1,30 @@
-# EagleOS v0.8.0
+# EagleOS v0.8.1
 
 EagleOS is an experimental, freestanding x86-64 Unix-like operating system
 targeting POSIX.1-2024 source compatibility (Path A: native kernel + `mlibc`).
 
-## Highlights in v0.8.0
+## Highlights in v0.8.1
 
-- **`mlibc` Kernel ABI (45 Syscalls):** `IA32_FS_BASE` TLS (`SYS_TCB_SET`), CMOS RTC wall/monotonic clocks (`SYS_CLOCK_GETTIME`, `/bin/date`), `fstat`, `fcntl`/`O_CLOEXEC`, `getdents`, `uname`, `access`, `isatty`, `getuid`/`getgid`, `mprotect`, and 6-arg file-backed `mmap`.
-- **Automated `x86_64-eagleos` Cross-Toolchain:** `./toolchain/build-toolchain.sh` builds Binutils 2.43.1, GCC 14.4.0 (`c,c++` + `libgcc`), static `mlibc` 5.0.0 (`sysdeps/eagleos/`), and compiles standard C11 `userland/examples/mlibc_hello.c`.
-- **Automatic Display Resolution:** `limine.conf` auto-detects native UEFI GOP on real laptops (`1366x768`), while `make run` configures QEMU's virtual display to `800x600` EDID with `zoom-to-fit=on`.
-- **Ring 3 ABI Self-Tests (`/bin/abitest`):** Verifies TLS across `sleep`/`fork`, `O_CLOEXEC` across `execve`, RTC/monotonic clocks, `getdents`, `isatty`, file-backed `mmap`, and `mprotect`.
+- **Stabilized `mlibc` Runtime & Startup:** Added `LibraryGuard` in `sysdeps/eagleos/generic/entry.cpp` so `.init_array` runs `__mlibc_initLocale()` and populates `environ` (`getenv`/`env`), added `sys_sigaction`, `sys_sigprocmask`, `sys_umask`, `sys_readlink`/`sys_readlinkat`, and userspace `*at()` path tracking (`sys_openat`, `sys_mkdirat`, `sys_unlinkat`, `sys_faccessat`, `sys_stat(fd_path)`).
+- **POSIX Pipe/TTY Seek Semantics:** `vfs_lseek()` and `SYS_LSEEK` now return `-ESPIPE` on pipes and `/dev/tty`, eliminating `io_seek() error 9` and stdio flush warnings in piped `mlibc` binaries.
+- **Split RAMFS + Persistent `ext2` Userland (`/bin:/mnt/bin`):** Minimal boot initramfs (`/bin/init`, `/bin/sh`, native coreutils, stripped `mlibc_hello`, 33-applet static `toybox`, `/etc/localtime`), with heavier ports (`lua`, `awk`, `dash`, `kilo`, `tr`) seeded from `diskfs/bin/` into `/mnt/bin` on persistent `ext2` and resolved via `PATH=/bin:/mnt/bin` (including `/bin/sh` Tab completion).
+- **Reproducible Toolchain Sync:** `./toolchain/build-toolchain.sh --from=3` and `--from=5` automatically sync `toolchain/mlibc-sysdeps/eagleos` into `toolchain/src/mlibc` and strip `mlibc_hello`.
+- **Ring 3 ABI Self-Tests (`/bin/abitest`):** Verifies TLS across `sleep`/`fork`, `O_CLOEXEC` across `execve`, RTC/monotonic clocks, `getdents`, `isatty`, pipe `-ESPIPE` seek behavior, file-backed `mmap`, and `mprotect`.
 
 ## Build & Run on Fedora 45
 
 ```sh
 make clean
+make disk
 make
 make check
 make run
 ```
 
-## Build the `x86_64-eagleos` Cross-Toolchain & `mlibc`
+## Rebuild Static `mlibc` (After Copying Local Toolchain Cache)
 
 ```sh
-sudo dnf install gcc gcc-c++ make bison flex texinfo gmp-devel mpfr-devel libmpc-devel \
-    meson ninja-build python3 git curl xz
-make toolchain
-make clean && make && make run
+./toolchain/build-toolchain.sh --from=5
+./scripts/reconfigure-toybox.sh
+make disk && make && make check && make run
 ```
-
-Then run `mlibc_hello` inside EagleOS!

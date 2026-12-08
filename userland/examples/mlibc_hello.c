@@ -1,9 +1,10 @@
 /*
- * EagleOS v0.8.0 mlibc verification program.
+ * EagleOS v0.8.1 mlibc verification program.
  * Compiled with x86_64-eagleos-gcc against static mlibc (standard C11 + POSIX).
  */
 #include <dirent.h>
 #include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,10 @@ int main(int argc, char **argv)
     printf("=== Hello from standard C11 + mlibc on EagleOS! ===\n");
     printf("argc=%d, argv[0]=%s, pid=%d, ppid=%d, uid=%u\n",
            argc, argc > 0 ? argv[0] : "(null)", (int)getpid(), (int)getppid(), (unsigned)getuid());
+
+    const char *path_env = getenv("PATH");
+    const char *loc = setlocale(LC_ALL, "");
+    printf("PATH=%s, locale=%s\n", path_env ? path_env : "(null)", loc ? loc : "(null)");
 
     struct utsname u;
     if (uname(&u) == 0) {

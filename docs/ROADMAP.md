@@ -12,13 +12,20 @@ open-source software compiles cleanly for EagleOS.
 - **v0.1.0 – v0.5.0** — Limine boot, GDT/TSS/IDT, LAPIC/IOAPIC, spinlocks, 4-level VMM, kernel heap, preemptive scheduler, VFS/RAMFS/initramfs, Ring 3 isolation, `SYSCALL`/`SYSRET`/`SWAPGS`, ELF64 loader (`AT_EXECFN`), initial `/bin/*` userland.
 - **v0.6.0** — PID 1 `/bin/init`, `fork()` + CoW paging, `execve()`, `pipe()`, `brk()`/`malloc()`, `mmap()`/`munmap()`, `FXSAVE`/`FXRSTOR`, POSIX signals, TTY `termios`/`winsize`, full-screen dark-slate UTF-8 anti-aliased console (`make font` supports Fira Code), upgraded `/bin/sh`.
 - **v0.7.0** — PCI enumeration (`pci`/`lspci`), `VirtIO-blk` (`/dev/vda`), VFS mount table (`/` RAMFS, `/dev` devfs, `/mnt` `ext2`), full read/write `ext2` with POSIX hardlinks (`/bin/ln`, verified with `e2fsck -fn`), RAM shadow backbuffer for instant bare-metal scrolling.
-- **v0.8.0 (Current — `mlibc` Kernel ABI & `x86_64-eagleos` Cross-Toolchain)**:
+- **v0.8.0 (`mlibc` Kernel ABI & `x86_64-eagleos` Cross-Toolchain)**:
   - Per-thread Thread-Local Storage (`SYS_TCB_SET` saving/restoring `IA32_FS_BASE` across context switches and `fork()`).
   - CMOS RTC driver (`kernel/drivers/rtc.c`) powering `SYS_CLOCK_GETTIME` (`CLOCK_REALTIME` & `CLOCK_MONOTONIC`) and `/bin/date`.
   - Full `mlibc` POSIX ABI extensions: `SYS_FSTAT`, `SYS_FCNTL` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, `O_CLOEXEC` enforced in `execve`), `SYS_GETDENTS`, `SYS_UNAME`, `SYS_GETUID`/`GETEUID`/`GETGID`/`GETEGID`, `SYS_ACCESS`, `SYS_ISATTY`, `SYS_MPROTECT`, and 6-argument file-backed `SYS_MMAP`.
   - Automatic display resolution: `limine.conf` auto-detects native UEFI GOP (`1366x768` on laptops) while QEMU advertises `800x600` EDID with `zoom-to-fit=on`.
   - Complete `toolchain/mlibc-sysdeps/eagleos/` backend + automated `./toolchain/build-toolchain.sh` building Binutils 2.43.1, GCC 14.4.0 (`c,c++` + `libgcc`), static `mlibc` 5.0.0, and the standard C11 verification binary `userland/examples/mlibc_hello.c`.
   - Ring 3 `/bin/abitest` suite verifying all v0.8.0 kernel primitives.
+
+- **v0.8.1 (Current — POSIX Userland Stabilization, `toybox`, & Split Storage)**:
+  - Fixed `mlibc` startup via `LibraryGuard` in `sysdeps/eagleos/generic/entry.cpp` (`__mlibc_initLocale()`, `parse_exec_stack`, `set_startup_data` -> working `environ`/`getenv`/`env`).
+  - Added `sys_sigaction`, `sys_sigprocmask`, `sys_umask`, `sys_readlink`/`sys_readlinkat`, and userspace `*at()` sysdeps (`sys_openat`, `sys_mkdirat`, `sys_unlinkat`, `sys_faccessat`, `sys_stat(fd_path)`).
+  - Fixed pipe and `/dev/tty` seek semantics (`-ESPIPE` in `vfs_lseek()` / `SYS_LSEEK`), eliminating `mlibc` `io_seek()` flush warnings.
+  - Shipped `/etc/localtime`, trimmed RAMFS by replacing duplicate `sbase` utilities with a 33-applet static `toybox` and stripped `mlibc_hello`, and moved heavy ports (`lua`, `awk`, `dash`, `kilo`, `tr`) to persistent `ext2` (`/mnt/bin`) with `PATH=/bin:/mnt/bin` execution and Tab completion.
+  - Hardened `toolchain/build-toolchain.sh` (`--from=3`/`--from=5` auto-sync sysdeps + strip `mlibc_hello`) and added `scripts/reconfigure-toybox.sh`.
 
 ---
 

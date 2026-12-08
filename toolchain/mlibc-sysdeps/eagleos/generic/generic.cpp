@@ -503,8 +503,6 @@ int sys_uname(struct utsname *buf) {
     return 0;
 }
 
-#endif // !MLIBC_BUILDING_RTLD
-
 
 int sys_umask(mode_t mode, mode_t *old) {
     static mode_t current_umask = 022;
@@ -530,7 +528,7 @@ int sys_sigaction(int signum, const struct sigaction *__restrict act,
         }
         if (signum < 32) {
             uint64_t handler = (act->sa_handler == SIG_IGN) ? 1ULL : 0ULL;
-            long rc = raw_syscall2(SYS_SIGACTION, static_cast<uint64_t>(signum), handler);
+            int64_t rc = raw_syscall2(SYS_SIGACTION, static_cast<uint64_t>(signum), handler);
             if (rc < 0) {
                 return static_cast<int>(-rc);
             }
@@ -539,5 +537,44 @@ int sys_sigaction(int signum, const struct sigaction *__restrict act,
     }
     return 0;
 }
+
+int sys_sigprocmask(int how, const sigset_t *__restrict set, sigset_t *__restrict retrieve) {
+    static sigset_t current_mask{};
+    if (retrieve) {
+        *retrieve = current_mask;
+    }
+    if (set) {
+        auto *dst = reinterpret_cast<unsigned char *>(&current_mask);
+        const auto *src = reinterpret_cast<const unsigned char *>(set);
+        if (how == SIG_BLOCK) {
+            for (size_t i = 0; i < sizeof(sigset_t); i++) {
+                dst[i] |= src[i];
+            }
+        } else if (how == SIG_UNBLOCK) {
+            for (size_t i = 0; i < sizeof(sigset_t); i++) {
+                dst[i] &= static_cast<unsigned char>(~src[i]);
+            }
+        } else if (how == SIG_SETMASK) {
+            current_mask = *set;
+        } else {
+            return EINVAL;
+        }
+    }
+    return 0;
+}
+
+int sys_readlink(const char *path, void *, size_t, ssize_t *) {
+    if (!path) return EFAULT;
+    return EINVAL;
+}
+
+int sys_readlinkat(int dirfd, const char *path, void *buffer, size_t max_size, ssize_t *length) {
+    char resolved[512];
+    int err = fd_resolve_at(dirfd, path, resolved, sizeof(resolved));
+    if (err != 0) return err;
+    return sys_readlink(resolved, buffer, max_size, length);
+}
+
+#endif // !MLIBC_BUILDING_RTLD
 
 } // namespace mlibc

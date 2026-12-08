@@ -429,8 +429,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.8.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.8.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.8.1", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.8.1 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -484,7 +484,13 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
         case SYS_WRITE:     ret = sys_write((int)a1, a2, (size_t)a3); break;
         case SYS_OPEN:      ret = sys_open(a1, (uint32_t)a2, (uint32_t)a3); break;
         case SYS_CLOSE:     ret = vfs_close(sched_current_fd_table(), (int)a1); break;
-        case SYS_LSEEK:     ret = vfs_lseek(sched_current_fd_table(), (int)a1, (int64_t)a2, (int)a3); break;
+        case SYS_LSEEK:
+            if (vfs_is_tty(sched_current_fd_table(), (int)a1, console_get_vnode()) == 0) {
+                ret = -ESPIPE;
+            } else {
+                ret = vfs_lseek(sched_current_fd_table(), (int)a1, (int64_t)a2, (int)a3);
+            }
+            break;
         case SYS_STAT:      ret = sys_stat(a1, a2); break;
         case SYS_READDIR:   ret = sys_readdir(a1, (size_t)a2, a3); break;
         case SYS_MKDIR: {

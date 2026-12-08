@@ -177,12 +177,23 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
         for (size_t i = 0; shell_builtins[i] != NULL; i++) {
             collect_match(shell_builtins[i], prefix, false, best, &best_is_dir, &matches);
         }
-        struct eagleos_dirent ent;
-        for (size_t idx = 0;; idx++) {
-            if (sys_readdir("/bin", idx, &ent) < 0) { break; }
-            if (ent.type == EAGLEOS_TYPE_FILE) {
-                collect_match(ent.name, prefix, false, best, &best_is_dir, &matches);
+        const char *path_cursor = sh_path;
+        while (*path_cursor != '\0') {
+            const char *colon = strchr(path_cursor, ':');
+            size_t dlen = colon ? (size_t)(colon - path_cursor) : strlen(path_cursor);
+            if (dlen > 0U && dlen < sizeof(dir_path)) {
+                memcpy(dir_path, path_cursor, dlen);
+                dir_path[dlen] = '\0';
+                struct eagleos_dirent ent;
+                for (size_t idx = 0;; idx++) {
+                    if (sys_readdir(dir_path, idx, &ent) < 0) { break; }
+                    if (ent.type == EAGLEOS_TYPE_FILE) {
+                        collect_match(ent.name, prefix, false, best, &best_is_dir, &matches);
+                    }
+                }
             }
+            if (!colon) { break; }
+            path_cursor = colon + 1;
         }
     } else {
         if (last_slash != NULL) {
@@ -230,13 +241,24 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
                     print(shell_builtins[i]); printed = true;
                 }
             }
-            struct eagleos_dirent ent;
-            for (size_t idx = 0;; idx++) {
-                if (sys_readdir("/bin", idx, &ent) < 0) { break; }
-                if (ent.type == EAGLEOS_TYPE_FILE && has_prefix(ent.name, prefix)) {
-                    if (printed) { print("  "); }
-                    print(ent.name); printed = true;
+            const char *path_cursor = sh_path;
+            while (*path_cursor != '\0') {
+                const char *colon = strchr(path_cursor, ':');
+                size_t dlen = colon ? (size_t)(colon - path_cursor) : strlen(path_cursor);
+                if (dlen > 0U && dlen < sizeof(dir_path)) {
+                    memcpy(dir_path, path_cursor, dlen);
+                    dir_path[dlen] = '\0';
+                    struct eagleos_dirent ent;
+                    for (size_t idx = 0;; idx++) {
+                        if (sys_readdir(dir_path, idx, &ent) < 0) { break; }
+                        if (ent.type == EAGLEOS_TYPE_FILE && has_prefix(ent.name, prefix)) {
+                            if (printed) { print("  "); }
+                            print(ent.name); printed = true;
+                        }
+                    }
                 }
+                if (!colon) { break; }
+                path_cursor = colon + 1;
             }
         } else {
             struct eagleos_dirent ent;
@@ -424,7 +446,7 @@ static bool is_builtin_name(const char *cmd)
 
 static void cmd_help(void)
 {
-    println("\x1b[1;36mEagleOS v0.8.0 Ring 3 Shell (/bin/sh)\x1b[0m");
+    println("\x1b[1;36mEagleOS v0.8.1 Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
     println("  hello, ls [-la1], cat [FILE...], uname [-a], grep [-inv c] PAT");
     println("  wc [-lwc] [FILE], ln TARGET LINK, date, sleep MS, forktest, abitest, faulttest");
@@ -441,7 +463,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
     if (strcmp(cmd, "about") == 0) {
-        println("EagleOS v0.8.0 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("EagleOS v0.8.1 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
         println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
         return 0;
     }

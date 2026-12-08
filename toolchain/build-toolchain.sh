@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.8.0 Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
+# EagleOS v0.8.1 Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
 # Target triple: x86_64-eagleos
 # Usage:
 #   ./toolchain/build-toolchain.sh            # Run all steps (1..5)
@@ -141,6 +141,7 @@ build_binutils() {
 
 install_mlibc_headers() {
     echo "=== [Step 3/5] Installing mlibc headers into sysroot ==="
+    python3 "${SCRIPT_DIR}/scripts/patch_mlibc.py" "${SRC_DIR}/mlibc" "${SCRIPT_DIR}/mlibc-sysdeps/eagleos"
     write_meson_cross_file
     rm -rf "${BUILD_DIR}/mlibc-headers"
     local extra_opts
@@ -184,6 +185,7 @@ build_gcc() {
 
 build_mlibc_and_verify() {
     echo "=== [Step 5/5] Building static mlibc + compiling mlibc_hello verification app ==="
+    python3 "${SCRIPT_DIR}/scripts/patch_mlibc.py" "${SRC_DIR}/mlibc" "${SCRIPT_DIR}/mlibc-sysdeps/eagleos"
     write_meson_cross_file
     rm -rf "${BUILD_DIR}/mlibc"
     local extra_opts
@@ -199,9 +201,10 @@ build_mlibc_and_verify() {
 
     echo "Compiling userland/examples/mlibc_hello.c with ${TARGET}-gcc..."
     mkdir -p "${REPO_ROOT}/initramfs/bin"
-    "${PREFIX}/bin/${TARGET}-gcc" -O2 -Wall -Wextra -static \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
         "${REPO_ROOT}/userland/examples/mlibc_hello.c" \
         -o "${REPO_ROOT}/initramfs/bin/mlibc_hello"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
 
     echo ""
     echo "SUCCESS! x86_64-eagleos toolchain and mlibc are ready:"

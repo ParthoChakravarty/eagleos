@@ -31,7 +31,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.8.0 mlibc ABI self-tests...");
+    println("Running EagleOS v0.8.1 mlibc ABI self-tests...");
     int failures = 0;
 
     /* 1. Thread-Local Storage (SYS_TCB_SET / IA32_FS_BASE) across sleep & fork */
@@ -139,7 +139,7 @@ int main(int argc, char **argv, char **envp)
                    (sys_getuid() == 0) && (sys_geteuid() == 0) &&
                    (sys_getgid() == 0) && (sys_getegid() == 0);
     if (sys_pipe(pfds) == 0) {
-        misc_ok = misc_ok && (sys_isatty(pfds[0]) == -ENOTTY);
+        misc_ok = misc_ok && (sys_isatty(pfds[0]) == -ENOTTY) && (sys_lseek(pfds[0], 0, EAGLEOS_SEEK_CUR) == -ESPIPE);
         (void)sys_close(pfds[0]);
         (void)sys_close(pfds[1]);
     } else {
@@ -171,6 +171,6 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] File-backed SYS_MMAP / SYS_MPROTECT");
     if (!mmap_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.8.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    println(failures == 0 ? "All v0.8.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

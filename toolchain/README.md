@@ -2,7 +2,7 @@
 
 This directory builds a complete OS-specific cross-toolchain (`x86_64-eagleos-gcc`,
 `x86_64-eagleos-g++`, `x86_64-eagleos-ld`, `libgcc`, and static `mlibc`) targeting
-EagleOS's native v0.8.0 POSIX syscall ABI.
+EagleOS's native v0.8.1 POSIX syscall ABI.
 
 ## Fedora 45 Prerequisites
 
