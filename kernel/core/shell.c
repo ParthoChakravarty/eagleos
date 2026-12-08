@@ -4,6 +4,9 @@
 #include <eagleos/framebuffer.h>
 #include <eagleos/net.h>
 #include <eagleos/pci.h>
+#include <eagleos/i2c.h>
+#include <eagleos/i2c_hid.h>
+#include <eagleos/mouse.h>
 #include <eagleos/console.h>
 #include <eagleos/errno.h>
 #include <eagleos/heap.h>
@@ -28,7 +31,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.11.1"
+#define VERSION_STRING "0.12.0"
 
 static void write_u64(uint64_t value)
 {
@@ -592,7 +595,7 @@ static void diag_selftest(void)
     console_write(dev_link_ok ? "  [PASS] VFS /dev/null,/dev/zero & POSIX hardlinks\n"
                               : "  [FAIL] VFS /dev/null,/dev/zero & POSIX hardlinks\n");
 
-    /* 10. v0.11.1 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
+    /* 10. v0.12.0 mlibc ABI primitives: RTC, fstat, fcntl/O_CLOEXEC, getdents */
     bool abi_ok = false;
     {
         int64_t rsec = 0, rnsec = 0, msec = 0, mnsec = 0;
@@ -617,8 +620,8 @@ static void diag_selftest(void)
         }
         abi_ok = rtc_ok && fd_ok;
     }
-    console_write(abi_ok ? "  [PASS] v0.11.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
-                         : "  [FAIL] v0.11.1 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
+    console_write(abi_ok ? "  [PASS] v0.12.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n"
+                         : "  [FAIL] v0.12.0 mlibc ABI (RTC, fstat, fcntl/CLOEXEC, getdents)\n");
 
     console_write("Self-test summary: ");
     console_write((locked_ok && unlocked_ok && pmm_ok && heap_ok && vmm_ok && sched_ok && vfs_ok && cow_ok && pipe_ok && dev_link_ok && abi_ok)
@@ -707,6 +710,69 @@ static void diag_net(void)
     }
 }
 
+
+static void diag_i2c(void)
+{
+    size_t n = i2c_bus_count();
+    console_write("Intel LPSS DesignWare I2C controllers: ");
+    write_u64(n);
+    console_putc('\n');
+
+    for (size_t i = 0U; i < n; i++) {
+        struct i2c_bus_info bi;
+        if (!i2c_get_bus_info(i, &bi)) { continue; }
+        console_write("  i2c-"); write_u64(bi.bus_index);
+        console_write("  PCI ");
+        write_hex_pad(bi.pci_bus, 2); console_putc(':');
+        write_hex_pad(bi.pci_slot, 2); console_putc('.');
+        write_u64(bi.pci_func);
+        console_write("  ");
+        write_hex_pad(bi.vendor_id, 4); console_putc(':');
+        write_hex_pad(bi.device_id, 4);
+        console_write("  BAR0=0x"); write_hex_pad(bi.bar0_phys, 8);
+        console_write("  COMP=0x"); write_hex_pad(bi.comp_type, 8);
+        console_putc('\n');
+    }
+
+    struct acpi_i2c_hint hints[ACPI_MAX_I2C_HINTS];
+    size_t nh = acpi_get_i2c_hid_hints(hints, ACPI_MAX_I2C_HINTS);
+    if (nh > 0U) {
+        console_write("ACPI DSDT/SSDT I2C-HID hints: ");
+        write_u64(nh);
+        console_putc('\n');
+        for (size_t i = 0U; i < nh && i < ACPI_MAX_I2C_HINTS; i++) {
+            console_write("  hint["); write_u64(i); console_write("]: ");
+            console_write(hints[i].device_id);
+            console_write(" bus=");
+            if (hints[i].bus_hint == 0xFFU) { console_write("any"); }
+            else { write_u64(hints[i].bus_hint); }
+            console_write(" addr=0x"); write_hex_pad(hints[i].addr, 2);
+            console_putc('\n');
+        }
+    }
+
+    struct i2c_hid_status st;
+    if (i2c_hid_get_status(&st)) {
+        console_write("I2C-HID Touchpad: ONLINE on i2c-");
+        write_u64(st.bus_idx);
+        console_write(" addr=0x"); write_hex_pad(st.addr7, 2);
+        console_write(" reg=0x"); write_hex_pad(st.hid_desc_reg, 4);
+        console_write(" VID:PID=");
+        write_hex_pad(st.vendor_id, 4); console_putc(':');
+        write_hex_pad(st.product_id, 4);
+        console_write("\n  mode=");
+        console_write(st.ptp_mode_active ? "Precision Touchpad (multi-touch)" : "Mouse compat");
+        console_write("  rdesc="); write_u64(st.report_desc_len);
+        console_write("B  max_in="); write_u64(st.max_input_len);
+        console_write("B\n  reports_rx="); write_u64(st.reports_rx);
+        console_write("  events_emitted="); write_u64(st.events_emitted);
+        console_write("  ps2_suppressed=");
+        console_write(mouse_is_ps2_suppressed() ? "yes\n" : "no\n");
+    } else {
+        console_write("I2C-HID Touchpad: not detected (using PS/2 mouse)\n");
+    }
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -724,6 +790,7 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_PCIINFO:  diag_pci(); return 0;
         case SYSCTL_MOUNTS:   diag_mounts(); return 0;
         case SYSCTL_NETINFO:  diag_net(); return 0;
+        case SYSCTL_I2CINFO:  diag_i2c(); return 0;
         default:              return -EINVAL;
     }
 }

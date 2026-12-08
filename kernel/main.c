@@ -18,6 +18,8 @@
 #include <eagleos/irq.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/mouse.h>
+#include <eagleos/i2c.h>
+#include <eagleos/i2c_hid.h>
 #include <eagleos/lapic.h>
 #include <eagleos/panic.h>
 #include <eagleos/pci.h>
@@ -39,7 +41,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.11.1"
+#define EAGLEOS_VERSION "0.12.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -84,6 +86,7 @@ extern void fpu_enable_hw(void);
 
 static bool boot_verbose = false;
 static bool boot_disable_e1000e = false;
+static bool boot_disable_i2chid = false;
 
 static bool cmdline_has_token(const char *cmd, const char *tok)
 {
@@ -162,6 +165,7 @@ void kmain(void)
         const char *cl = cmdline_request.response->cmdline;
         boot_verbose = cmdline_has_token(cl, "-v") || cmdline_has_token(cl, "verbose");
         boot_disable_e1000e = cmdline_has_token(cl, "noe1000e");
+        boot_disable_i2chid = cmdline_has_token(cl, "noi2chid");
     }
     if (boot_verbose) {
         boot_log("[OK] Verbose boot enabled (-v).\n");
@@ -324,6 +328,20 @@ void kmain(void)
                                 : "[OK] PS/2 mouse IRQ12 online.\n")
                          : "[WARN] PS/2 mouse unavailable.\n");
 
+    bool i2c_hid_ready = false;
+    if (boot_disable_i2chid) {
+        boot_log("[INFO] Intel LPSS I2C-HID probe skipped (noi2chid).\n");
+    } else if (memory_ready && heap_ready) {
+        boot_log("[..] Probing Intel LPSS I2C & I2C-HID touchpad...\n");
+        size_t i2c_buses = i2c_init(boot_verbose);
+        if (i2c_buses > 0U) {
+            i2c_hid_ready = i2c_hid_init(boot_verbose);
+            boot_log(i2c_hid_ready
+                         ? "[OK] I2C-HID Precision Touchpad online (native 2-finger scroll).\n"
+                         : "[INFO] Intel LPSS I2C online; no I2C-HID touchpad detected.\n");
+        }
+    }
+
     if (serial_is_present()) {
         serial_enable_irq();
         boot_log("[OK] COM1 serial IRQ4 enabled.\n");
@@ -342,6 +360,7 @@ void kmain(void)
         }
         if (init_pid > 0) {
             net_start_rx_thread();
+            if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
             boot_log("[OK] Launched Ring 3 ");
             boot_log(pid1_path);
             boot_log(".\n");

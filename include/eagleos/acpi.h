@@ -41,6 +41,16 @@ void acpi_resolve_isa_irq(
     bool *level_triggered_out
 );
 
+#define ACPI_MAX_I2C_HINTS 8U
+
+struct acpi_i2c_hint {
+    uint8_t bus_hint;     /* 0..3 for I2C0..I2C3, 0xFF if unknown */
+    uint8_t addr;         /* 7-bit I2C slave address */
+    uint16_t hid_desc_reg;/* 0xFFFF if unknown */
+    char device_id[12];   /* e.g. "DELL081A" or "PNP0C50" */
+};
+
+size_t acpi_get_i2c_hid_hints(struct acpi_i2c_hint *out, size_t max_entries);
 bool acpi_has_poweroff(void);
 bool acpi_poweroff(void);
 

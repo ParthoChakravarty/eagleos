@@ -7,6 +7,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/sched.h>
 #include <eagleos/spinlock.h>
 #include <eagleos/timer.h>
 
@@ -28,6 +29,7 @@
 static spinlock_t mouse_lock = SPINLOCK_INIT;
 static bool mouse_ready = false;
 static bool has_wheel = false;
+static bool ps2_suppressed = false;
 
 static uint8_t pkt_bytes[4];
 static uint8_t pkt_idx = 0U;
@@ -81,6 +83,36 @@ static bool aux_set_rate(uint8_t rate)
     return aux_cmd(0xF3U) && aux_cmd(rate);
 }
 
+void mouse_set_ps2_suppressed(bool suppressed)
+{
+    __atomic_store_n(&ps2_suppressed, suppressed, __ATOMIC_RELEASE);
+}
+
+bool mouse_is_ps2_suppressed(void)
+{
+    return __atomic_load_n(&ps2_suppressed, __ATOMIC_ACQUIRE);
+}
+
+void mouse_push_event(int16_t dx, int16_t dy, int8_t dz, uint8_t buttons)
+{
+    uint64_t flags = spinlock_irq_save(&mouse_lock);
+    uint8_t next = (uint8_t)((ev_head + 1U) % MOUSE_EVENT_CAP);
+    if (next == ev_tail) {
+        ev_tail = (uint8_t)((ev_tail + 1U) % MOUSE_EVENT_CAP);
+    }
+    struct eagleos_mouse_event *ev = &event_ring[ev_head];
+    ev->dx = dx;
+    ev->dy = dy;
+    ev->dz = dz;
+    ev->buttons = buttons;
+    ev->reserved = 0U;
+    ev->timestamp_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+    ev_head = next;
+    mouse_ready = true;
+    spinlock_irq_restore(&mouse_lock, flags);
+    sched_wake_console();
+}
+
 bool mouse_feed_byte(uint8_t byte)
 {
     if (!mouse_ready) { return false; }
@@ -119,20 +151,10 @@ bool mouse_feed_byte(uint8_t byte)
 
     uint8_t buttons = (uint8_t)(b0 & 0x07U);
 
-    uint64_t flags = spinlock_irq_save(&mouse_lock);
-    uint8_t next = (uint8_t)((ev_head + 1U) % MOUSE_EVENT_CAP);
-    if (next == ev_tail) {
-        ev_tail = (uint8_t)((ev_tail + 1U) % MOUSE_EVENT_CAP);
+    if (__atomic_load_n(&ps2_suppressed, __ATOMIC_ACQUIRE)) {
+        return false;
     }
-    struct eagleos_mouse_event *ev = &event_ring[ev_head];
-    ev->dx = dx;
-    ev->dy = dy;
-    ev->dz = dz;
-    ev->buttons = buttons;
-    ev->reserved = 0U;
-    ev->timestamp_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
-    ev_head = next;
-    spinlock_irq_restore(&mouse_lock, flags);
+    mouse_push_event(dx, dy, dz, buttons);
     return true;
 }
 

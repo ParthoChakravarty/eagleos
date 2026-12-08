@@ -120,11 +120,16 @@ open-source software compiles cleanly for EagleOS.
   - Shipped **`Files.app`** (`userland/wm/files.c` -> `/mnt/Applications/Files.app` + `/bin/files`): native GUI file manager with quick navigation (`Up`, `/`, `/mnt`, `Apps`, `Trash`), sorted scrollable directory list, live text preview, double-click `.app` bundle launching, and `/mnt/.Trash` Move-to-Trash + Empty Trash.
   - Upgraded **`HelloApp.app`** (`userland/examples/helloapp.c`) into a hybrid native GUI + headless CLI `.app` bundle dynamically linked to `/lib/libeagleui.so`.
 
-- **v0.11.1 (Current — Windowing Ergonomics & macOS Visual Polish)**:
+- **v0.11.1 (Windowing Ergonomics & macOS Visual Polish)**:
   - Added `WM_MSG_RESIZE` (`107U`) with zero-copy `/dev/shm/wm_<id>_<gen>` reallocation, live edge/corner window resizing, and true **Maximize / Restore** on the green traffic-light button.
   - Upgraded `libeagleui.so` with analytical anti-aliased rounded rectangles/outlines, fast 2-pass separable frosted-glass backdrop blur (`ui_blur_rect`), and **draggable scrollbar thumbs** + click-on-track + `PageUp`/`PageDown` support.
   - Redesigned `eagledm` with a dark mesh wallpaper, frosted-glass Top Panel, 10 px rounded windows with 3-layer shadows and hover traffic lights (`x`, `-`, `+`), and a frosted **Icon Dock** with custom vector squircle app icons, hover tooltips, and active-app indicator dots.
   - Upgraded **`Terminal.app`** (dynamic columns/rows on resize/maximize, draggable scrollbar, `PageUp`/`PageDown` scrollback) and **`Files.app`** (full `Up`/`Down`/`Enter`/`Backspace`/`PageUp`/`PageDown` keyboard navigation, responsive resize layout, and draggable scrollbar).
+
+- **v0.12.0 (Current — Native Bare-Metal Intel LPSS I2C & I2C-HID Precision Touchpad)**:
+  - Added Intel LPSS + Synopsys DesignWare I2C master driver (`kernel/drivers/i2c_dw.c`) supporting Sunrise Point / Kaby Lake / Comet Lake / Tiger Lake LPSS controllers (`8086:9D60..9D65`, etc.) with PCI `D3hot -> D0` wake, LPSS reset/clock bring-up, 400 kHz Fast Mode, and FIFO-paced Write + Repeated-START + Read transfers.
+  - Added ACPI DSDT/SSDT `I2cSerialBusV2` (`0x8E`) scanner (`kernel/drivers/acpi.c`), Microsoft I2C-HID v1.0 transport (`kernel/drivers/i2c_hid.c`), generic binary HID Report Descriptor parser (`kernel/drivers/hid_parser.c` verified directly against Dell ALPS `044E:120A`), and multi-touch gesture engine (`kernel/drivers/touchpad.c`: 1-finger cursor + tap-to-click, 2-finger smooth vertical scroll + 2-finger tap right-click, discrete PTP physical buttons + click-and-drag).
+  - Added 100 Hz burst-draining `i2c-hid` kernel poller thread with automatic legacy PS/2 suppression once live I2C-HID packets arrive, `i2c` shell diagnostic command (`SYSCTL_I2CINFO`), and `noi2chid` Limine safe-boot option.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

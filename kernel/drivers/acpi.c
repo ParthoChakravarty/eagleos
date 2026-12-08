@@ -20,6 +20,8 @@ static uint16_t pm1b_cnt_blk;
 static uint16_t s5_slp_typa;
 static uint16_t s5_slp_typb;
 static bool s5_ready;
+static struct acpi_i2c_hint i2c_hints[ACPI_MAX_I2C_HINTS];
+static size_t i2c_hint_count;
 
 static inline void outw(uint16_t port, uint16_t value)
 {
@@ -225,6 +227,73 @@ static void parse_dsdt_s5(const uint8_t *dsdt, uint32_t length)
     }
 }
 
+
+static void record_i2c_hint(uint8_t bus_hint, uint8_t addr, uint16_t hid_reg, const char *dev_id)
+{
+    if (addr < 0x08U || addr > 0x77U) { return; }
+    for (size_t i = 0U; i < i2c_hint_count; i++) {
+        if (i2c_hints[i].addr == addr && i2c_hints[i].bus_hint == bus_hint) {
+            if (i2c_hints[i].hid_desc_reg == 0xFFFFU && hid_reg != 0xFFFFU) {
+                i2c_hints[i].hid_desc_reg = hid_reg;
+            }
+            return;
+        }
+    }
+    if (i2c_hint_count >= ACPI_MAX_I2C_HINTS) { return; }
+    struct acpi_i2c_hint *h = &i2c_hints[i2c_hint_count++];
+    h->bus_hint = bus_hint;
+    h->addr = addr;
+    h->hid_desc_reg = hid_reg;
+    size_t k = 0U;
+    if (dev_id != NULL) {
+        while (dev_id[k] != '\0' && k + 1U < sizeof(h->device_id)) {
+            h->device_id[k] = dev_id[k];
+            k++;
+        }
+    }
+    h->device_id[k] = '\0';
+}
+
+static void scan_aml_for_i2c_hid(const uint8_t *aml, uint32_t length)
+{
+    if (aml == NULL || length < 64U) { return; }
+
+    for (uint32_t i = ACPI_SDT_HDR_LEN; i + 28U < length; i++) {
+        if (aml[i] != 0x8EU) { continue; }
+        uint16_t rlen = read_u16(aml + i + 1U);
+        if (rlen < 16U || rlen > 128U || i + 3U + (uint32_t)rlen > length) { continue; }
+        if (aml[i + 5U] != 0x01U) { continue; }
+        uint16_t tdlen = read_u16(aml + i + 9U);
+        if (tdlen < 6U || (uint32_t)tdlen + 12U > (uint32_t)rlen + 3U) { continue; }
+
+        uint16_t slave = read_u16(aml + i + 16U);
+        if (slave < 0x08U || slave > 0x77U) { continue; }
+
+        uint32_t src_off = i + 12U + (uint32_t)tdlen;
+        uint32_t src_end = i + 3U + (uint32_t)rlen;
+        uint8_t bus_hint = 0xFFU;
+        for (uint32_t s = src_off; s + 4U <= src_end; s++) {
+            if (aml[s] == 'I' && aml[s + 1U] == '2' && aml[s + 2U] == 'C' &&
+                aml[s + 3U] >= '0' && aml[s + 3U] <= '3') {
+                bus_hint = (uint8_t)(aml[s + 3U] - '0');
+                break;
+            }
+        }
+
+        const char *tag = "I2C-HID";
+        uint32_t win_start = (i > 512U) ? (i - 512U) : ACPI_SDT_HDR_LEN;
+        uint32_t win_end = (i + 512U < length) ? (i + 512U) : length;
+        for (uint32_t p = win_start; p + 7U < win_end; p++) {
+            if (bytes_equal(aml + p, "DELL", 4U) || bytes_equal(aml + p, "PNP0C50", 7U)) {
+                tag = bytes_equal(aml + p, "DELL", 4U) ? "DELL-I2C" : "PNP0C50";
+                break;
+            }
+        }
+
+        record_i2c_hint(bus_hint, (uint8_t)slave, 0xFFFFU, tag);
+    }
+}
+
 static void parse_fadt(const uint8_t *fadt, uint32_t length)
 {
     if (length < ACPI_FADT_MIN_LEN) {
@@ -283,6 +352,8 @@ static bool search_root_table(uint64_t root_phys, bool is_xsdt)
             madt_ok = parse_madt(table, table_len);
         } else if (bytes_equal(table, "FACP", 4) && !s5_ready) {
             parse_fadt(table, table_len);
+        } else if (bytes_equal(table, "SSDT", 4)) {
+            scan_aml_for_i2c_hid(table, table_len);
         }
     }
 
@@ -297,6 +368,7 @@ bool acpi_init(const void *rsdp_address, uint64_t hhdm_offset)
     s5_slp_typa = 0U;
     s5_slp_typb = 0U;
     s5_ready = false;
+    i2c_hint_count = 0U;
 
     if (rsdp_address == NULL || !vmm_is_initialized()) {
         return false;
@@ -417,4 +489,14 @@ bool acpi_poweroff(void)
         __asm__ volatile ("pause" ::: "memory");
     }
     return false;
+}
+
+size_t acpi_get_i2c_hid_hints(struct acpi_i2c_hint *out, size_t max_entries)
+{
+    if (!acpi_ready) { return 0U; }
+    size_t n = (i2c_hint_count < max_entries) ? i2c_hint_count : max_entries;
+    if (out != NULL) {
+        for (size_t i = 0U; i < n; i++) { out[i] = i2c_hints[i]; }
+    }
+    return i2c_hint_count;
 }

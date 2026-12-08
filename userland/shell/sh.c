@@ -572,6 +572,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "apic") == 0)     { (void)sys_sysctl(SYSCTL_APICINFO); return 0; }
     if (strcmp(cmd, "cpu") == 0)      { (void)sys_sysctl(SYSCTL_CPUINFO); return 0; }
     if (strcmp(cmd, "pci") == 0 || strcmp(cmd, "lspci") == 0) { (void)sys_sysctl(SYSCTL_PCIINFO); return 0; }
+    if (strcmp(cmd, "i2c") == 0)      { (void)sys_sysctl(SYSCTL_I2CINFO); return 0; }
     if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
     if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }
