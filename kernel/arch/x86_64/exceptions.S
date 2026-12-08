@@ -2,6 +2,9 @@
 
 .extern exception_handler
 
+/*
+ * Exceptions that do not push an error code.
+ */
 .macro ISR_NOERR num
 .global isr\num
 .type isr\num, @function
@@ -11,6 +14,9 @@ isr\num:
     jmp isr_common
 .endm
 
+/*
+ * Exceptions that already push an error code.
+ */
 .macro ISR_ERR num
 .global isr\num
 .type isr\num, @function
@@ -18,6 +24,9 @@ isr\num:
     pushq $\num
     jmp isr_common
 .endm
+
+
+/* CPU exception handlers: vectors 0-31 */
 
 ISR_NOERR 0
 ISR_NOERR 1
@@ -27,20 +36,28 @@ ISR_NOERR 4
 ISR_NOERR 5
 ISR_NOERR 6
 ISR_NOERR 7
+
 ISR_ERR   8
+
 ISR_NOERR 9
+
 ISR_ERR   10
 ISR_ERR   11
 ISR_ERR   12
 ISR_ERR   13
 ISR_ERR   14
+
 ISR_NOERR 15
 ISR_NOERR 16
+
 ISR_ERR   17
+
 ISR_NOERR 18
 ISR_NOERR 19
 ISR_NOERR 20
+
 ISR_ERR   21
+
 ISR_NOERR 22
 ISR_NOERR 23
 ISR_NOERR 24
@@ -48,22 +65,26 @@ ISR_NOERR 25
 ISR_NOERR 26
 ISR_NOERR 27
 ISR_NOERR 28
+
 ISR_ERR   29
 ISR_ERR   30
+
 ISR_NOERR 31
+
 
 /*
  * Common exception handler.
- * If exception_handler() resolves the fault (e.g. Ring 3 CoW page fault)
- * and returns, restore all GPRs and IRETQ back to the faulting instruction.
+ *
+ * The CPU and individual stubs have already placed:
+ *   vector, error code, RIP, CS, RFLAGS
+ *
+ * Save all general-purpose registers before entering C.
  */
 .global isr_common
 .type isr_common, @function
+
 isr_common:
-    testq $3, 24(%rsp)
-    jz 1f
-    swapgs
-1:
+
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -80,39 +101,32 @@ isr_common:
     pushq %r14
     pushq %r15
 
+    /*
+     * Disable maskable interrupts and clear the direction flag.
+     */
     cli
     cld
 
+    /*
+     * Pass the saved register frame as the first C argument.
+     */
     movq %rsp, %rdi
-    movq %rsp, %r12
+
+    /*
+     * Align the stack for the x86-64 System V C calling convention.
+     */
     andq $-16, %rsp
 
     call exception_handler
 
-    movq %r12, %rsp
-
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rsi
-    popq %rdi
-    popq %rbp
-    popq %rdx
-    popq %rcx
-    popq %rbx
-    popq %rax
-
+    /*
+     * The C handler should never return.
+     * Keep a safe fallback here.
+     */
+1:
     cli
-    testq $3, 24(%rsp)
-    jz 2f
-    swapgs
-2:
-    addq $16, %rsp
-    iretq
+    hlt
+    jmp 1b
+
 
 .section .note.GNU-stack,"",@progbits

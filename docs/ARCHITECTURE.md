@@ -1,14 +1,53 @@
-# EagleOS Architecture (v0.9.0)
+# EagleOS architecture (v0.1.1)
 
-## Kernel & Syscall ABI (`0..68`)
+## Boot path
 
-- **Process, Thread, & Memory Model (`kernel/sched/sched.c`, `kernel/mm/vmm.c`):** Separates process TGID (`pid`) from per-thread `tid`. Sibling threads created via `SYS_CLONE` (`56`) share a refcounted `struct vmm_address_space` (`brk_base`/`brk_end`/`mmap_next`) and `struct vfs_fd_table` (`VFS_MAX_FDS = 64`), while keeping independent `IA32_FS_BASE` TLS (`SYS_TCB_SET`) and kernel stacks. `VMM_FLAG_SHARED` preserves shared physical mappings across `fork()` without CoW splitting, enabling cross-process futexes (`SYS_FUTEX_WAIT`/`WAKE` keyed by physical address).
-- **Dynamic ELF64 Loader (`kernel/core/elf.c`):** Loads static `ET_EXEC`, PIE `ET_DYN` (`0x400000`), and `PT_INTERP` (`/lib/ld.so` at `0x40000000`), emitting `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_ENTRY`, `AT_RANDOM`, and `AT_EXECFN` on a 256 KiB initial user stack with user-provided `argv`/`envp` (`ELF_MAX_ARGS=64`, `ELF_MAX_ENVS=64`).
-- **Mount-Crossing VFS & Storage (`kernel/fs/vfs.c`, `ext2.c`, `ahci.c`, `virtio_blk.c`):** Supports native vnode-relative `*at()` syscalls (`47..52`) that hop mount boundaries both downward and upward (`..`), arbitrary `SYS_FTRUNCATE` (`45`), atomic `SYS_RENAME` (`46`), and dual `VirtIO-blk` + PCI `01:06` SATA AHCI block drivers (`IDENTIFY DEVICE`, 48-bit `READ/WRITE DMA EXT`, AHCI 1.3.1 `BOHC` handoff).
-- **IPC & Signals (`kernel/ipc/unix_sock.c`, `pipe.c`, `sched.c`):** 64-bit `SYS_SIGPROCMASK` (`53`), process-group job control (`SYS_SETPGID`/`GETPGID` `54..55`, group `kill`, foreground `Ctrl+C`), `AF_UNIX` `SOCK_STREAM` sockets (`61..67`), and unified `SYS_POLL` (`68`) over pipes, sockets, and `/dev/tty`.
+1. UEFI or BIOS loads the bundled Limine bootloader.
+2. Limine reads `limine.conf` and loads `boot/kernel.elf` using the Limine
+   protocol.
+3. The kernel validates the Limine base revision and obtains the framebuffer,
+   physical memory map, and higher-half direct map (HHDM).
+4. EagleOS installs its own GDT/TSS, exception IDT entries, and PIC IRQ gates.
+5. The framebuffer console is initialized; the physical page allocator is
+   built from Limine `USABLE` memory-map entries; PS/2 keyboard input is
+   initialized when available.
+6. The PIT is programmed for 100 Hz and IRQ0 is enabled. The shell then accepts
+   PS/2 keyboard or COM1 serial input.
 
-## Dynamic Userland, `eagled`, & Self-Hosting (`ports/`)
+## Interrupt model
 
-- **Relocatable Cross-Toolchain & `mlibc` (`toolchain/`):** Binutils 2.43.1, GCC 14.4.0 (`--enable-initfini-array`, internal `prefix/sysroot`), and `mlibc` 5.0.0 (`-Ddefault_library=both`) staging `/lib/{ld.so,libc.so,libpthread.so,libm.so,libdl.so,librt.so,libutil.so,libresolv.so,libssp.so}`.
-- **Declarative PID 1 (`userland/eagled/`):** `/bin/eagled` parses `/etc/eagled.toml`, sequences `[[service]]` units by `after` dependencies, enforces restart policies, and serves live `eaglectl` commands over `/run/eagled.sock` (falling back to `/bin/init` if absent).
-- **Reproducible Dynamic Ports (`ports/`):** Recipes build dynamic `toybox` into RAMFS and dynamic `lua`, `kilo`, `dash`, and Tiny C Compiler (`tcc`) + native C SDK (`/mnt/usr/{include,lib}`) onto a 32 MiB persistent `ext2` image (`build/disk.img`).
+CPU exceptions use vectors 0-31. The 8259 PIC is remapped to vectors 32-47.
+Only IRQ0 (PIT) is unmasked. Keyboard input is polled from the i8042 controller
+rather than delivered through IRQ1. Any unexpected enabled PIC line is masked
+and acknowledged to avoid a repeated interrupt storm.
+
+The IRQ entry stub saves general-purpose registers, aligns the stack for the
+System V AMD64 C ABI, calls `irq_dispatch`, restores the interrupted state, and
+returns with `iretq`. Kernel C code is compiled without the x86-64 red zone and
+without SSE/x87 use.
+
+## Physical memory manager
+
+The PMM uses Limine's HHDM to address physical pages. At initialization, each
+whole 4 KiB page in a `LIMINE_MEMMAP_USABLE` range is linked into a free list.
+`pmm_alloc_page()` removes one page and zeroes it. `pmm_free_page()` returns a
+page to the free list after checking alignment and that it belongs to a usable
+range. The allocator is single-CPU and is not safe for concurrent access; it is
+not a virtual-memory manager and does not provide `kmalloc` yet.
+
+## Shell
+
+The shell is a kernel-mode command interpreter. It has a fixed 127-character
+input line buffer and no process isolation. Output is mirrored to the
+framebuffer console and COM1. The shell is deliberately small and only exposes
+commands implemented by the kernel.
+
+## Important boundaries
+
+- There is no scheduler; one kernel execution context runs the shell.
+- There is no ring-3 user mode, system-call interface, dynamic linker, or libc.
+- There is no block-device, partition, or filesystem layer.
+- USB keyboards are not supported; use a PS/2-compatible keyboard or COM1.
+- No APIC/SMP support is implemented. The interrupt setup targets the legacy
+  8259 PIC and PIT.
+- There is no ACPI poweroff or full platform reboot abstraction.

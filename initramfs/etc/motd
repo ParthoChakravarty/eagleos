@@ -1,3 +1,0 @@
-Welcome to EagleOS v0.18.0!
-Unix98 PTYs (/dev/ptmx + /dev/pts/*), /proc Virtual Filesystem, TUI Terminal.app (kilo/dash/lua), & Intel HDA Audio!
-Try: cat /proc/meminfo, cat /proc/cpuinfo, abitest, play --chime, eagledm --demo, shutdown!

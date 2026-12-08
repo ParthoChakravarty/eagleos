@@ -11,6 +11,8 @@ irq\number:
     jmp irq_common
 .endm
 
+/* IRQ0–IRQ15, mapped to vectors 32–47. */
+
 IRQ_STUB 0, 32
 IRQ_STUB 1, 33
 IRQ_STUB 2, 34
@@ -27,20 +29,16 @@ IRQ_STUB 12, 44
 IRQ_STUB 13, 45
 IRQ_STUB 14, 46
 IRQ_STUB 15, 47
-IRQ_STUB 16, 48
 
-.global irq_spurious
-.type irq_spurious, @function
-irq_spurious:
-    iretq
-
+/*
+ * Common hardware interrupt handler.
+ */
 .global irq_common
 .type irq_common, @function
+
 irq_common:
-    testq $3, 24(%rsp)
-    jz 1f
-    swapgs
-1:
+
+    /* Save general-purpose registers. */
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -60,14 +58,27 @@ irq_common:
     cli
     cld
 
+    /*
+     * The IRQ vector is 120 bytes above the
+     * saved register frame.
+     */
     movq 120(%rsp), %rdi
+
+    /*
+     * Preserve the original stack position.
+     * R12 is callee-saved by the C ABI.
+     */
     movq %rsp, %r12
+
+    /* Align stack for the C function call. */
     andq $-16, %rsp
 
     call irq_dispatch
 
+    /* Restore the original stack position. */
     movq %r12, %rsp
 
+    /* Restore registers. */
     popq %r15
     popq %r14
     popq %r13
@@ -84,12 +95,10 @@ irq_common:
     popq %rbx
     popq %rax
 
-    cli
-    testq $3, 24(%rsp)
-    jz 2f
-    swapgs
-2:
+    /* Remove vector and dummy error code. */
     addq $16, %rsp
+
+    /* Resume interrupted execution. */
     iretq
 
 .section .note.GNU-stack,"",@progbits
