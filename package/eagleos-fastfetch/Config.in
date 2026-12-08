@@ -1,8 +1,0 @@
-config BR2_PACKAGE_EAGLEOS_FASTFETCH
-	bool "fastfetch (EagleOS branded build)"
-	depends on BR2_USE_MMU
-	help
-	  Fastfetch is a system-information tool, configured with the EagleOS
-	  ASCII logo and EagleOS release metadata. Optional desktop, GPU-query,
-	  package-manager, and image-logo integrations are disabled to keep the
-	  command-line image small.

@@ -3,12 +3,14 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/spinlock.h>
 
 #include <stdint.h>
 
 #define COM1               0x3F8
 #define SERIAL_BUFFER_SIZE 128U
 
+static spinlock_t serial_rx_lock = SPINLOCK_INIT;
 static volatile char rx_buffer[SERIAL_BUFFER_SIZE];
 static volatile uint8_t rx_head = 0;
 static volatile uint8_t rx_tail = 0;
@@ -24,27 +26,6 @@ static inline uint8_t inb(uint16_t port)
     uint8_t value;
     __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port) : "memory");
     return value;
-}
-
-static inline uint64_t irq_save(void)
-{
-    uint64_t flags;
-    __asm__ volatile (
-        "pushfq\n\t"
-        "popq %0\n\t"
-        "cli"
-        : "=r"(flags)
-        :
-        : "memory"
-    );
-    return flags;
-}
-
-static inline void irq_restore(uint64_t flags)
-{
-    if (flags & (1ULL << 9)) {
-        __asm__ volatile ("sti" ::: "memory");
-    }
 }
 
 static void buffer_push(char c)
@@ -102,6 +83,7 @@ static void drain_rx(void)
 
 void serial_init(void)
 {
+    spinlock_init(&serial_rx_lock);
     rx_head = 0;
     rx_tail = 0;
     previous_was_cr = false;
@@ -117,6 +99,8 @@ void serial_init(void)
 
 void serial_enable_irq(void)
 {
+    uint64_t flags = spinlock_irq_save(&serial_rx_lock);
+
     /* Drain any stale bytes before enabling receive interrupts. */
     while ((inb(COM1 + 5) & 0x01U) != 0) {
         (void)inb(COM1);
@@ -124,6 +108,7 @@ void serial_enable_irq(void)
     (void)inb(COM1 + 2);
 
     outb(COM1 + 1, 0x01); /* Enable Received Data Available interrupt. */
+    spinlock_irq_restore(&serial_rx_lock, flags);
 
     if (irq_is_apic_mode()) {
         (void)ioapic_route_isa_irq(4U, (uint8_t)IRQ_COM1_VECTOR, lapic_get_id());
@@ -134,8 +119,10 @@ void serial_enable_irq(void)
 
 void serial_handle_irq(void)
 {
+    uint64_t flags = spinlock_irq_save(&serial_rx_lock);
     (void)inb(COM1 + 2); /* Acknowledge IIR. */
     drain_rx();
+    spinlock_irq_restore(&serial_rx_lock, flags);
 }
 
 void serial_putc(char c)
@@ -169,7 +156,7 @@ bool serial_try_getc(char *character)
         return false;
     }
 
-    uint64_t flags = irq_save();
+    uint64_t flags = spinlock_irq_save(&serial_rx_lock);
 
     if (rx_head == rx_tail) {
         drain_rx();
@@ -177,6 +164,6 @@ bool serial_try_getc(char *character)
 
     bool available = buffer_pop(character);
 
-    irq_restore(flags);
+    spinlock_irq_restore(&serial_rx_lock, flags);
     return available;
 }

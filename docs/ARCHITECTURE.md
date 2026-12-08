@@ -1,27 +1,24 @@
-# EagleOS architecture (v0.2.0)
+# EagleOS Architecture (v0.3.0)
 
-## Boot path
+## Boot & Core Infrastructure
 
-1. UEFI or BIOS loads the bundled Limine bootloader.
-2. Limine reads `limine.conf` and loads `boot/kernel.elf` using Limine base revision 6.
-3. The kernel initializes COM1 serial output, GDT/TSS, CPU exception gates (0-31), hardware IRQ gates (32-47), and the APIC spurious vector (255).
-4. The legacy 8259 PIC is remapped to vectors 32-47 and fully masked.
-5. The framebuffer console, physical page allocator (PMM), and 4-level virtual memory manager (VMM) are initialized.
-6. The VMM reserves an unused higher-half PML4 slot for mapping ACPI tables (read-only) and device MMIO registers (uncacheable, write-through).
-7. EagleOS parses ACPI RSDP -> XSDT/RSDT -> MADT to discover the Local APIC, IOAPICs, and ISA Interrupt Source Overrides.
-8. Local APIC and IOAPIC are brought online; the LAPIC periodic timer is calibrated against PIT Channel 2 (10 ms one-shot) and armed at 100 Hz on vector 32.
-9. PS/2 keyboard (ISA IRQ1 -> vector 33) and COM1 serial (ISA IRQ4 -> vector 36) are routed through the IOAPIC to the BSP Local APIC, interrupts are enabled (`sti`), and the interactive shell starts.
+1. UEFI or BIOS loads Limine, which loads `boot/kernel.elf` via Limine base revision 6.
+2. Early boot brings up COM1 serial, 64-bit GDT/TSS (with dedicated IST1 double-fault stack), IDT exception gates (0-31), hardware IRQ gates (32-47), and the APIC spurious vector (255).
+3. The legacy 8259 PIC is remapped to vectors 32-47 and permanently masked.
+4. Framebuffer console, PMM, 4-level VMM, and the dynamic kernel heap initialize in strict layering order: `PMM -> VMM -> Heap`.
+5. ACPI RSDP -> XSDT/RSDT -> MADT is parsed through read-only VMM mappings; Local APIC and IOAPIC registers are mapped uncacheable (`PCD | PWT | NX`).
+6. The 100 Hz periodic LAPIC timer is calibrated against PIT Channel 2; PS/2 keyboard (IRQ1 -> vector 33) and COM1 serial (IRQ4 -> vector 36) are routed through the IOAPIC.
 
-## Interrupt model
+## Virtual Memory & Address Spaces
 
-- Vectors 0-31: CPU exceptions (Double Fault uses dedicated IST1 stack).
-- Vector 32: 100 Hz timer tick (LAPIC periodic timer; PIT IRQ0 fallback if APIC is absent).
-- Vector 33: PS/2 keyboard IRQ1 (ring-buffered, AUX mouse bytes filtered).
-- Vector 36: COM1 serial receive IRQ4 (ring-buffered).
-- Vector 255: Local APIC spurious interrupt handler (`iretq` with no EOI).
-- The shell uses an atomic `cli` -> poll -> `sti; hlt` idle loop so the CPU sleeps between interrupts without lost-wakeup races.
+- `vmm_init()` reserves two unused higher-half PML4 slots (512 GiB each) and pre-allocates their top-level PDPT pages:
+  - **MMIO/ACPI window** for `vmm_map_mmio()` and `vmm_map_ro()`.
+  - **Kernel Heap window** for `kmalloc()` expansion.
+- `vmm_create_address_space()` allocates a fresh PML4 with zeroed lower-half entries (`0..255`) and shared upper-half kernel entries (`256..511`), so later kernel heap or MMIO mappings are automatically visible in every address space.
+- `vmm_unmap_page_in()` clears leaf PTEs, issues `invlpg`, and prunes empty page tables while preserving shared kernel PDPTs.
+- `vmm_destroy_address_space()` tears down all lower-half user page tables (and optionally mapped user pages) cleanly.
 
-## Memory management
+## Kernel Heap & Locking
 
-- **PMM:** Freelist of usable 4 KiB pages discovered from Limine's memory map and addressed via HHDM.
-- **VMM:** Walks the active 4-level CR3 page tables via HHDM, allocating intermediate page tables from the PMM as needed, and maps ACPI tables and uncacheable MMIO regions in a dedicated higher-half PML4 slot.
+- `kernel/mm/heap.c` implements a 16-byte aligned, doubly-linked block allocator with magic sentinels (`HEAP_MAGIC_USED` / `HEAP_MAGIC_FREE`), immediate forward/backward coalescing, in-place `krealloc` shrink/grow, and automatic VMM/PMM page expansion up to 64 MiB.
+- Shared subsystems (`PMM`, `VMM`, `Heap`, `Keyboard`, `Serial`) use atomic TTAS `spinlock_t` with IRQ-save/restore (`spinlock_irq_save`/`spinlock_irq_restore`), enforcing a strict lock order: `heap -> vmm -> pmm`.

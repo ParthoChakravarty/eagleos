@@ -8,10 +8,12 @@
 #include <eagleos/exception.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/gdt.h>
+#include <eagleos/heap.h>
 #include <eagleos/ioapic.h>
 #include <eagleos/irq.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/lapic.h>
+#include <eagleos/panic.h>
 #include <eagleos/pic.h>
 #include <eagleos/pmm.h>
 #include <eagleos/serial.h>
@@ -19,7 +21,7 @@
 #include <eagleos/timer.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.2.0"
+#define EAGLEOS_VERSION "0.3.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -54,15 +56,6 @@ static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_
 __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
-__attribute__((noreturn))
-static void halt_forever(void)
-{
-    __asm__ volatile ("cli" ::: "memory");
-    for (;;) {
-        __asm__ volatile ("hlt");
-    }
-}
-
 static void draw_boot_screen(void)
 {
     uint64_t width = framebuffer_get_width();
@@ -76,7 +69,7 @@ static void draw_boot_screen(void)
 
     framebuffer_draw_text(32, 25, "EagleOS", 0x64E6BE, 3);
     framebuffer_draw_text(210, 31, "v" EAGLEOS_VERSION, 0xD9E6F2, 2);
-    framebuffer_draw_text(32, 72, "A small operating system for x86-64", 0xA7B8C8, 1);
+    framebuffer_draw_text(32, 72, "A POSIX-oriented operating system for x86-64", 0xA7B8C8, 1);
 }
 
 void kmain(void)
@@ -97,31 +90,27 @@ void kmain(void)
     serial_write("[OK] 8259 PIC remapped and masked.\n");
 
     if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
-        serial_write("[FAIL] Limine revision unsupported.\n");
-        halt_forever();
+        PANIC("Limine base revision unsupported");
     }
     serial_write("[OK] Limine protocol accepted.\n");
 
     if (framebuffer_request.response == NULL ||
         framebuffer_request.response->framebuffer_count == 0) {
-        serial_write("[FAIL] No framebuffer available.\n");
-        halt_forever();
+        PANIC("No framebuffer available");
     }
 
     struct limine_framebuffer *fb =
         framebuffer_request.response->framebuffers[0];
 
     if (!framebuffer_init(fb)) {
-        serial_write("[FAIL] Framebuffer initialization failed.\n");
-        halt_forever();
+        PANIC("Framebuffer initialization failed");
     }
     serial_write("[OK] Framebuffer initialized.\n");
 
     draw_boot_screen();
 
     if (!console_init()) {
-        serial_write("[FAIL] Console initialization failed.\n");
-        halt_forever();
+        PANIC("Console initialization failed");
     }
 
     uint64_t hhdm_offset = (hhdm_request.response != NULL)
@@ -144,6 +133,13 @@ void kmain(void)
         serial_write("[OK] Virtual memory manager initialized.\n");
     } else {
         serial_write("[WARN] Virtual memory manager unavailable.\n");
+    }
+
+    bool heap_ready = vmm_ready && heap_init();
+    if (heap_ready) {
+        serial_write("[OK] Kernel heap allocator initialized.\n");
+    } else {
+        serial_write("[WARN] Kernel heap allocator unavailable.\n");
     }
 
     bool acpi_ready = false;
@@ -196,13 +192,11 @@ void kmain(void)
 
     console_write("Welcome to EagleOS v" EAGLEOS_VERSION "!\n");
     if (apic_ready) {
-        console_write("VMM, ACPI MADT, Local APIC, IOAPIC, and 100 Hz timer are online.\n");
+        console_write("PMM, VMM, Heap, Spinlocks, ACPI MADT, APIC, and 100 Hz timer are online.\n");
     } else {
-        console_write("GDT, TSS, IDT, framebuffer, and legacy PIC timer are online.\n");
+        console_write("PMM, VMM, Heap, Spinlocks, and legacy PIC timer are online.\n");
     }
-    if (memory_ready) {
-        console_write("Physical page allocator is online.\n");
-    }
+    console_write("Phase 2 core infrastructure ready. Run 'selftest' to verify subsystems.\n");
 
     shell_run(keyboard_ready);
 }

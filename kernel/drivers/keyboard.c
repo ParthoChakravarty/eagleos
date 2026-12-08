@@ -3,6 +3,7 @@
 #include <eagleos/irq.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
+#include <eagleos/spinlock.h>
 
 #include <stdint.h>
 #include <stddef.h>
@@ -21,6 +22,8 @@
 
 #define TIMEOUT              100000U
 #define KEYBOARD_BUFFER_SIZE 64U
+
+static spinlock_t keyboard_lock = SPINLOCK_INIT;
 
 static bool shift_pressed = false;
 static bool caps_lock = false;
@@ -56,29 +59,6 @@ static inline uint8_t inb(uint16_t port)
     );
 
     return value;
-}
-
-static inline uint64_t irq_save(void)
-{
-    uint64_t flags;
-
-    __asm__ volatile (
-        "pushfq\n\t"
-        "popq %0\n\t"
-        "cli"
-        : "=r"(flags)
-        :
-        : "memory"
-    );
-
-    return flags;
-}
-
-static inline void irq_restore(uint64_t flags)
-{
-    if (flags & (1ULL << 9)) {
-        __asm__ volatile ("sti" ::: "memory");
-    }
 }
 
 /* Wait until the controller can receive another byte. */
@@ -384,6 +364,7 @@ static void drain_controller(void)
 /* Stop keyboard scanning and configure the controller. */
 bool keyboard_init(void)
 {
+    spinlock_init(&keyboard_lock);
     shift_pressed = false;
     caps_lock = false;
     caps_down = false;
@@ -466,7 +447,9 @@ bool keyboard_init(void)
 
 void keyboard_handle_irq(void)
 {
+    uint64_t flags = spinlock_irq_save(&keyboard_lock);
     drain_controller();
+    spinlock_irq_restore(&keyboard_lock, flags);
 }
 
 /*
@@ -478,7 +461,7 @@ bool keyboard_poll(char *character)
         return false;
     }
 
-    uint64_t flags = irq_save();
+    uint64_t flags = spinlock_irq_save(&keyboard_lock);
 
     if (rx_head == rx_tail) {
         drain_controller();
@@ -486,6 +469,6 @@ bool keyboard_poll(char *character)
 
     bool available = buffer_pop(character);
 
-    irq_restore(flags);
+    spinlock_irq_restore(&keyboard_lock, flags);
     return available;
 }

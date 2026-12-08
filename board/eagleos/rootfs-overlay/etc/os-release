@@ -1,7 +1,0 @@
-NAME="EagleOS"
-PRETTY_NAME="EagleOS 0.2.0"
-ID=eagleos
-ID_LIKE=buildroot
-VERSION_ID=0.2.0
-VERSION="0.2.0 (Tiny Linux)"
-ANSI_COLOR="0;36"

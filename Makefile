@@ -1,6 +1,7 @@
-CC       ?= gcc
-HOSTCC   ?= cc
-QEMU     ?= qemu-system-x86_64
+CC         ?= gcc
+HOSTCC     ?= cc
+QEMU       ?= qemu-system-x86_64
+BUILD_TYPE ?= debug
 
 BUILD    := build
 KERNEL   := $(BUILD)/kernel.elf
@@ -22,7 +23,11 @@ SOURCES := \
     kernel/core/console.c \
     kernel/core/exception.c \
     kernel/core/irq.c \
+    kernel/core/panic.c \
     kernel/core/shell.c \
+    kernel/core/spinlock.c \
+    kernel/core/string.c \
+    kernel/mm/heap.c \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \
     kernel/time/timer.c \
@@ -40,8 +45,14 @@ OBJECTS := \
 
 CPPFLAGS := -Iinclude -Ithird_party/limine-protocol/include
 
+ifeq ($(BUILD_TYPE),release)
+OPT_FLAGS := -O2 -DNDEBUG
+else
+OPT_FLAGS := -O1 -g -DEAGLEOS_DEBUG
+endif
+
 CFLAGS := \
-    -std=gnu11 -O2 -g -Wall -Wextra -Wshadow -Wconversion \
+    -std=gnu11 $(OPT_FLAGS) -Wall -Wextra -Wshadow -Wconversion \
     -ffreestanding -fno-builtin -fno-stack-protector -fno-stack-check \
     -fno-PIC -fno-PIE -fno-common \
     -fno-asynchronous-unwind-tables -fno-unwind-tables \
@@ -65,6 +76,7 @@ all: image
 
 help:
 	@echo "Targets: all image kernel iso run run-iso run-bios check clean"
+	@echo "Options: BUILD_TYPE=debug (default) | BUILD_TYPE=release"
 	@echo "  image    Build kernel and UEFI ESP directory (no QEMU required)"
 	@echo "  iso      Build hybrid BIOS/UEFI bootable ISO (requires xorriso)"
 	@echo "  run      Boot UEFI image in QEMU using an OVMF firmware file"
@@ -94,7 +106,7 @@ image: $(KERNEL)
 	cp boot/limine/limine.conf $(ESP)/limine.conf
 	cp boot/limine/limine.conf $(ESP)/EFI/BOOT/limine.conf
 	cp $(KERNEL) $(ESP)/boot/kernel.elf
-	@echo "UEFI ESP directory ready: $(ESP)"
+	@echo "UEFI ESP directory ready ($(BUILD_TYPE)): $(ESP)"
 
 $(BUILD)/limine: third_party/limine/limine.c third_party/limine/limine-bios-hdd.h
 	$(HOSTCC) -O2 -std=gnu11 -Wall -Wextra $< -o $@
@@ -135,7 +147,8 @@ check: $(KERNEL)
 	@echo "Checking kernel ELF..."
 	readelf -h $(KERNEL) | grep -E 'Class:|Machine:|Entry point'
 	@! nm -u $(KERNEL) | grep . || { echo "Unresolved symbols found."; exit 1; }
-	@echo "No unresolved symbols."
+	@! objdump -d $(KERNEL) | grep -E 'xmm|ymm|mm0|fld|fst' || { echo "Unexpected SSE/x87 instructions found."; exit 1; }
+	@echo "No unresolved symbols and no SSE/x87 instructions."
 
 clean:
 	rm -rf $(BUILD)

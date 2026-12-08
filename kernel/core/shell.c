@@ -1,19 +1,24 @@
 #include <eagleos/shell.h>
 #include <eagleos/acpi.h>
 #include <eagleos/console.h>
+#include <eagleos/heap.h>
 #include <eagleos/ioapic.h>
 #include <eagleos/irq.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/lapic.h>
+#include <eagleos/panic.h>
 #include <eagleos/pmm.h>
 #include <eagleos/serial.h>
+#include <eagleos/spinlock.h>
+#include <eagleos/string.h>
 #include <eagleos/timer.h>
+#include <eagleos/vmm.h>
 
 #include <stdint.h>
 #include <stddef.h>
 
 #define INPUT_CAPACITY 128
-#define VERSION_STRING "0.2.0"
+#define VERSION_STRING "0.3.0"
 
 static void write_u64(uint64_t value)
 {
@@ -50,10 +55,23 @@ static void write_hex64(uint64_t value)
     }
 }
 
-static void write_mib(uint64_t pages)
+static void write_kib_or_mib(uint64_t bytes)
+{
+    if (bytes >= 1024ULL * 1024ULL) {
+        write_u64(bytes / (1024ULL * 1024ULL));
+        console_write(" MiB");
+    } else {
+        write_u64(bytes / 1024ULL);
+        console_write(" KiB");
+    }
+}
+
+static void write_mib_pages(uint64_t pages)
 {
     write_u64((pages * PMM_PAGE_SIZE) / (1024ULL * 1024ULL));
-    console_write(" MiB");
+    console_write(" MiB (");
+    write_u64(pages);
+    console_write(" pages)");
 }
 
 static void store_u32_le(char *destination, uint32_t value)
@@ -130,19 +148,194 @@ static void command_memory(void)
     uint64_t free = pmm_free_pages();
     uint64_t used = total - free;
 
-    console_write("Page size:      ");
+    console_write("PMM page size:  ");
     write_u64(PMM_PAGE_SIZE);
     console_write(" bytes\nUsable RAM:     ");
-    write_mib(total);
-    console_write(" (");
-    write_u64(total);
-    console_write(" pages)\nCurrently free: ");
-    write_mib(free);
+    write_mib_pages(total);
+    console_write("\nCurrently free: ");
+    write_mib_pages(free);
     console_write("\nAllocated now:  ");
     write_u64(used);
     console_write(" pages (");
     write_u64((used * PMM_PAGE_SIZE) / 1024ULL);
     console_write(" KiB)\n");
+
+    struct pmm_memmap_summary map;
+    if (pmm_get_memmap_summary(&map)) {
+        console_write("Limine map (");
+        write_u64(map.region_count);
+        console_write(" regions): usable=");
+        write_kib_or_mib(map.usable_bytes);
+        console_write(", boot=");
+        write_kib_or_mib(map.bootloader_reclaimable_bytes);
+        console_write(", acpi=");
+        write_kib_or_mib(map.acpi_reclaimable_bytes + map.acpi_nvs_bytes);
+        console_write(", kernel=");
+        write_kib_or_mib(map.kernel_and_modules_bytes);
+        console_write(", fb=");
+        write_kib_or_mib(map.framebuffer_bytes);
+        console_write(", rsvd=");
+        write_kib_or_mib(map.reserved_bytes);
+        console_putc('\n');
+    }
+
+    struct heap_stats hs;
+    if (heap_get_stats(&hs)) {
+        console_write("Kernel heap:    mapped=");
+        write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
+        console_write(" KiB, used=");
+        write_u64((uint64_t)hs.used_bytes);
+        console_write(" B, free=");
+        write_u64((uint64_t)hs.free_bytes);
+        console_write(" B (");
+        write_u64((uint64_t)hs.active_allocations);
+        console_write(" active)\n");
+    }
+}
+
+static void command_heap(void)
+{
+    struct heap_stats hs;
+    if (!heap_get_stats(&hs)) {
+        console_write("Kernel heap is unavailable.\n");
+        return;
+    }
+
+    console_write("Heap base:    ");
+    write_hex64(vmm_heap_base());
+    console_write("\nMapped size:  ");
+    write_u64((uint64_t)hs.mapped_bytes / 1024ULL);
+    console_write(" KiB (");
+    write_u64((uint64_t)hs.mapped_bytes);
+    console_write(" bytes)\nUsed payload: ");
+    write_u64((uint64_t)hs.used_bytes);
+    console_write(" bytes\nFree payload: ");
+    write_u64((uint64_t)hs.free_bytes);
+    console_write(" bytes\nBlocks:       ");
+    write_u64((uint64_t)hs.block_count);
+    console_write(" (");
+    write_u64((uint64_t)hs.active_allocations);
+    console_write(" active)\nIntegrity:    ");
+    console_write(heap_validate() ? "OK\n" : "FAILED\n");
+}
+
+static void command_selftest(void)
+{
+    console_write("Running EagleOS v" VERSION_STRING " Phase 2 self-tests...\n");
+
+    /* 1. Spinlock test */
+    spinlock_t test_lock = SPINLOCK_INIT;
+    uint64_t irq_flags = spinlock_irq_save(&test_lock);
+    bool locked_ok = spinlock_is_locked(&test_lock) && !spinlock_try_acquire(&test_lock);
+    spinlock_irq_restore(&test_lock, irq_flags);
+    bool unlocked_ok = !spinlock_is_locked(&test_lock);
+    console_write("  [");
+    console_write((locked_ok && unlocked_ok) ? "PASS" : "FAIL");
+    console_write("] Spinlock acquire/try_acquire/release\n");
+
+    /* 2. Kernel heap test (kmalloc, kcalloc, krealloc, coalescing, expansion) */
+    struct heap_stats before_hs;
+    struct heap_stats after_hs;
+    bool heap_ok = heap_get_stats(&before_hs);
+
+    if (heap_ok) {
+        uint8_t *a = (uint8_t *)kmalloc(128U);
+        uint8_t *b = (uint8_t *)kcalloc(64U, 4U);
+        uint8_t *big = (uint8_t *)kmalloc(80U * 1024U); /* forces heap expansion */
+
+        if (a == NULL || b == NULL || big == NULL) {
+            heap_ok = false;
+        } else {
+            for (size_t i = 0; i < 256U; i++) {
+                if (b[i] != 0U) {
+                    heap_ok = false;
+                }
+            }
+            memset(a, 0x5A, 128U);
+            memset(big, 0xA5, 80U * 1024U);
+
+            uint8_t *a2 = (uint8_t *)krealloc(a, 512U);
+            if (a2 == NULL) {
+                heap_ok = false;
+                kfree(a);
+            } else {
+                for (size_t i = 0; i < 128U; i++) {
+                    if (a2[i] != 0x5AU) {
+                        heap_ok = false;
+                    }
+                }
+                kfree(a2);
+            }
+            kfree(b);
+            kfree(big);
+        }
+
+        if (!heap_validate() || !heap_get_stats(&after_hs) ||
+            after_hs.active_allocations != before_hs.active_allocations ||
+            after_hs.used_bytes != before_hs.used_bytes) {
+            heap_ok = false;
+        }
+    }
+
+    console_write("  [");
+    console_write(heap_ok ? "PASS" : "FAIL");
+    console_write("] Kernel heap alloc/calloc/realloc/expand/coalesce\n");
+
+    /* 3. VMM user address space create/map/translate/unmap/destroy leak test */
+    uint64_t free_before = pmm_free_pages();
+    bool vmm_ok = false;
+    struct vmm_address_space test_space;
+
+    if (vmm_create_address_space(&test_space)) {
+        void *page1 = pmm_alloc_page();
+        void *page2 = pmm_alloc_page();
+        if (page1 != NULL && page2 != NULL) {
+            uint64_t p1 = pmm_virt_to_phys(page1);
+            uint64_t p2 = pmm_virt_to_phys(page2);
+            uint64_t va1 = 0x0000000000400000ULL;
+            uint64_t va2 = 0x0000000000801000ULL;
+
+            bool mapped =
+                vmm_map_page_in(&test_space, va1, p1, VMM_FLAG_WRITABLE | VMM_FLAG_USER) &&
+                vmm_map_page_in(&test_space, va2, p2, VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE);
+
+            uint64_t t1 = 0;
+            uint64_t t2 = 0;
+            uint64_t unmapped_phys = 0;
+            bool translated = mapped &&
+                              vmm_translate(&test_space, va1 + 0x123ULL, &t1) &&
+                              vmm_translate(&test_space, va2 + 0x45ULL, &t2) &&
+                              t1 == (p1 + 0x123ULL) &&
+                              t2 == (p2 + 0x45ULL);
+
+            bool unmapped = translated &&
+                            vmm_unmap_page_in(&test_space, va1, &unmapped_phys) &&
+                            unmapped_phys == p1 &&
+                            !vmm_translate(&test_space, va1, NULL);
+
+            /* Free page1 manually; let destroy_address_space free page2. */
+            bool freed1 = pmm_free_page(page1);
+            bool destroyed = vmm_destroy_address_space(&test_space, true);
+
+            vmm_ok = unmapped && freed1 && destroyed &&
+                     (pmm_free_pages() == free_before);
+        } else {
+            if (page1 != NULL) {
+                (void)pmm_free_page(page1);
+            }
+            if (page2 != NULL) {
+                (void)pmm_free_page(page2);
+            }
+            (void)vmm_destroy_address_space(&test_space, true);
+        }
+    }
+
+    console_write("  [");
+    console_write(vmm_ok ? "PASS" : "FAIL");
+    console_write("] VMM address space map/translate/unmap/destroy (0 leaked pages)\n");
+
+    console_write("Self-test summary: ");
+    console_write((locked_ok && unlocked_ok && heap_ok && vmm_ok) ? "ALL PASSED\n" : "FAILED\n");
 }
 
 static void command_uptime(void)
@@ -226,9 +419,12 @@ static void command_help(void)
     console_write("  echo TEXT  Print TEXT\n");
     console_write("  cpu        Show processor identification\n");
     console_write("  apic       Show APIC and IRQ routing details\n");
-    console_write("  mem        Show physical memory statistics\n");
+    console_write("  mem        Show physical memory, map, and heap stats\n");
+    console_write("  heap       Show kernel heap layout and integrity\n");
+    console_write("  selftest   Verify spinlocks, VMM, and kernel heap\n");
     console_write("  uptime     Show time since boot\n");
     console_write("  alloc      Test one physical page allocation\n");
+    console_write("  panic now  Trigger a test kernel panic\n");
     console_write("  reboot     Request a hardware reset\n");
     console_write("  halt       Stop the processor\n");
 }
@@ -261,18 +457,6 @@ static void command_halt(void)
     for (;;) {
         __asm__ volatile ("hlt");
     }
-}
-
-static bool string_equals(const char *left, const char *right)
-{
-    while (*left != '\0' && *right != '\0') {
-        if (*left != *right) {
-            return false;
-        }
-        left++;
-        right++;
-    }
-    return *left == '\0' && *right == '\0';
 }
 
 static void lowercase(char *text)
@@ -310,28 +494,38 @@ static void execute_command(char *line)
 
     lowercase(command);
 
-    if (string_equals(command, "help")) {
+    if (strcmp(command, "help") == 0) {
         command_help();
-    } else if (string_equals(command, "about")) {
+    } else if (strcmp(command, "about") == 0) {
         console_write("EagleOS is an experimental x86-64 operating system.\n");
-        console_write("It is an independent hobby project, not FreeBSD or Linux.\n");
-        console_write("Built around the Limine boot protocol with VMM and APIC interrupts.\n");
-    } else if (string_equals(command, "version") || string_equals(command, "ver")) {
-        console_write("EagleOS v" VERSION_STRING " (x86_64)\n");
-    } else if (string_equals(command, "clear")) {
+        console_write("Independent Unix-like kernel targeting POSIX.1-2024 + mlibc.\n");
+        console_write("Built around Limine rev 6, 4-level VMM, kernel heap, and APIC.\n");
+    } else if (strcmp(command, "version") == 0 || strcmp(command, "ver") == 0) {
+        console_write("EagleOS v" VERSION_STRING " (x86_64");
+#ifdef EAGLEOS_DEBUG
+        console_write(", debug");
+#else
+        console_write(", release");
+#endif
+        console_write(")\n");
+    } else if (strcmp(command, "clear") == 0) {
         console_clear();
-    } else if (string_equals(command, "echo")) {
+    } else if (strcmp(command, "echo") == 0) {
         console_write(arguments);
         console_putc('\n');
-    } else if (string_equals(command, "cpu")) {
+    } else if (strcmp(command, "cpu") == 0) {
         command_cpu();
-    } else if (string_equals(command, "apic")) {
+    } else if (strcmp(command, "apic") == 0) {
         command_apic();
-    } else if (string_equals(command, "mem")) {
+    } else if (strcmp(command, "mem") == 0) {
         command_memory();
-    } else if (string_equals(command, "uptime")) {
+    } else if (strcmp(command, "heap") == 0) {
+        command_heap();
+    } else if (strcmp(command, "selftest") == 0) {
+        command_selftest();
+    } else if (strcmp(command, "uptime") == 0) {
         command_uptime();
-    } else if (string_equals(command, "alloc")) {
+    } else if (strcmp(command, "alloc") == 0) {
         void *page = pmm_alloc_page();
         if (page == NULL) {
             console_write("Allocation failed: no free physical pages.\n");
@@ -340,9 +534,15 @@ static void execute_command(char *line)
         } else {
             console_write("Page allocated, but release was rejected.\n");
         }
-    } else if (string_equals(command, "reboot")) {
+    } else if (strcmp(command, "panic") == 0) {
+        if (strcmp(arguments, "now") == 0) {
+            PANIC("Manual panic requested from shell");
+        } else {
+            console_write("Usage: panic now\n");
+        }
+    } else if (strcmp(command, "reboot") == 0) {
         command_reboot();
-    } else if (string_equals(command, "halt")) {
+    } else if (strcmp(command, "halt") == 0) {
         command_halt();
     } else {
         console_write("Unknown command: ");

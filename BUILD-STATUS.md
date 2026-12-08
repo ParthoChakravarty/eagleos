@@ -1,8 +1,9 @@
 # Build and validation status
 
-The v0.2.0 kernel source was compiled cleanly with GCC in freestanding x86-64
-mode (`-Wall -Wextra -Wshadow -Wconversion`) with zero warnings and zero
-unresolved symbols.
+EagleOS v0.3.0 was compiled cleanly in both `debug` and `release` modes with
+GCC (`-Wall -Wextra -Wshadow -Wconversion -Werror`) producing zero warnings,
+zero unresolved symbols, and zero SSE/x87 instructions.
 
-The UEFI boot directory under `build/esp/` contains `EFI/BOOT/BOOTX64.EFI`,
-`limine.conf`, `EFI/BOOT/limine.conf`, and the compiled `boot/kernel.elf`.
+Host-side unit tests verified the ACPI/MADT parser, freestanding string/memory
+routines, 4-level VMM mapping/unmapping/address-space teardown, and the kernel
+heap allocator (alloc, calloc, realloc, expansion, coalescing, and integrity).
