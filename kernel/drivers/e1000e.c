@@ -5,6 +5,8 @@
  *   - Intel I219-LM / I219-V PCH-LP (8086:15D7, 8086:15D8, 8086:15B7, 8086:15B8)
  */
 #include <eagleos/e1000e.h>
+#include <eagleos/console.h>
+#include <eagleos/serial.h>
 #include <eagleos/errno.h>
 #include <eagleos/net.h>
 #include <eagleos/pci.h>
@@ -51,11 +53,13 @@
 #define E1000_REG_RAL0        0x5400U
 #define E1000_REG_RAH0        0x5404U
 
+#define E1000_CTRL_GIO_MD     (1U << 2)
 #define E1000_CTRL_LRST       (1U << 3)
 #define E1000_CTRL_SLU        (1U << 6)
 #define E1000_CTRL_ILOS       (1U << 7)
 #define E1000_CTRL_RST        (1U << 26)
 #define E1000_STATUS_LU       (1U << 1)
+#define E1000_STATUS_GIO_ME   (1U << 19)
 #define E1000_EXTCNF_SWFLAG   (1U << 5)
 
 #define E1000_RCTL_EN         (1U << 1)
@@ -134,6 +138,60 @@ static inline uint32_t mmio_read32(volatile uint8_t *base, uint32_t reg)
 static inline void mmio_write32(volatile uint8_t *base, uint32_t reg, uint32_t val)
 {
     *(volatile uint32_t *)(base + reg) = val;
+}
+
+static bool e1000e_verbose = false;
+
+static void e1000e_log(const char *msg)
+{
+    serial_write(msg);
+    if (e1000e_verbose) {
+        console_write(msg);
+    }
+}
+
+static void e1000e_log_hex32(uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    char buf[11];
+    buf[0] = '0'; buf[1] = 'x';
+    for (int i = 0; i < 8; i++) {
+        buf[2 + i] = hex[(v >> (28 - i * 4)) & 0xFU];
+    }
+    buf[10] = '\0';
+    e1000e_log(buf);
+}
+
+static void e1000e_io_delay_us(uint32_t us)
+{
+    for (uint32_t i = 0U; i < us; i++) {
+        uint8_t dummy;
+        __asm__ volatile ("inb $0x80, %0" : "=a"(dummy) : : "memory");
+    }
+}
+
+static void e1000e_wake_d0(const struct pci_device *dev)
+{
+    uint16_t status = pci_read_config16(dev->bus, dev->slot, dev->func, 0x06U);
+    if ((status & (1U << 4)) == 0U) { return; }
+
+    uint8_t cap = (uint8_t)(pci_read_config16(dev->bus, dev->slot, dev->func, 0x34U) & 0xFCU);
+    for (uint32_t hops = 0U; cap != 0U && hops < 48U; hops++) {
+        uint16_t hdr = pci_read_config16(dev->bus, dev->slot, dev->func, cap);
+        uint8_t cap_id = (uint8_t)(hdr & 0xFFU);
+        uint8_t next = (uint8_t)((hdr >> 8) & 0xFCU);
+        if (cap_id == 0x01U) {
+            uint16_t pmcsr = pci_read_config16(dev->bus, dev->slot, dev->func, (uint8_t)(cap + 4U));
+            if ((pmcsr & 0x0003U) != 0U) {
+                pmcsr = (uint16_t)(pmcsr & ~0x0003U);
+                pci_write_config16(dev->bus, dev->slot, dev->func, (uint8_t)(cap + 4U), pmcsr);
+                e1000e_io_delay_us(10000U);
+            }
+            return;
+        }
+        if (next == cap) { break; }
+        cap = next;
+    }
 }
 
 static bool mac_is_valid(const uint8_t mac[6])
@@ -361,9 +419,10 @@ static const struct pci_device *find_e1000e_pci(bool *is_pch_out)
     return NULL;
 }
 
-bool e1000e_init(void)
+bool e1000e_init(bool verbose)
 {
     e1000e_online = false;
+    e1000e_verbose = verbose;
     bool is_pch = false;
     const struct pci_device *pci = find_e1000e_pci(&is_pch);
     if (pci == NULL) {
@@ -382,10 +441,24 @@ bool e1000e_init(void)
         return false;
     }
 
+    e1000e_log("  [e1000e] PCI dev="); e1000e_log_hex32(pci->device_id);
+    e1000e_log(" BAR0="); e1000e_log_hex32((uint32_t)mmio_phys); e1000e_log("\n");
+
+    e1000e_wake_d0(pci);
     pci_enable_bus_mastering(pci);
 
     volatile uint8_t *mmio = (volatile uint8_t *)vmm_map_mmio(mmio_phys, E1000E_MMIO_LEN);
     if (mmio == NULL) {
+        e1000e_log("  [e1000e] vmm_map_mmio failed\n");
+        return false;
+    }
+
+    uint32_t st0 = mmio_read32(mmio, E1000_REG_STATUS);
+    uint32_t ctrl0 = mmio_read32(mmio, E1000_REG_CTRL);
+    e1000e_log("  [e1000e] STATUS="); e1000e_log_hex32(st0);
+    e1000e_log(" CTRL="); e1000e_log_hex32(ctrl0); e1000e_log("\n");
+    if (st0 == 0xFFFFFFFFU && ctrl0 == 0xFFFFFFFFU) {
+        e1000e_log("  [e1000e] MMIO unresponsive (0xFFFFFFFF); skipping NIC\n");
         return false;
     }
 
@@ -400,33 +473,47 @@ bool e1000e_init(void)
         memcpy(mac, fallback, 6U);
     }
 
-    /* 2. Disable interrupts and perform safe MAC reset (preserve UEFI PHY on PCH). */
+    /* 2. Intel PCH-safe quiesce + MAC reset (follows ich8lan sequence). */
+    e1000e_log("  [e1000e] Quiescing DMA and resetting MAC...\n");
     mmio_write32(mmio, E1000_REG_IMC, 0xFFFFFFFFU);
-    (void)mmio_read32(mmio, E1000_REG_ICR);
+    mmio_write32(mmio, E1000_REG_RCTL, 0U);
+    mmio_write32(mmio, E1000_REG_TCTL, E1000_TCTL_PSP);
+    (void)mmio_read32(mmio, E1000_REG_STATUS);
+    e1000e_io_delay_us(5000U);
+
+    uint32_t ctrl = mmio_read32(mmio, E1000_REG_CTRL);
+    mmio_write32(mmio, E1000_REG_CTRL, ctrl | E1000_CTRL_GIO_MD);
+    for (uint32_t i = 0U; i < 5000U; i++) {
+        if ((mmio_read32(mmio, E1000_REG_STATUS) & E1000_STATUS_GIO_ME) == 0U) {
+            break;
+        }
+        e1000e_io_delay_us(10U);
+    }
 
     bool swflag_held = is_pch ? e1000e_acquire_swflag(mmio) : false;
 
-    uint32_t ctrl = mmio_read32(mmio, E1000_REG_CTRL);
+    ctrl = mmio_read32(mmio, E1000_REG_CTRL);
     mmio_write32(mmio, E1000_REG_CTRL, ctrl | E1000_CTRL_RST);
-    for (uint32_t i = 0; i < 200000U; i++) {
+    e1000e_io_delay_us(20000U);
+    for (uint32_t i = 0U; i < 5000U; i++) {
         if ((mmio_read32(mmio, E1000_REG_CTRL) & E1000_CTRL_RST) == 0U) {
             break;
         }
-        __asm__ volatile ("pause" ::: "memory");
+        e1000e_io_delay_us(10U);
     }
 
     mmio_write32(mmio, E1000_REG_IMC, 0xFFFFFFFFU);
     (void)mmio_read32(mmio, E1000_REG_ICR);
 
-    /* Ensure link-up bit is asserted without resetting the PHY. */
     ctrl = mmio_read32(mmio, E1000_REG_CTRL);
     ctrl |= E1000_CTRL_SLU;
-    ctrl &= ~(E1000_CTRL_LRST | E1000_CTRL_ILOS);
+    ctrl &= ~(E1000_CTRL_LRST | E1000_CTRL_ILOS | E1000_CTRL_GIO_MD);
     mmio_write32(mmio, E1000_REG_CTRL, ctrl);
 
     if (swflag_held) {
         e1000e_release_swflag(mmio);
     }
+    e1000e_log("  [e1000e] Reset complete; allocating DMA rings...\n");
 
     /* 3. Program MAC into RAL0/RAH0 and clear multicast filter table (MTA). */
     uint32_t ral = (uint32_t)mac[0] | ((uint32_t)mac[1] << 8) |
@@ -472,6 +559,7 @@ bool e1000e_init(void)
     e1000e_nic.tx_bufs = tx_bufs;
     e1000e_nic.tx_bufs_phys = pmm_virt_to_phys(tx_bufs);
 
+    e1000e_log("  [e1000e] DMA ready; enabling RX/TX rings...\n");
     /* 5. Configure RX ring & enable receiver. */
     for (uint16_t i = 0U; i < E1000E_RX_DESC_COUNT; i++) {
         e1000e_nic.rx_ring[i].addr = e1000e_nic.rx_bufs_phys + (uint64_t)i * E1000E_BUF_STRIDE;

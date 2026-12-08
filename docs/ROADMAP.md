@@ -87,10 +87,15 @@ open-source software compiles cleanly for EagleOS.
   - Full consumer workflow (`pkg update`, `pkg search`, `pkg info`, `pkg list`, `pkg verify`, `pkg install` with recursive dependencies, `pkg remove`, `pkg run`) plus developer workflow (`pkg init` guided wizard, `pkg init --template` blank valid TOML, and native `pkg build` with ELF64/x86-64 verification).
   - Added `/etc/pkg.conf`, sample `HelloApp.app` (`userland/examples/helloapp.c`), and `scripts/build-repo.sh` (`make repo`) packaging real ports into `build/repo/`.
 
-- **v0.10.0 (Current — Phase 10.5 Complete: Intel `e1000e`, ACPI `shutdown`, & v0.10.0 Final Release)**:
+- **v0.10.0 (Phase 10.5 Complete: Intel `e1000e`, ACPI `shutdown`, & v0.10.0 Release)**:
   - Dedicated Intel `e1000e` Ethernet driver (`kernel/drivers/e1000e.c`) supporting QEMU `82574L` (`8086:10D3` via `make run-e1000e`) and PCH `I219-LM`/`I219-V` (`8086:15D7`/`15D8`/`15B7`/`15B8` with pre-reset `RAL0`/`RAH0` MAC preservation and `EXTCNF_CTRL.SWFLAG`-safe MAC reset).
   - ACPI FADT (`FACP`) + DSDT `\_S5` parser (`kernel/drivers/acpi.c`) with QEMU `q35` `0x604` fallback powering `SYSCTL_POWEROFF` (`14`), `/bin/sh` `shutdown`/`poweroff`, and graceful `eagled` service teardown (`eaglectl poweroff` / `shutdown`).
   - Baked in POSIX cooked TTY mode (`EAGLEOS_ISIG | EAGLEOS_ICANON | EAGLEOS_ECHO` with canonical Backspace & `Ctrl+D` EOF in `console.c`/`sh.c`), fixed `pkg` `rm_rf()` directory-snapshot deletion (`PKGINFO` deleted last), widened `pkg list` columns, and fixed `scripts/build-repo.sh`.
+
+- **v0.10.1 (Current — `pkg` Multi-Remove, Reverse-Dep Guard, & `pkg upgrade`)**:
+  - Added multi-package `pkg remove [--force] <name1> [name2 ...]` with reverse-dependency checking across the remaining installed set (blocks removing a required dependency unless `--force` is passed or its dependents are removed in the same command).
+  - Added `pkg upgrade [--force] [name | file.pkg ...]` with numeric semver comparison (`cmp_semver`), stale-file pruning on CLI upgrades, atomic backup/swap + rollback on `.app` bundle upgrades, and `upgradable` status in `pkg search`.
+  - Added `DEMO_VER` version bump support to `scripts/build-repo.sh` (`DEMO_VER=1.1.0 make repo`) for one-command live upgrade testing.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

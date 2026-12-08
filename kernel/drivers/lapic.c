@@ -193,7 +193,7 @@ bool lapic_timer_init(uint8_t vector, uint32_t hz)
     uint8_t gate_enabled = (uint8_t)((gate & 0xFCU) | 0x01U);
     uint8_t gate_disabled = (uint8_t)(gate & 0xFCU);
 
-    outb(PIT_GATE_PORT, gate_enabled);
+    outb(PIT_GATE_PORT, gate_disabled);
 
     /* Prepare LAPIC timer: divide by 16, masked one-shot. */
     lapic_write(LAPIC_REG_TIMER_DIV, 0x03U);
@@ -205,10 +205,11 @@ bool lapic_timer_init(uint8_t vector, uint32_t hz)
     outb(PIT_CHANNEL2_PORT, (uint8_t)((PIT_CAL_COUNT_10MS >> 8) & 0xFFU));
 
     /* Start LAPIC countdown immediately after arming PIT channel 2. */
+    outb(PIT_GATE_PORT, gate_enabled);
     lapic_write(LAPIC_REG_TIMER_INIT, 0xFFFFFFFFU);
 
     bool expired = false;
-    for (uint32_t spin = 0; spin < 200000000U; spin++) {
+    for (uint32_t spin = 0; spin < 200000U; spin++) {
         if ((inb(PIT_GATE_PORT) & 0x20U) != 0) {
             expired = true;
             break;

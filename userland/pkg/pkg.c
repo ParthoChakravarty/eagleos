@@ -70,6 +70,47 @@ static bool ascii_contains_ci(const char *hay, const char *needle)
     return false;
 }
 
+/* Numeric semver comparison (major.minor.patch[-pre]): returns <0, 0, or >0. */
+static int cmp_semver(const char *a, const char *b)
+{
+    if (!a) { a = ""; }
+    if (!b) { b = ""; }
+    const char *pa = a;
+    const char *pb = b;
+
+    while ((*pa != '\0' && *pa != '-') || (*pb != '\0' && *pb != '-')) {
+        unsigned long va = 0UL;
+        unsigned long vb = 0UL;
+        while (*pa >= '0' && *pa <= '9') {
+            va = va * 10UL + (unsigned long)(*pa - '0');
+            pa++;
+        }
+        while (*pb >= '0' && *pb <= '9') {
+            vb = vb * 10UL + (unsigned long)(*pb - '0');
+            pb++;
+        }
+        if (va != vb) { return (va < vb) ? -1 : 1; }
+        if (*pa == '.') { pa++; }
+        if (*pb == '.') { pb++; }
+        /* Guard against non-numeric characters before '-' */
+        if (*pa != '\0' && *pa != '-' && (*pa < '0' || *pa > '9')) {
+            return strcmp(pa, pb);
+        }
+        if (*pb != '\0' && *pb != '-' && (*pb < '0' || *pb > '9')) {
+            return strcmp(pa, pb);
+        }
+    }
+
+    /* Pre-release (-alpha/-rc1) sorts lower than final release */
+    bool a_pre = (*pa == '-');
+    bool b_pre = (*pb == '-');
+    if (a_pre && !b_pre) { return -1; }
+    if (!a_pre && b_pre) { return 1; }
+    if (a_pre && b_pre) { return strcmp(pa + 1, pb + 1); }
+    return 0;
+}
+
+
 static void trim_inplace(char *s)
 {
     if (!s) { return; }
@@ -945,7 +986,7 @@ static bool http_download(const char *url, const char *dest_path)
     int rlen = snprintf(req, sizeof(req),
         "GET %s HTTP/1.1\r\n"
         "Host: %s:%s\r\n"
-        "User-Agent: EagleOS-pkg/0.10.0\r\n"
+        "User-Agent: EagleOS-pkg/0.10.1\r\n"
         "Accept: */*\r\n"
         "Connection: close\r\n\r\n",
         path, host, port_str);
@@ -1072,6 +1113,7 @@ static bool find_installed(const char *name, struct pkg_meta *out, char app_dir_
 
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') { continue; }
         size_t nlen = strlen(ent->d_name);
         if (nlen < 5U || strcmp(ent->d_name + nlen - 4U, ".app") != 0) {
             continue;
@@ -1092,6 +1134,48 @@ static bool find_installed(const char *name, struct pkg_meta *out, char app_dir_
     }
     closedir(d);
     return false;
+}
+
+
+static size_t collect_installed(struct pkg_meta *out, size_t max_items)
+{
+    size_t count = 0U;
+
+    char cli_dir[512];
+    snprintf(cli_dir, sizeof(cli_dir), "%s/var/lib/pkg/installed", g_root);
+    DIR *d = opendir(cli_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && count < max_items) {
+            if (ent->d_name[0] == '.') { continue; }
+            char pi[1024];
+            snprintf(pi, sizeof(pi), "%.511s/%.255s/PKGINFO", cli_dir, ent->d_name);
+            if (path_exists(pi) && parse_pkg_toml_file(pi, &out[count])) {
+                count++;
+            }
+        }
+        closedir(d);
+    }
+
+    char apps_dir[512];
+    snprintf(apps_dir, sizeof(apps_dir), "%s/Applications", g_root);
+    d = opendir(apps_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL && count < max_items) {
+            if (ent->d_name[0] == '.') { continue; }
+            size_t nlen = strlen(ent->d_name);
+            if (nlen < 5U || strcmp(ent->d_name + nlen - 4U, ".app") != 0) { continue; }
+            char pi[1024];
+            snprintf(pi, sizeof(pi), "%.511s/%.255s/PKGINFO", apps_dir, ent->d_name);
+            if (path_exists(pi) && parse_pkg_toml_file(pi, &out[count])) {
+                count++;
+            }
+        }
+        closedir(d);
+    }
+
+    return count;
 }
 
 /* -------------------------------------------------------------------------
@@ -1151,11 +1235,36 @@ static size_t load_index(struct pkg_meta *out, size_t max_items)
 }
 
 /* -------------------------------------------------------------------------
- * Install & Remove Engine (Unified CLI + .app)
+ * Install, Upgrade & Remove Engine (Unified CLI + .app)
  * ------------------------------------------------------------------------- */
 static int install_package_by_name_or_file(const char *target, int depth);
 
-static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
+static size_t read_file_lines(const char *path, char out[][260], size_t max_lines)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) { return 0U; }
+    size_t count = 0U;
+    char line[260];
+    while (count < max_lines && fgets(line, sizeof(line), fp) != NULL) {
+        trim_inplace(line);
+        if (line[0] == '\0' || !is_safe_rel_path(line)) { continue; }
+        snprintf(out[count], 260U, "%s", line);
+        count++;
+    }
+    fclose(fp);
+    return count;
+}
+
+static bool list_contains_path(char arr[][260], size_t count, const char *needle)
+{
+    for (size_t i = 0U; i < count; i++) {
+        if (strcmp(arr[i], needle) == 0) { return true; }
+    }
+    return false;
+}
+
+static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m,
+                                 const char *prev_version)
 {
     FILE *fp = fopen(pkg_path, "rb");
     if (!fp) { return 1; }
@@ -1167,7 +1276,7 @@ static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
     snprintf(dirbuf, sizeof(dirbuf), "%s/var/lib/pkg/installed", g_root);
     (void)mkdir_p(dirbuf);
 
-    /* Read entry #1 (PKGINFO) verbatim so we can store it in DB for CLI packages */
+    /* Read entry #1 (PKGINFO) verbatim */
     uint8_t hdr[512];
     if (fread(hdr, 1U, 512U, fp) != 512U) { fclose(fp); return 1; }
     const struct ustar_header *uh = (const struct ustar_header *)hdr;
@@ -1182,26 +1291,66 @@ static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
     if (info_pad > 0U) { (void)fseek(fp, (long)info_pad, SEEK_CUR); }
 
     bool is_app = (strcmp(m->type, "app") == 0);
+    bool is_upgrade = (prev_version != NULL && prev_version[0] != '\0');
+
+    /* For .app upgrades, move existing bundle aside first so failure rolls back cleanly */
+    char app_live[640] = "";
+    char app_backup[640] = "";
+    bool have_app_backup = false;
+    if (is_app) {
+        snprintf(app_live, sizeof(app_live), "%s/Applications/%s", g_root, m->bundle);
+        snprintf(app_backup, sizeof(app_backup), "%s/Applications/.%s.old", g_root, m->bundle);
+        if (path_exists(app_live)) {
+            if (path_exists(app_backup)) { (void)rm_rf(app_backup); }
+            if (rename(app_live, app_backup) == 0) {
+                have_app_backup = true;
+            }
+        }
+    }
+
+    /* For CLI upgrades, snapshot old FILES manifest before overwriting */
+    char (*old_files)[260] = NULL;
+    char (*new_files)[260] = NULL;
+    size_t old_file_count = 0U;
+    size_t new_file_count = 0U;
     FILE *files_db = NULL;
     char cli_db_dir[512] = "";
     if (!is_app) {
         snprintf(cli_db_dir, sizeof(cli_db_dir), "%s/var/lib/pkg/installed/%s", g_root, m->name);
         if (!mkdir_p(cli_db_dir)) { fclose(fp); return 1; }
-        char pinfo_dst[560];
-        snprintf(pinfo_dst, sizeof(pinfo_dst), "%s/PKGINFO", cli_db_dir);
-        FILE *pf = fopen(pinfo_dst, "wb");
-        if (!pf) { fclose(fp); return 1; }
-        fwrite(info_raw, 1U, (size_t)info_size, pf);
-        fclose(pf);
 
         char flist_dst[560];
         snprintf(flist_dst, sizeof(flist_dst), "%s/FILES", cli_db_dir);
+        if (is_upgrade && path_exists(flist_dst)) {
+            old_files = (char (*)[260])calloc(PKG_MAX_FILES, 260U);
+            new_files = (char (*)[260])calloc(PKG_MAX_FILES, 260U);
+            if (old_files && new_files) {
+                old_file_count = read_file_lines(flist_dst, old_files, PKG_MAX_FILES);
+            }
+        }
+
+        char pinfo_dst[560];
+        snprintf(pinfo_dst, sizeof(pinfo_dst), "%s/PKGINFO", cli_db_dir);
+        FILE *pf = fopen(pinfo_dst, "wb");
+        if (!pf) {
+            free(old_files); free(new_files);
+            fclose(fp);
+            return 1;
+        }
+        fwrite(info_raw, 1U, (size_t)info_size, pf);
+        fclose(pf);
+
         files_db = fopen(flist_dst, "w");
-        if (!files_db) { fclose(fp); return 1; }
+        if (!files_db) {
+            free(old_files); free(new_files);
+            fclose(fp);
+            return 1;
+        }
     }
 
     uint8_t copy_buf[4096];
     size_t file_count = 0U;
+    bool extract_ok = true;
 
     for (;;) {
         size_t got = fread(hdr, 1U, 512U, fp);
@@ -1220,52 +1369,43 @@ static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
         if (uh->typeflag == '5') {
             if (!mkdir_p(dst)) {
                 fprintf(stderr, "pkg: mkdir failed for '%s'\n", dst);
-                if (files_db) { fclose(files_db); }
-                fclose(fp);
-                return 1;
+                extract_ok = false;
+                break;
             }
         } else {
             if (!mkdir_parents(dst)) {
                 fprintf(stderr, "pkg: mkdir_parents failed for '%s'\n", dst);
-                if (files_db) { fclose(files_db); }
-                fclose(fp);
-                return 1;
+                extract_ok = false;
+                break;
             }
             /* Unlink before O_CREAT so ext2/ramfs applies the fresh mode (e.g. 0755) */
             (void)unlink(dst);
             int out_fd = open(dst, O_CREAT | O_WRONLY | O_TRUNC, (mode_t)mode);
             if (out_fd < 0) {
                 fprintf(stderr, "pkg: cannot create '%s': %s\n", dst, strerror(errno));
-                if (files_db) { fclose(files_db); }
-                fclose(fp);
-                return 1;
+                extract_ok = false;
+                break;
             }
             uint64_t rem = esize;
             while (rem > 0ULL) {
                 size_t want = (rem < sizeof(copy_buf)) ? (size_t)rem : sizeof(copy_buf);
                 size_t r = fread(copy_buf, 1U, want, fp);
-                if (r != want) {
-                    close(out_fd);
-                    if (files_db) { fclose(files_db); }
-                    fclose(fp);
-                    return 1;
-                }
+                if (r != want) { extract_ok = false; break; }
                 ssize_t w = write(out_fd, copy_buf, r);
-                if (w != (ssize_t)r) {
-                    close(out_fd);
-                    if (files_db) { fclose(files_db); }
-                    fclose(fp);
-                    return 1;
-                }
+                if (w != (ssize_t)r) { extract_ok = false; break; }
                 rem -= (uint64_t)r;
             }
             close(out_fd);
+            if (!extract_ok) { break; }
 
             size_t pad = (size_t)((512ULL - (esize % 512ULL)) % 512ULL);
             if (pad > 0U) { (void)fseek(fp, (long)pad, SEEK_CUR); }
 
             if (files_db) {
                 fprintf(files_db, "%s\n", epath);
+                if (new_files && new_file_count < PKG_MAX_FILES) {
+                    snprintf(new_files[new_file_count++], 260U, "%s", epath);
+                }
             }
             file_count++;
         }
@@ -1274,7 +1414,16 @@ static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
     if (files_db) { fclose(files_db); }
     fclose(fp);
 
-    /* Ensure .app bundle always contains PKGINFO inside Applications/<Bundle>.app/ */
+    if (!extract_ok) {
+        if (have_app_backup) {
+            (void)rm_rf(app_live);
+            (void)rename(app_backup, app_live);
+        }
+        free(old_files);
+        free(new_files);
+        return 1;
+    }
+
     if (is_app) {
         char app_pinfo[640];
         snprintf(app_pinfo, sizeof(app_pinfo), "%s/Applications/%s/PKGINFO", g_root, m->bundle);
@@ -1285,20 +1434,62 @@ static int extract_validated_pkg(const char *pkg_path, const struct pkg_meta *m)
                 fclose(pf);
             }
         }
-        printf("Installed app %s %s -> %s/Applications/%s (%zu files)\n",
-               m->name, m->version, g_root, m->bundle, file_count);
+        if (have_app_backup) {
+            (void)rm_rf(app_backup);
+        }
+        if (is_upgrade) {
+            printf("Upgraded app %s %s -> %s (%s/Applications/%s, %zu files)\n",
+                   m->name, prev_version, m->version, g_root, m->bundle, file_count);
+        } else {
+            printf("Installed app %s %s -> %s/Applications/%s (%zu files)\n",
+                   m->name, m->version, g_root, m->bundle, file_count);
+        }
     } else {
-        printf("Installed cli %s %s (%zu files)\n", m->name, m->version, file_count);
+        size_t pruned = 0U;
+        if (old_files && new_files && old_file_count > 0U) {
+            for (size_t i = 0U; i < old_file_count; i++) {
+                if (!list_contains_path(new_files, new_file_count, old_files[i])) {
+                    char stale[640];
+                    snprintf(stale, sizeof(stale), "%s/%s", g_root, old_files[i]);
+                    if (unlink(stale) == 0) { pruned++; }
+                }
+            }
+        }
+        free(old_files);
+        free(new_files);
+        if (is_upgrade) {
+            if (pruned > 0U) {
+                printf("Upgraded cli %s %s -> %s (%zu files, %zu stale pruned)\n",
+                       m->name, prev_version, m->version, file_count, pruned);
+            } else {
+                printf("Upgraded cli %s %s -> %s (%zu files)\n",
+                       m->name, prev_version, m->version, file_count);
+            }
+        } else {
+            printf("Installed cli %s %s (%zu files)\n", m->name, m->version, file_count);
+        }
     }
     return 0;
 }
 
-static int install_local_pkg_file(const char *pkg_path, int depth)
+static int install_local_pkg_file(const char *pkg_path, int depth, bool allow_upgrade, bool force)
 {
     struct pkg_meta m;
     size_t entries = 0U;
     if (!inspect_and_validate_pkg(pkg_path, &m, &entries)) {
         return 1;
+    }
+
+    struct pkg_meta existing;
+    bool was_installed = find_installed(m.name, &existing, NULL);
+    const char *prev_ver = was_installed ? existing.version : NULL;
+
+    if (was_installed && allow_upgrade && !force) {
+        if (cmp_semver(m.version, existing.version) <= 0) {
+            printf("pkg: '%s' (%s) is already up to date (archive is %s)\n",
+                   m.name, existing.version, m.version);
+            return 0;
+        }
     }
 
     /* Resolve dependencies first */
@@ -1314,7 +1505,38 @@ static int install_local_pkg_file(const char *pkg_path, int depth)
         }
     }
 
-    return extract_validated_pkg(pkg_path, &m);
+    return extract_validated_pkg(pkg_path, &m, prev_ver);
+}
+
+static int download_and_install_entry(const struct pkg_meta *chosen, int depth,
+                                      bool allow_upgrade, bool force)
+{
+    /* Resolve missing dependencies declared in INDEX.toml before downloading */
+    for (size_t i = 0U; i < chosen->requires_count; i++) {
+        struct pkg_meta dep;
+        if (!find_installed(chosen->requires[i], &dep, NULL)) {
+            printf("Resolving dependency: %s -> %s\n", chosen->name, chosen->requires[i]);
+            if (install_package_by_name_or_file(chosen->requires[i], depth + 1) != 0) {
+                return 1;
+            }
+        }
+    }
+
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/var/lib/pkg/cache", g_root);
+    (void)mkdir_p(cache_dir);
+
+    char cache_file[640];
+    snprintf(cache_file, sizeof(cache_file), "%s/%s", cache_dir, chosen->filename);
+
+    char url[768];
+    snprintf(url, sizeof(url), "%s/%s", g_repo, chosen->filename);
+    printf("Fetching %s ...\n", url);
+    if (!http_download(url, cache_file)) {
+        return 1;
+    }
+
+    return install_local_pkg_file(cache_file, depth, allow_upgrade, force);
 }
 
 static int install_package_by_name_or_file(const char *target, int depth)
@@ -1329,19 +1551,30 @@ static int install_package_by_name_or_file(const char *target, int depth)
     bool looks_like_file = (strchr(target, '/') != NULL) ||
                            (tlen > 4U && strcmp(target + tlen - 4U, ".pkg") == 0);
     if (looks_like_file && path_exists(target)) {
-        return install_local_pkg_file(target, depth);
-    }
-
-    /* Check if already installed when installing by repo name */
-    struct pkg_meta inst;
-    if (find_installed(target, &inst, NULL)) {
-        printf("pkg: '%s' (%s) is already installed\n", inst.name, inst.version);
-        return 0;
+        return install_local_pkg_file(target, depth, false, true);
     }
 
     struct pkg_meta *idx = (struct pkg_meta *)calloc(PKG_MAX_INDEX, sizeof(struct pkg_meta));
     if (!idx) { return 1; }
     size_t n = load_index(idx, PKG_MAX_INDEX);
+
+    /* Check if already installed when installing by repo name */
+    struct pkg_meta inst;
+    if (find_installed(target, &inst, NULL)) {
+        for (size_t i = 0U; i < n; i++) {
+            if (strcmp(idx[i].name, inst.name) == 0 &&
+                cmp_semver(idx[i].version, inst.version) > 0) {
+                printf("pkg: '%s' (%s) is already installed (%s available — run 'pkg upgrade %s')\n",
+                       inst.name, inst.version, idx[i].version, inst.name);
+                free(idx);
+                return 0;
+            }
+        }
+        printf("pkg: '%s' (%s) is already installed\n", inst.name, inst.version);
+        free(idx);
+        return 0;
+    }
+
     if (n == 0U) {
         free(idx);
         fprintf(stderr, "pkg: package index is empty — run 'pkg update' first\n");
@@ -1363,36 +1596,130 @@ static int install_package_by_name_or_file(const char *target, int depth)
 
     struct pkg_meta chosen = idx[match];
     free(idx);
+    return download_and_install_entry(&chosen, depth, false, false);
+}
 
-    /* Resolve dependencies declared in INDEX.toml before downloading */
-    for (size_t i = 0U; i < chosen.requires_count; i++) {
-        struct pkg_meta dep;
-        if (!find_installed(chosen.requires[i], &dep, NULL)) {
-            printf("Resolving dependency: %s -> %s\n", chosen.name, chosen.requires[i]);
-            if (install_package_by_name_or_file(chosen.requires[i], depth + 1) != 0) {
-                return 1;
-            }
+static int cmd_upgrade(int argc, char **argv)
+{
+    bool force = false;
+    const char *targets[64];
+    size_t target_count = 0U;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+            force = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Usage: pkg upgrade [--force] [name | file.pkg ...]\n");
+            return 1;
+        } else if (target_count < 64U) {
+            targets[target_count++] = argv[i];
         }
     }
 
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/var/lib/pkg/cache", g_root);
-    (void)mkdir_p(cache_dir);
+    struct pkg_meta *idx = (struct pkg_meta *)calloc(PKG_MAX_INDEX, sizeof(struct pkg_meta));
+    if (!idx) { return 1; }
+    size_t idx_n = load_index(idx, PKG_MAX_INDEX);
 
-    char cache_file[640];
-    snprintf(cache_file, sizeof(cache_file), "%s/%s", cache_dir, chosen.filename);
+    /* Case 1: upgrade all installed packages against cached INDEX.toml */
+    if (target_count == 0U) {
+        if (idx_n == 0U) {
+            free(idx);
+            fprintf(stderr, "pkg: package index is empty — run 'pkg update' first\n");
+            return 1;
+        }
+        struct pkg_meta *inst = (struct pkg_meta *)calloc(PKG_MAX_INDEX, sizeof(struct pkg_meta));
+        if (!inst) { free(idx); return 1; }
+        size_t inst_n = collect_installed(inst, PKG_MAX_INDEX);
 
-    char url[768];
-    snprintf(url, sizeof(url), "%s/%s", g_repo, chosen.filename);
-    printf("Fetching %s ...\n", url);
-    if (!http_download(url, cache_file)) {
-        return 1;
+        if (inst_n == 0U) {
+            printf("No packages installed.\n");
+            free(inst);
+            free(idx);
+            return 0;
+        }
+
+        size_t upgraded = 0U;
+        int rc = 0;
+        for (size_t i = 0U; i < inst_n; i++) {
+            for (size_t j = 0U; j < idx_n; j++) {
+                if (strcmp(idx[j].name, inst[i].name) != 0) { continue; }
+                int cmp = cmp_semver(idx[j].version, inst[i].version);
+                if (cmp > 0 || force) {
+                    if (download_and_install_entry(&idx[j], 0, true, force) != 0) {
+                        rc = 1;
+                    } else {
+                        upgraded++;
+                    }
+                }
+                break;
+            }
+        }
+        free(inst);
+        free(idx);
+        if (upgraded == 0U && rc == 0) {
+            printf("All %zu installed package(s) are up to date.\n", inst_n);
+        } else if (upgraded > 0U) {
+            printf("Upgraded %zu package(s).\n", upgraded);
+        }
+        return rc;
     }
 
-    return install_local_pkg_file(cache_file, depth);
+    /* Case 2: upgrade specific package name(s) or local .pkg file(s) */
+    int rc = 0;
+    for (size_t t = 0U; t < target_count; t++) {
+        const char *target = targets[t];
+        size_t tlen = strlen(target);
+        bool looks_like_file = (strchr(target, '/') != NULL) ||
+                               (tlen > 4U && strcmp(target + tlen - 4U, ".pkg") == 0);
+        if (looks_like_file && path_exists(target)) {
+            if (install_local_pkg_file(target, 0, true, force) != 0) {
+                rc = 1;
+                break;
+            }
+            continue;
+        }
+
+        struct pkg_meta cur;
+        if (!find_installed(target, &cur, NULL)) {
+            fprintf(stderr, "pkg: '%s' is not installed (use 'pkg install %s')\n", target, target);
+            rc = 1;
+            break;
+        }
+        if (idx_n == 0U) {
+            fprintf(stderr, "pkg: package index is empty — run 'pkg update' first\n");
+            rc = 1;
+            break;
+        }
+
+        int match = -1;
+        for (size_t j = 0U; j < idx_n; j++) {
+            if (strcmp(idx[j].name, cur.name) == 0) {
+                match = (int)j;
+                break;
+            }
+        }
+        if (match < 0) {
+            fprintf(stderr, "pkg: '%s' not found in repository index\n", cur.name);
+            rc = 1;
+            break;
+        }
+
+        if (!force && cmp_semver(idx[match].version, cur.version) <= 0) {
+            printf("pkg: '%s' (%s) is already up to date\n", cur.name, cur.version);
+            continue;
+        }
+
+        if (download_and_install_entry(&idx[match], 0, true, force) != 0) {
+            rc = 1;
+            break;
+        }
+    }
+
+    free(idx);
+    return rc;
 }
 
-static int cmd_remove(const char *name)
+static int remove_one(const char *name)
 {
     struct pkg_meta m;
     char app_dir[512] = "";
@@ -1432,6 +1759,80 @@ static int cmd_remove(const char *name)
     (void)rm_rf(db_dir);
     printf("Removed cli %s %s (%zu files deleted)\n", m.name, m.version, removed);
     return 0;
+}
+
+static bool name_in_batch(const char *name, const char **batch, size_t batch_count)
+{
+    for (size_t i = 0U; i < batch_count; i++) {
+        if (strcmp(batch[i], name) == 0) { return true; }
+    }
+    return false;
+}
+
+static int cmd_remove_many(int argc, char **argv)
+{
+    bool force = false;
+    const char *targets[64];
+    size_t target_count = 0U;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+            force = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Usage: pkg remove [--force] <name> [name2 ...]\n");
+            return 1;
+        } else if (target_count < 64U) {
+            targets[target_count++] = argv[i];
+        }
+    }
+
+    if (target_count == 0U) {
+        fprintf(stderr, "Usage: pkg remove [--force] <name> [name2 ...]\n");
+        return 1;
+    }
+
+    /* Resolve canonical names so reverse-dep checks work with .app bundle aliases too */
+    char resolved_names[64][64];
+    const char *resolved_ptrs[64];
+    for (size_t t = 0U; t < target_count; t++) {
+        struct pkg_meta m;
+        if (!find_installed(targets[t], &m, NULL)) {
+            fprintf(stderr, "pkg: package '%s' is not installed\n", targets[t]);
+            return 1;
+        }
+        snprintf(resolved_names[t], sizeof(resolved_names[t]), "%s", m.name);
+        resolved_ptrs[t] = resolved_names[t];
+    }
+
+    /* Check reverse dependencies against all remaining installed packages */
+    if (!force) {
+        struct pkg_meta *inst = (struct pkg_meta *)calloc(PKG_MAX_INDEX, sizeof(struct pkg_meta));
+        if (!inst) { return 1; }
+        size_t inst_n = collect_installed(inst, PKG_MAX_INDEX);
+        bool blocked = false;
+        for (size_t i = 0U; i < inst_n; i++) {
+            if (name_in_batch(inst[i].name, resolved_ptrs, target_count)) {
+                continue;
+            }
+            for (size_t d = 0U; d < inst[i].requires_count; d++) {
+                if (name_in_batch(inst[i].requires[d], resolved_ptrs, target_count)) {
+                    fprintf(stderr,
+                            "pkg: cannot remove '%s' — required by installed package '%s' "
+                            "(remove '%s' too or pass --force)\n",
+                            inst[i].requires[d], inst[i].name, inst[i].name);
+                    blocked = true;
+                }
+            }
+        }
+        free(inst);
+        if (blocked) { return 1; }
+    }
+
+    int rc = 0;
+    for (size_t t = 0U; t < target_count; t++) {
+        if (remove_one(resolved_ptrs[t]) != 0) { rc = 1; }
+    }
+    return rc;
 }
 
 /* -------------------------------------------------------------------------
@@ -1478,9 +1879,13 @@ static int cmd_search(const char *query)
         }
         struct pkg_meta inst;
         bool is_inst = find_installed(idx[i].name, &inst, NULL);
+        const char *st_label = "available";
+        if (is_inst) {
+            st_label = (cmp_semver(idx[i].version, inst.version) > 0) ? "upgradable" : "installed";
+        }
         printf("%-16s %-10s %-5s %-11s %s\n",
                idx[i].name, idx[i].version, idx[i].type,
-               is_inst ? "installed" : "available",
+               st_label,
                idx[i].description);
         shown++;
     }
@@ -1523,6 +1928,7 @@ static int cmd_list(void)
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') { continue; }
             size_t nlen = strlen(ent->d_name);
             if (nlen < 5U || strcmp(ent->d_name + nlen - 4U, ".app") != 0) { continue; }
             char pi[1024];
@@ -2008,19 +2414,20 @@ static int cmd_build(int argc, char **argv)
  * ------------------------------------------------------------------------- */
 static void usage(void)
 {
-    printf("EagleOS Package Manager (pkg v0.10.0) — format: .pkg (%s)\n", PKG_FORMAT_ID);
+    printf("EagleOS Package Manager (pkg v0.10.1) — format: .pkg (%s)\n", PKG_FORMAT_ID);
     printf("Usage:\n");
-    printf("  pkg update                         Download repository INDEX.toml\n");
-    printf("  pkg search [query]                 Search available packages\n");
-    printf("  pkg list                           List installed CLI packages and .app bundles\n");
-    printf("  pkg info <name | file.pkg>         Show package metadata\n");
-    printf("  pkg verify <file.pkg>              Strictly validate an EagleOS .pkg archive\n");
-    printf("  pkg install <name | file.pkg>      Install package (resolves dependencies)\n");
-    printf("  pkg remove <name>                  Uninstall CLI package or .app bundle\n");
-    printf("  pkg run <name> [args...]           Launch an installed .app or CLI package\n");
-    printf("  pkg init [--force]                 Interactive wizard to create EaglePkg.toml\n");
-    printf("  pkg init --template [file]         Create blank valid EaglePkg.toml template\n");
-    printf("  pkg build [manifest] [-o out.pkg]  Build a .pkg from EaglePkg.toml\n");
+    printf("  pkg update                              Download repository INDEX.toml\n");
+    printf("  pkg search [query]                      Search available packages\n");
+    printf("  pkg list                                List installed CLI packages and .app bundles\n");
+    printf("  pkg info <name | file.pkg>              Show package metadata\n");
+    printf("  pkg verify <file.pkg>                   Strictly validate an EagleOS .pkg archive\n");
+    printf("  pkg install <name|file.pkg> [...]       Install one or more packages (resolves deps)\n");
+    printf("  pkg upgrade [--force] [name|file ...]   Upgrade installed package(s) or all packages\n");
+    printf("  pkg remove [--force] <name> [...]       Uninstall one or more packages (checks rdeps)\n");
+    printf("  pkg run <name> [args...]                Launch an installed .app or CLI package\n");
+    printf("  pkg init [--force]                      Interactive wizard to create EaglePkg.toml\n");
+    printf("  pkg init --template [file]              Create blank valid EaglePkg.toml template\n");
+    printf("  pkg build [manifest] [-o out.pkg]       Build a .pkg from EaglePkg.toml\n");
 }
 
 int main(int argc, char **argv)
@@ -2058,9 +2465,11 @@ int main(int argc, char **argv)
         }
         return rc;
     }
+    if (strcmp(cmd, "upgrade") == 0) {
+        return cmd_upgrade(argc - 2, argv + 2);
+    }
     if (strcmp(cmd, "remove") == 0 || strcmp(cmd, "uninstall") == 0) {
-        if (argc < 3) { fprintf(stderr, "Usage: pkg remove <name>\n"); return 1; }
-        return cmd_remove(argv[2]);
+        return cmd_remove_many(argc - 2, argv + 2);
     }
     if (strcmp(cmd, "run") == 0) {
         if (argc < 3) { fprintf(stderr, "Usage: pkg run <name> [args...]\n"); return 1; }

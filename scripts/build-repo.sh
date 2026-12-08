@@ -6,6 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/build/repo"
 STAGE_DIR="${REPO_ROOT}/build/repo-stage"
 PKG_HOST="${REPO_ROOT}/build/pkg-host"
+DEMO_VER="${DEMO_VER:-1.0.0}"
 
 echo "=== Building host pkg packager -> ${PKG_HOST} ==="
 mkdir -p "${REPO_ROOT}/build"
@@ -16,7 +17,7 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 
 INDEX_FILE="${OUT_DIR}/INDEX.toml"
 cat > "${INDEX_FILE}" <<'EOF'
-# EagleOS v0.10.0 Package Repository Index
+# EagleOS v0.10.1 Package Repository Index
 format = "eagleos-repo-v1"
 arch = "x86_64"
 EOF
@@ -83,7 +84,7 @@ EOF
 format = "eagleos-pkg-v1"
 [package]
 name = "helloapp"
-version = "1.0.0"
+version = "${DEMO_VER}"
 type = "app"
 bundle = "HelloApp.app"
 description = "Sample self-contained EagleOS .app bundle"
@@ -94,15 +95,15 @@ icon = "${STAGE_DIR}/helloapp-icon.txt"
 [dependencies]
 requires = []
 EOF
-    "${PKG_HOST}" build "${STAGE_DIR}/helloapp.toml" -o "${OUT_DIR}/helloapp-1.0.0.pkg"
-    add_to_index "helloapp" "1.0.0" "app" "Sample self-contained EagleOS .app bundle" \
-        "helloapp-1.0.0.pkg" "HelloApp.app" ""
+    "${PKG_HOST}" build "${STAGE_DIR}/helloapp.toml" -o "${OUT_DIR}/helloapp-${DEMO_VER}.pkg"
+    add_to_index "helloapp" "${DEMO_VER}" "app" "Sample self-contained EagleOS .app bundle" \
+        "helloapp-${DEMO_VER}.pkg" "HelloApp.app" ""
 
     cat > "${STAGE_DIR}/hello-dep.toml" <<EOF
 format = "eagleos-pkg-v1"
 [package]
 name = "hello-dep"
-version = "1.0.0"
+version = "${DEMO_VER}"
 type = "cli"
 description = "Dependency-resolution demo (requires helloapp)"
 arch = "x86_64"
@@ -111,9 +112,9 @@ binary = "${HELLOAPP_BIN}"
 [dependencies]
 requires = ["helloapp"]
 EOF
-    "${PKG_HOST}" build "${STAGE_DIR}/hello-dep.toml" -o "${OUT_DIR}/hello-dep-1.0.0.pkg"
-    add_to_index "hello-dep" "1.0.0" "cli" "Dependency-resolution demo (requires helloapp)" \
-        "hello-dep-1.0.0.pkg" "" '"helloapp"'
+    "${PKG_HOST}" build "${STAGE_DIR}/hello-dep.toml" -o "${OUT_DIR}/hello-dep-${DEMO_VER}.pkg"
+    add_to_index "hello-dep" "${DEMO_VER}" "cli" "Dependency-resolution demo (requires helloapp)" \
+        "hello-dep-${DEMO_VER}.pkg" "" '"helloapp"'
 else
     echo "[warn] x86_64-eagleos-gcc not found; skipping helloapp build"
 fi

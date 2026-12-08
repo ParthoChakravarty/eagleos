@@ -3,6 +3,6 @@
 
 #include <stdbool.h>
 
-bool e1000e_init(void);
+bool e1000e_init(bool verbose);
 
 #endif

@@ -37,7 +37,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.10.0"
+#define EAGLEOS_VERSION "0.10.1"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -67,6 +67,11 @@ static volatile struct limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST_ID, .revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_cmdline_request cmdline_request = {
+    .id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID, .revision = 0
+};
+
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
@@ -74,6 +79,33 @@ __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
 extern void fpu_enable_hw(void);
+
+static bool boot_verbose = false;
+static bool boot_disable_e1000e = false;
+
+static bool cmdline_has_token(const char *cmd, const char *tok)
+{
+    if (cmd == NULL || tok == NULL) { return false; }
+    size_t tlen = strlen(tok);
+    const char *p = cmd;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') { p++; }
+        const char *start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') { p++; }
+        if ((size_t)(p - start) == tlen && memcmp(start, tok, tlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void boot_log(const char *msg)
+{
+    serial_write(msg);
+    if (boot_verbose) {
+        console_write(msg);
+    }
+}
 
 static void draw_boot_header(void)
 {
@@ -122,24 +154,32 @@ void kmain(void)
 
     if (!console_init()) { PANIC("Console initialization failed"); }
     draw_boot_header();
+    if (cmdline_request.response != NULL && cmdline_request.response->cmdline != NULL) {
+        const char *cl = cmdline_request.response->cmdline;
+        boot_verbose = cmdline_has_token(cl, "-v") || cmdline_has_token(cl, "verbose");
+        boot_disable_e1000e = cmdline_has_token(cl, "noe1000e");
+    }
+    if (boot_verbose) {
+        boot_log("[OK] Verbose boot enabled (-v).\n");
+    }
 
     uint64_t hhdm_offset = (hhdm_request.response != NULL) ? hhdm_request.response->offset : 0;
 
     bool memory_ready = (memory_map_request.response != NULL && hhdm_offset != 0) &&
                         pmm_init(memory_map_request.response, hhdm_offset);
-    serial_write(memory_ready ? "[OK] Physical page allocator initialized (O(1) refcounts).\n"
+    boot_log(memory_ready ? "[OK] Physical page allocator initialized (O(1) refcounts).\n"
                               : "[WARN] Physical page allocator unavailable.\n");
 
     bool vmm_ready = memory_ready && vmm_init(hhdm_offset);
-    serial_write(vmm_ready ? "[OK] Virtual memory manager initialized.\n"
+    boot_log(vmm_ready ? "[OK] Virtual memory manager initialized.\n"
                            : "[WARN] Virtual memory manager unavailable.\n");
 
     bool heap_ready = vmm_ready && heap_init();
-    serial_write(heap_ready ? "[OK] Kernel heap allocator initialized.\n"
+    boot_log(heap_ready ? "[OK] Kernel heap allocator initialized.\n"
                             : "[WARN] Kernel heap allocator unavailable.\n");
 
     if (heap_ready && framebuffer_enable_backbuffer()) {
-        serial_write("[OK] Framebuffer RAM shadow backbuffer enabled.\n");
+        boot_log("[OK] Framebuffer RAM shadow backbuffer enabled.\n");
     }
 
     bool vfs_ready = false;
@@ -149,7 +189,7 @@ void kmain(void)
         if (root_node != NULL && vfs_init(root_node)) {
             vfs_node_unref(root_node);
             vfs_ready = true;
-            serial_write("[OK] VFS and writable RAMFS mounted at /.\n");
+            boot_log("[OK] VFS and writable RAMFS mounted at /.\n");
 
             if (module_request.response != NULL &&
                 module_request.response->module_count > 0 &&
@@ -159,39 +199,45 @@ void kmain(void)
                 size_t files = 0, dirs = 0;
                 if (tarfs_unpack(mod->address, (size_t)mod->size, &files, &dirs)) {
                     initramfs_loaded = true;
-                    serial_write("[OK] USTAR initramfs unpacked into RAMFS.\n");
+                    boot_log("[OK] USTAR initramfs unpacked into RAMFS.\n");
                 }
             }
 
             struct vfs_node *dev_root = devfs_create_root();
             if (dev_root != NULL && vfs_mount("/dev", dev_root, "devfs", "none") == 0) {
                 vfs_node_unref(dev_root);
-                serial_write("[OK] devfs mounted at /dev (/dev/tty, /dev/null, /dev/zero).\n");
+                boot_log("[OK] devfs mounted at /dev (/dev/tty, /dev/null, /dev/zero).\n");
             }
         }
     }
-    if (!vfs_ready) { serial_write("[WARN] VFS unavailable.\n"); }
-    else if (!initramfs_loaded) { serial_write("[WARN] No initramfs module found.\n"); }
+    if (!vfs_ready) { boot_log("[WARN] VFS unavailable.\n"); }
+    else if (!initramfs_loaded) { boot_log("[WARN] No initramfs module found.\n"); }
 
     /* PCI bus enumeration + VirtIO-blk + SATA AHCI + persistent ext2 mount at /mnt */
     pci_init();
     blkdev_init();
     net_init();
-    serial_write("[OK] PCI bus enumerated.\n");
+    boot_log("[OK] PCI bus enumerated.\n");
 
     if (memory_ready && heap_ready) {
         if (virtio_blk_init()) {
-            serial_write("[OK] VirtIO-blk storage online (/dev/vda).\n");
+            boot_log("[OK] VirtIO-blk storage online (/dev/vda).\n");
         }
         if (virtio_net_init()) {
-            serial_write("[OK] VirtIO-net interface online (eth0).\n");
+            boot_log("[OK] VirtIO-net interface online (eth0).\n");
         }
-        if (e1000e_init()) {
-            serial_write("[OK] Intel e1000e Ethernet interface online.\n");
+        if (boot_disable_e1000e) {
+            boot_log("[INFO] Intel e1000e probe skipped (noe1000e).\n");
+        } else {
+            boot_log("[..] Probing Intel e1000e...\n");
+            if (e1000e_init(boot_verbose)) {
+                boot_log("[OK] Intel e1000e Ethernet interface online.\n");
+            }
         }
+        boot_log("[..] Probing SATA AHCI...\n");
         size_t ahci_drives = ahci_init();
         if (ahci_drives > 0U) {
-            serial_write("[OK] SATA AHCI storage online (/dev/sda).\n");
+            boot_log("[OK] SATA AHCI storage online (/dev/sda).\n");
         }
 
         bool mounted_ext2 = false;
@@ -205,9 +251,9 @@ void kmain(void)
                     strlcpy(devpath, "/dev/", sizeof(devpath));
                     strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
                     if (vfs_mount("/mnt", ext2_root, "ext2", devpath) == 0) {
-                        serial_write("[OK] Persistent ext2 filesystem mounted at /mnt (");
-                        serial_write(devpath);
-                        serial_write(").\n");
+                        boot_log("[OK] Persistent ext2 filesystem mounted at /mnt (");
+                        boot_log(devpath);
+                        boot_log(").\n");
                         mounted_ext2 = true;
                     }
                     vfs_node_unref(ext2_root);
@@ -216,20 +262,21 @@ void kmain(void)
             }
         }
         if (blkdev_count() == 0U) {
-            serial_write("[INFO] No VirtIO-blk or SATA AHCI device found (running from RAMFS).\n");
+            boot_log("[INFO] No VirtIO-blk or SATA AHCI device found (running from RAMFS).\n");
         } else if (!mounted_ext2) {
-            serial_write("[WARN] Block device(s) detected, but no valid ext2 superblock found.\n");
+            boot_log("[WARN] Block device(s) detected, but no valid ext2 superblock found.\n");
         }
     }
 
     bool sched_ready = heap_ready && sched_init();
-    serial_write(sched_ready ? "[OK] Preemptive scheduler initialized.\n"
+    boot_log(sched_ready ? "[OK] Preemptive scheduler initialized.\n"
                              : "[WARN] Kernel scheduler unavailable.\n");
 
+    boot_log("[..] Parsing ACPI tables...\n");
     bool acpi_ready = (vmm_ready && rsdp_request.response != NULL &&
                        rsdp_request.response->address != NULL) &&
                       acpi_init(rsdp_request.response->address, hhdm_offset);
-    serial_write(acpi_ready ? "[OK] ACPI MADT parsed.\n"
+    boot_log(acpi_ready ? "[OK] ACPI MADT parsed.\n"
                             : "[WARN] ACPI MADT unavailable.\n");
 
     bool apic_ready = false;
@@ -239,10 +286,10 @@ void kmain(void)
             irq_set_apic_mode(true);
             if (timer_init(true)) {
                 apic_ready = true;
-                serial_write("[OK] Local APIC, IOAPIC, and 100 Hz LAPIC timer online.\n");
+                boot_log("[OK] Local APIC, IOAPIC, and 100 Hz LAPIC timer online.\n");
             } else {
                 irq_set_apic_mode(false);
-                serial_write("[WARN] LAPIC timer calibration failed; falling back to 8259 PIC.\n");
+                boot_log("[WARN] LAPIC timer calibration failed; falling back to 8259 PIC.\n");
             }
         }
     }
@@ -250,20 +297,21 @@ void kmain(void)
     if (!apic_ready) {
         irq_set_apic_mode(false);
         (void)timer_init(false);
-        serial_write("[OK] Legacy 8259 PIC + 100 Hz PIT timer fallback online.\n");
+        boot_log("[OK] Legacy 8259 PIC + 100 Hz PIT timer fallback online.\n");
     }
 
     (void)rtc_init();
-    serial_write("[OK] CMOS RTC wall-clock initialized.\n");
+    boot_log("[OK] CMOS RTC wall-clock initialized.\n");
 
+    boot_log("[..] Initializing PS/2 keyboard...\n");
     bool keyboard_ready = keyboard_init();
     console_set_keyboard_available(keyboard_ready);
-    serial_write(keyboard_ready ? "[OK] PS/2 keyboard IRQ1 initialized.\n"
+    boot_log(keyboard_ready ? "[OK] PS/2 keyboard IRQ1 initialized.\n"
                                 : "[WARN] PS/2 keyboard unavailable; serial input remains enabled.\n");
 
     if (serial_is_present()) {
         serial_enable_irq();
-        serial_write("[OK] COM1 serial IRQ4 enabled.\n");
+        boot_log("[OK] COM1 serial IRQ4 enabled.\n");
     }
 
     __asm__ volatile ("sti" ::: "memory");
@@ -279,14 +327,14 @@ void kmain(void)
         }
         if (init_pid > 0) {
             net_start_rx_thread();
-            serial_write("[OK] Launched Ring 3 ");
-            serial_write(pid1_path);
-            serial_write(".\n");
+            boot_log("[OK] Launched Ring 3 ");
+            boot_log(pid1_path);
+            boot_log(".\n");
             int init_status = 0;
             (void)process_waitpid(init_pid, &init_status, 0U);
             console_write("\n[kernel] PID 1 exited; dropping to emergency kernel shell.\n");
         } else {
-            serial_write("[WARN] Could not spawn /bin/eagled or /bin/init; falling back to kernel shell.\n");
+            boot_log("[WARN] Could not spawn /bin/eagled or /bin/init; falling back to kernel shell.\n");
         }
     }
 
