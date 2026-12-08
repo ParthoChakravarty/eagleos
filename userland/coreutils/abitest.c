@@ -1,0 +1,779 @@
+#include <eagleos_user.h>
+
+struct fake_tcb {
+    uint64_t self;
+    uint64_t canary;
+    uint64_t tls_errno;
+};
+
+static inline uint64_t read_fs_qword(uint64_t offset)
+{
+    uint64_t val;
+    __asm__ volatile ("movq %%fs:(%1), %0" : "=r"(val) : "r"(offset));
+    return val;
+}
+
+static inline void write_fs_qword(uint64_t offset, uint64_t val)
+{
+    __asm__ volatile ("movq %0, %%fs:(%1)" : : "r"(val), "r"(offset) : "memory");
+}
+
+static bool envp_has(char **envp, const char *expected)
+{
+    if (envp == NULL) { return false; }
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        if (strcmp(envp[i], expected) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool test_ftruncate_on(const char *path)
+{
+    int fd = sys_open(path, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    if (fd < 0) { return false; }
+
+    const char *msg = "ABCDEFGHIJKLMNOP";
+    if (sys_write(fd, msg, 16U) != 16) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+
+    if (sys_ftruncate(fd, 5U) != 0) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+    struct eagleos_stat st;
+    if (sys_fstat(fd, &st) != 0 || st.st_size != 5U) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    if (sys_ftruncate(fd, 12U) != 0) { (void)sys_close(fd); (void)sys_unlink(path); return false; }
+    if (sys_fstat(fd, &st) != 0 || st.st_size != 12U) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    char buf[16];
+    memset(buf, 0x5A, sizeof(buf));
+    if (sys_lseek(fd, 0, EAGLEOS_SEEK_SET) != 0 || sys_read(fd, buf, 16U) != 12) {
+        (void)sys_close(fd); (void)sys_unlink(path); return false;
+    }
+
+    bool ok = (memcmp(buf, "ABCDE", 5U) == 0);
+    for (size_t i = 5U; i < 12U; i++) {
+        if (buf[i] != '\0') { ok = false; }
+    }
+
+    if (sys_ftruncate(fd, 0U) != 0 || sys_fstat(fd, &st) != 0 || st.st_size != 0U) {
+        ok = false;
+    }
+
+    (void)sys_close(fd);
+    (void)sys_unlink(path);
+    return ok;
+}
+
+static bool test_rename_on(const char *base_dir)
+{
+    char p_a[EAGLEOS_PATH_MAX];
+    char p_b[EAGLEOS_PATH_MAX];
+    char p_d1[EAGLEOS_PATH_MAX];
+    char p_d2[EAGLEOS_PATH_MAX];
+    char p_sub[EAGLEOS_PATH_MAX];
+    char p_sub2[EAGLEOS_PATH_MAX];
+
+    size_t blen = strlen(base_dir);
+    bool slash = (blen > 0U && base_dir[blen - 1U] == '/');
+    const char *sep = slash ? "" : "/";
+
+    strlcpy(p_a, base_dir, sizeof(p_a)); strlcpy(p_a + strlen(p_a), sep, sizeof(p_a) - strlen(p_a)); strlcpy(p_a + strlen(p_a), ".rn_a", sizeof(p_a) - strlen(p_a));
+    strlcpy(p_b, base_dir, sizeof(p_b)); strlcpy(p_b + strlen(p_b), sep, sizeof(p_b) - strlen(p_b)); strlcpy(p_b + strlen(p_b), ".rn_b", sizeof(p_b) - strlen(p_b));
+    strlcpy(p_d1, base_dir, sizeof(p_d1)); strlcpy(p_d1 + strlen(p_d1), sep, sizeof(p_d1) - strlen(p_d1)); strlcpy(p_d1 + strlen(p_d1), ".rn_d1", sizeof(p_d1) - strlen(p_d1));
+    strlcpy(p_d2, base_dir, sizeof(p_d2)); strlcpy(p_d2 + strlen(p_d2), sep, sizeof(p_d2) - strlen(p_d2)); strlcpy(p_d2 + strlen(p_d2), ".rn_d2", sizeof(p_d2) - strlen(p_d2));
+    strlcpy(p_sub, p_d1, sizeof(p_sub)); strlcpy(p_sub + strlen(p_sub), "/item", sizeof(p_sub) - strlen(p_sub));
+    strlcpy(p_sub2, p_d2, sizeof(p_sub2)); strlcpy(p_sub2 + strlen(p_sub2), "/item", sizeof(p_sub2) - strlen(p_sub2));
+
+    (void)sys_unlink(p_a); (void)sys_unlink(p_b); (void)sys_unlink(p_sub); (void)sys_unlink(p_sub2);
+    (void)sys_rmdir(p_d1); (void)sys_rmdir(p_d2);
+
+    int fa = sys_open(p_a, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    int fb = sys_open(p_b, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+    if (fa < 0 || fb < 0) {
+        if (fa >= 0) { (void)sys_close(fa); }
+        if (fb >= 0) { (void)sys_close(fb); }
+        return false;
+    }
+    (void)sys_write(fa, "NEW_DATA", 8U);
+    (void)sys_write(fb, "OLD", 3U);
+    (void)sys_close(fa);
+    (void)sys_close(fb);
+
+    bool ok = (sys_rename(p_a, p_b) == 0) &&
+              (sys_access(p_a, EAGLEOS_F_OK) == -ENOENT);
+
+    int fr = sys_open(p_b, EAGLEOS_O_RDONLY, 0);
+    if (fr >= 0) {
+        char buf[16];
+        memset(buf, 0, sizeof(buf));
+        int64_t n = sys_read(fr, buf, sizeof(buf));
+        (void)sys_close(fr);
+        ok = ok && (n == 8) && (memcmp(buf, "NEW_DATA", 8U) == 0);
+    } else {
+        ok = false;
+    }
+
+    if (ok && sys_mkdir(p_d1, 0755U) == 0) {
+        int fc = sys_open(p_sub, EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+        if (fc >= 0) {
+            (void)sys_write(fc, "OK", 2U);
+            (void)sys_close(fc);
+            ok = (sys_rename(p_d1, p_d2) == 0) &&
+                 (sys_access(p_d1, EAGLEOS_F_OK) == -ENOENT) &&
+                 (sys_access(p_sub2, EAGLEOS_F_OK) == 0);
+        } else {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+
+    (void)sys_unlink(p_b);
+    (void)sys_unlink(p_sub2);
+    (void)sys_rmdir(p_d2);
+    return ok;
+}
+
+int main(int argc, char **argv, char **envp)
+{
+    if (argc == 3 && strcmp(argv[1], "--check-cloexec") == 0) {
+        bool ok = false;
+        int fd = (int)parse_u64_str(argv[2], &ok);
+        if (!ok) { return 2; }
+        struct eagleos_stat st;
+        int rc = sys_fstat(fd, &st);
+        bool env_ok = envp_has(envp, "EAGLE_ENV_TEST=ok91a");
+        return (rc == -EBADF && env_ok) ? 0 : 1;
+    }
+
+    println("Running EagleOS v0.17.1 mlibc ABI self-tests...");
+    int failures = 0;
+
+    struct fake_tcb tcb;
+    tcb.self = (uint64_t)(uintptr_t)&tcb;
+    tcb.canary = 0xDEADBEEFCAFEBABEULL;
+    tcb.tls_errno = 42ULL;
+
+    bool tls_ok = (sys_tcb_set(&tcb) == 0) &&
+                  (read_fs_qword(0) == tcb.self) &&
+                  (read_fs_qword(8) == 0xDEADBEEFCAFEBABEULL);
+    write_fs_qword(16, 1337ULL);
+    (void)sys_sleep_ms(30ULL);
+    tls_ok = tls_ok && (read_fs_qword(16) == 1337ULL);
+
+    int fpid = sys_fork();
+    if (fpid == 0) {
+        bool child_ok = (read_fs_qword(16) == 1337ULL);
+        write_fs_qword(16, 9999ULL);
+        sys_exit((child_ok && read_fs_qword(16) == 9999ULL) ? 0 : 1);
+    } else if (fpid > 0) {
+        int fst = -1;
+        (void)sys_waitpid(fpid, &fst);
+        tls_ok = tls_ok && (fst == 0) && (read_fs_qword(16) == 1337ULL);
+    } else {
+        tls_ok = false;
+    }
+    println(tls_ok ? "  [PASS] SYS_TCB_SET (IA32_FS_BASE TLS across sleep & fork)"
+                   : "  [FAIL] SYS_TCB_SET (IA32_FS_BASE TLS)");
+    if (!tls_ok) { failures++; }
+
+    int cfd = sys_open("/etc/hostname", EAGLEOS_O_RDONLY | EAGLEOS_O_CLOEXEC, 0);
+    bool fcntl_ok = false;
+    if (cfd >= 0) {
+        struct eagleos_stat fst;
+        int fstat_rc = sys_fstat(cfd, &fst);
+        int fdflags = sys_fcntl(cfd, EAGLEOS_F_GETFD, 0);
+        int dupfd = sys_fcntl(cfd, EAGLEOS_F_DUPFD, 12U);
+        int dupflags = (dupfd >= 0) ? sys_fcntl(dupfd, EAGLEOS_F_GETFD, 0) : -1;
+
+        int ep = sys_fork();
+        int est = -1;
+        if (ep == 0) {
+            char fdstr[16];
+            int v = cfd;
+            size_t pos = 0;
+            if (v >= 10) { fdstr[pos++] = (char)('0' + (v / 10)); }
+            fdstr[pos++] = (char)('0' + (v % 10));
+            fdstr[pos] = '\0';
+            const char *cargv[] = { "/bin/abitest", "--check-cloexec", fdstr, NULL };
+            const char *cenvp[] = { "EAGLE_ENV_TEST=ok91a", "PATH=/bin:/mnt/bin", NULL };
+            (void)sys_execve("/bin/abitest", cargv, cenvp);
+            sys_exit(99);
+        } else if (ep > 0) {
+            (void)sys_waitpid(ep, &est);
+        }
+
+        fcntl_ok = (fstat_rc == 0) && (fst.st_type == EAGLEOS_TYPE_FILE) &&
+                   (fdflags == (int)EAGLEOS_FD_CLOEXEC) &&
+                   (dupfd >= 12) && (dupflags == 0) && (est == 0);
+        if (dupfd >= 0) { (void)sys_close(dupfd); }
+        (void)sys_close(cfd);
+    }
+    println(fcntl_ok ? "  [PASS] SYS_FSTAT, SYS_FCNTL, O_CLOEXEC & 3-arg SYS_EXECVE envp"
+                     : "  [FAIL] SYS_FSTAT / SYS_FCNTL / O_CLOEXEC / EXECVE envp");
+    if (!fcntl_ok) { failures++; }
+
+    struct eagleos_timespec r1, m1, m2;
+    bool clk_ok = (sys_clock_gettime(EAGLEOS_CLOCK_REALTIME, &r1) == 0) &&
+                  (sys_clock_gettime(EAGLEOS_CLOCK_MONOTONIC, &m1) == 0);
+    (void)sys_sleep_ms(30ULL);
+    clk_ok = clk_ok && (sys_clock_gettime(EAGLEOS_CLOCK_MONOTONIC, &m2) == 0);
+    int64_t m1_ns = m1.tv_sec * 1000000000LL + m1.tv_nsec;
+    int64_t m2_ns = m2.tv_sec * 1000000000LL + m2.tv_nsec;
+    clk_ok = clk_ok && (r1.tv_sec >= 1704067200LL) && (m2_ns > m1_ns);
+    println(clk_ok ? "  [PASS] SYS_CLOCK_GETTIME (CMOS RTC REALTIME & MONOTONIC)"
+                   : "  [FAIL] SYS_CLOCK_GETTIME");
+    if (!clk_ok) { failures++; }
+
+    int dfd = sys_open("/bin", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
+    bool dent_ok = false;
+    if (dfd >= 0) {
+        struct eagleos_dirent ents[4];
+        int total = 0;
+        for (;;) {
+            int n = sys_getdents(dfd, ents, 4U);
+            if (n <= 0) { break; }
+            total += n;
+        }
+        (void)sys_close(dfd);
+        dent_ok = (total >= 12);
+    }
+    println(dent_ok ? "  [PASS] SYS_GETDENTS streaming open directory FD (/bin)"
+                    : "  [FAIL] SYS_GETDENTS");
+    if (!dent_ok) { failures++; }
+
+    struct eagleos_utsname u;
+    int pfds[2] = { -1, -1 };
+    bool misc_ok = (sys_uname(&u) == 0) && (strcmp(u.sysname, "EagleOS") == 0) &&
+                   (sys_access("/bin/init", EAGLEOS_F_OK) == 0) &&
+                   (sys_access("/no_such_file_xyz", EAGLEOS_F_OK) == -ENOENT) &&
+                   (sys_getuid() == 0) && (sys_geteuid() == 0) &&
+                   (sys_getgid() == 0) && (sys_getegid() == 0);
+    if (sys_pipe(pfds) == 0) {
+        misc_ok = misc_ok && (sys_isatty(pfds[0]) == -ENOTTY) &&
+                  (sys_lseek(pfds[0], 0, EAGLEOS_SEEK_CUR) == -ESPIPE);
+        (void)sys_close(pfds[0]);
+        (void)sys_close(pfds[1]);
+    } else {
+        misc_ok = false;
+    }
+    println(misc_ok ? "  [PASS] SYS_UNAME, SYS_ACCESS, SYS_GETUID/GID, SYS_ISATTY, pipe -ESPIPE"
+                    : "  [FAIL] SYS_UNAME / ACCESS / UID / ISATTY / ESPIPE");
+    if (!misc_ok) { failures++; }
+
+    int mfd = sys_open("/etc/hostname", EAGLEOS_O_RDONLY, 0);
+    bool mmap_ok = false;
+    if (mfd >= 0) {
+        char *mapped = (char *)sys_mmap_file(
+            NULL, 4096U,
+            EAGLEOS_PROT_READ,
+            EAGLEOS_MAP_PRIVATE,
+            mfd, 0
+        );
+        (void)sys_close(mfd);
+        if (mapped != NULL) {
+            bool read_match = (strncmp(mapped, "eagleos", 7U) == 0);
+            bool prot_ok = (sys_mprotect(mapped, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE) == 0);
+            if (prot_ok) { mapped[0] = 'E'; }
+            mmap_ok = read_match && prot_ok && (mapped[0] == 'E') && (sys_munmap(mapped, 4096U) == 0);
+        }
+    }
+    println(mmap_ok ? "  [PASS] File-backed SYS_MMAP + SYS_MPROTECT + SYS_MUNMAP"
+                    : "  [FAIL] File-backed SYS_MMAP / SYS_MPROTECT");
+    if (!mmap_ok) { failures++; }
+
+    bool has_mnt = (sys_access("/mnt/welcome_ext2.txt", EAGLEOS_F_OK) == 0);
+    bool trunc_ok = test_ftruncate_on("/.abi_trunc");
+    if (has_mnt) {
+        trunc_ok = trunc_ok && test_ftruncate_on("/mnt/.abi_trunc");
+    }
+    println(trunc_ok ? "  [PASS] SYS_FTRUNCATE (shrink & zero-fill extend on RAMFS + ext2)"
+                     : "  [FAIL] SYS_FTRUNCATE");
+    if (!trunc_ok) { failures++; }
+
+    bool ren_ok = test_rename_on("/");
+    if (has_mnt) {
+        ren_ok = ren_ok && test_rename_on("/mnt");
+        int xf = sys_open("/.abi_xdev", EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+        if (xf >= 0) {
+            (void)sys_close(xf);
+            ren_ok = ren_ok && (sys_rename("/.abi_xdev", "/mnt/.abi_xdev") == -EXDEV);
+            (void)sys_unlink("/.abi_xdev");
+        } else {
+            ren_ok = false;
+        }
+    }
+    println(ren_ok ? "  [PASS] SYS_RENAME (file overwrite, dir move, cross-mount -EXDEV)"
+                   : "  [FAIL] SYS_RENAME");
+    if (!ren_ok) { failures++; }
+
+
+    /* 9. Native kernel *at() syscalls, mount-crossing, & open-dirfd across rename */
+    bool at_ok = false;
+    {
+        bool ok = true;
+        int root_fd = sys_openat(EAGLEOS_AT_FDCWD, "/", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
+        if (root_fd < 0) { ok = false; }
+
+        if (ok && has_mnt) {
+            /* Downward mount crossing via openat(root_fd, "mnt/welcome_ext2.txt") */
+            int wf = sys_openat(root_fd, "mnt/welcome_ext2.txt", EAGLEOS_O_RDONLY, 0);
+            ok = (wf >= 0);
+            if (wf >= 0) { (void)sys_close(wf); }
+
+            /* Open /mnt via openat & test fstatat + AT_EMPTY_PATH + upward mount crossing ".." */
+            int mnt_fd = sys_openat(root_fd, "mnt", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0);
+            if (mnt_fd >= 0) {
+                struct eagleos_stat st1, st2;
+                ok = ok && (sys_fstatat(mnt_fd, "welcome_ext2.txt", &st1, 0U) == 0) &&
+                     (st1.st_type == EAGLEOS_TYPE_FILE) &&
+                     (sys_fstatat(mnt_fd, "", &st2, EAGLEOS_AT_EMPTY_PATH) == 0) &&
+                     (st2.st_type == EAGLEOS_TYPE_DIR);
+
+                int hf = sys_openat(mnt_fd, "../etc/hostname", EAGLEOS_O_RDONLY, 0);
+                if (hf >= 0) {
+                    char hbuf[16];
+                    memset(hbuf, 0, sizeof(hbuf));
+                    int64_t hn = sys_read(hf, hbuf, sizeof(hbuf) - 1U);
+                    (void)sys_close(hf);
+                    ok = ok && (hn >= 7) && (strncmp(hbuf, "eagleos", 7U) == 0);
+                } else {
+                    ok = false;
+                }
+                (void)sys_close(mnt_fd);
+            } else {
+                ok = false;
+            }
+        }
+
+        /* Open directory FD survives parent rename (true vnode-relative *at()) */
+        if (ok) {
+            (void)sys_unlink("/.at_d1/f.txt");
+            (void)sys_unlink("/.at_d2/f.txt");
+            (void)sys_unlink("/.at_d2/g.txt");
+            (void)sys_rmdir("/.at_d1");
+            (void)sys_rmdir("/.at_d2");
+
+            ok = (sys_mkdirat(root_fd, ".at_d1", 0755U) == 0);
+            int dfd2 = ok ? sys_openat(root_fd, ".at_d1", EAGLEOS_O_RDONLY | EAGLEOS_O_DIRECTORY, 0) : -1;
+            if (dfd2 >= 0) {
+                int cf = sys_openat(dfd2, "f.txt", EAGLEOS_O_RDWR | EAGLEOS_O_CREAT | EAGLEOS_O_TRUNC, 0644U);
+                if (cf >= 0) {
+                    (void)sys_write(cf, "ATOK", 4U);
+                    (void)sys_close(cf);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_renameat(root_fd, ".at_d1", root_fd, ".at_d2") == 0);
+                struct eagleos_stat st;
+                ok = ok && (sys_fstatat(dfd2, "f.txt", &st, 0U) == 0) && (st.st_size == 4U);
+                ok = ok && (sys_faccessat(dfd2, "f.txt", EAGLEOS_F_OK, 0U) == 0);
+                ok = ok && (sys_renameat(dfd2, "f.txt", dfd2, "g.txt") == 0);
+                ok = ok && (sys_unlinkat(dfd2, "g.txt", 0U) == 0);
+                (void)sys_close(dfd2);
+                ok = ok && (sys_unlinkat(root_fd, ".at_d2", EAGLEOS_AT_REMOVEDIR) == 0);
+            } else {
+                ok = false;
+            }
+        }
+        if (root_fd >= 0) { (void)sys_close(root_fd); }
+        at_ok = ok;
+    }
+    println(at_ok ? "  [PASS] Native kernel *at() (mount-crossing & open-dirfd across rename)"
+                  : "  [FAIL] Native kernel *at()");
+    if (!at_ok) { failures++; }
+
+    /* 10. Real kernel SYS_SIGPROCMASK (deferred delivery & uncatchable SIGKILL) */
+    bool mask_ok = false;
+    {
+        int mpid = sys_fork();
+        if (mpid == 0) {
+            uint64_t term_bit = (1ULL << (uint32_t)(SIGTERM - 1));
+            uint64_t kill_bit = (1ULL << (uint32_t)(SIGKILL - 1));
+            uint64_t req = term_bit | kill_bit;
+            uint64_t prev = 0xDEADBEEFULL;
+            if (sys_sigprocmask(EAGLEOS_SIG_BLOCK, &req, &prev) != 0) { sys_exit(10); }
+            /* Verify SIGKILL was stripped and SIGTERM is masked */
+            uint64_t cur_mask = 0;
+            if (sys_sigprocmask(EAGLEOS_SIG_SETMASK, NULL, &cur_mask) != 0) { sys_exit(11); }
+            if ((cur_mask & term_bit) == 0ULL || (cur_mask & kill_bit) != 0ULL) { sys_exit(12); }
+
+            /* Send SIGTERM to self while blocked — must survive sleep! */
+            if (sys_kill(sys_getpid(), SIGTERM) != 0) { sys_exit(13); }
+            (void)sys_sleep_ms(20ULL);
+
+            /* Unblocking SIGTERM must immediately deliver the pending signal (exit 128+15=143). */
+            (void)sys_sigprocmask(EAGLEOS_SIG_UNBLOCK, &term_bit, NULL);
+            sys_exit(14);
+        } else if (mpid > 0) {
+            int mst = -1;
+            (void)sys_waitpid(mpid, &mst);
+            mask_ok = (mst == 128 + SIGTERM);
+        }
+    }
+    println(mask_ok ? "  [PASS] SYS_SIGPROCMASK (masked deferral, unblock delivery, SIGKILL immune)"
+                    : "  [FAIL] SYS_SIGPROCMASK");
+    if (!mask_ok) { failures++; }
+
+    /* 11. Process groups & job control (SYS_SETPGID, SYS_GETPGID, kill(-pgid)) */
+    bool pgid_ok = false;
+    {
+        int pg_pipe[2] = { -1, -1 };
+        if (sys_pipe(pg_pipe) == 0) {
+            int gpid = sys_fork();
+            if (gpid == 0) {
+                (void)sys_close(pg_pipe[0]);
+                int me = sys_getpid();
+                if (sys_setpgid(0, 0) != 0 || sys_getpgid(0) != me) { sys_exit(20); }
+                /* Signal parent that pgid is established, then wait to be group-killed. */
+                (void)sys_write(pg_pipe[1], "R", 1U);
+                (void)sys_close(pg_pipe[1]);
+                for (;;) { (void)sys_sleep_ms(500ULL); }
+            } else if (gpid > 0) {
+                (void)sys_close(pg_pipe[1]);
+                char ready = 0;
+                int64_t rn = sys_read(pg_pipe[0], &ready, 1U);
+                (void)sys_close(pg_pipe[0]);
+                int got_pg = sys_getpgid(gpid);
+                int krc = (rn == 1 && ready == 'R' && got_pg == gpid)
+                              ? sys_kill(-gpid, SIGTERM) : -1;
+                int gst = -1;
+                (void)sys_waitpid(gpid, &gst);
+                pgid_ok = (krc == 0) && (gst == 128 + SIGTERM);
+            } else {
+                (void)sys_close(pg_pipe[0]);
+                (void)sys_close(pg_pipe[1]);
+            }
+        }
+    }
+    println(pgid_ok ? "  [PASS] SYS_SETPGID / SYS_GETPGID & process-group kill(-pgid, SIGTERM)"
+                    : "  [FAIL] SYS_SETPGID / SYS_GETPGID / kill(-pgid)");
+    if (!pgid_ok) { failures++; }
+
+
+    /* 12. MAP_SHARED anonymous memory + cross-process SYS_FUTEX_WAIT/WAKE + SYS_GETTID */
+    bool shm_ok = false;
+    {
+        volatile int *shm = (volatile int *)sys_mmap(
+            NULL, 4096U,
+            EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+            EAGLEOS_MAP_SHARED | EAGLEOS_MAP_ANONYMOUS
+        );
+        if (shm != NULL) {
+            shm[0] = 0;
+            shm[1] = 0;
+            int spid = sys_fork();
+            if (spid == 0) {
+                (void)sys_sleep_ms(15ULL);
+                shm[1] = 0x5A5A;
+                __atomic_store_n(&shm[0], 1, __ATOMIC_RELEASE);
+                (void)sys_futex_wake(&shm[0], 1);
+                sys_exit(0);
+            } else if (spid > 0) {
+                struct eagleos_timespec ts = { 1, 0 };
+                int wrc = sys_futex_wait(&shm[0], 0, &ts);
+                int st = -1;
+                (void)sys_waitpid(spid, &st);
+                shm_ok = (wrc == 0 || wrc == -EAGAIN) &&
+                         (shm[0] == 1) && (shm[1] == 0x5A5A) && (st == 0) &&
+                         (sys_gettid() == sys_getpid());
+            }
+            (void)sys_munmap((void *)(uintptr_t)shm, 4096U);
+        }
+    }
+    println(shm_ok ? "  [PASS] MAP_SHARED across fork(), SYS_FUTEX_WAIT/WAKE, & SYS_GETTID"
+                   : "  [FAIL] MAP_SHARED / SYS_FUTEX / SYS_GETTID");
+    if (!shm_ok) { failures++; }
+
+    /* 13. AF_UNIX SOCK_STREAM (bind/listen/connect/accept/socketpair/shutdown) + SYS_POLL */
+    bool sock_ok = false;
+    {
+        bool ok = true;
+        int sp[2] = { -1, -1 };
+        if (sys_socketpair(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0, sp) == 0) {
+            struct eagleos_pollfd pfd = { sp[1], EAGLEOS_POLLIN, 0 };
+            ok = ok && (sys_poll(&pfd, 1U, 0) == 0);
+            ok = ok && (sys_write(sp[0], "PAIR", 4U) == 4);
+            ok = ok && (sys_poll(&pfd, 1U, 50) == 1) && ((pfd.revents & EAGLEOS_POLLIN) != 0);
+            char pbuf[8];
+            memset(pbuf, 0, sizeof(pbuf));
+            ok = ok && (sys_read(sp[1], pbuf, sizeof(pbuf)) == 4) && (memcmp(pbuf, "PAIR", 4U) == 0);
+            ok = ok && (sys_shutdown(sp[0], EAGLEOS_SHUT_WR) == 0);
+            ok = ok && (sys_read(sp[1], pbuf, sizeof(pbuf)) == 0);
+            (void)sys_close(sp[0]);
+            (void)sys_close(sp[1]);
+        } else {
+            ok = false;
+        }
+
+        (void)sys_unlink("/.abi_sock");
+        int srv = sys_socket(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0);
+        if (ok && srv >= 0) {
+            struct eagleos_sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = EAGLEOS_AF_UNIX;
+            strlcpy(addr.sun_path, "/.abi_sock", sizeof(addr.sun_path));
+            ok = (sys_bind(srv, &addr, sizeof(addr)) == 0) &&
+                 (sys_listen(srv, 4) == 0);
+            int cli = ok ? sys_socket(EAGLEOS_AF_UNIX, EAGLEOS_SOCK_STREAM, 0) : -1;
+            if (ok && cli >= 0) {
+                ok = (sys_connect(cli, &addr, sizeof(addr)) == 0);
+                struct eagleos_pollfd lpfd = { srv, EAGLEOS_POLLIN, 0 };
+                ok = ok && (sys_poll(&lpfd, 1U, 50) == 1) && ((lpfd.revents & EAGLEOS_POLLIN) != 0);
+                int acc = ok ? sys_accept(srv, NULL, NULL, 0U) : -1;
+                if (ok && acc >= 0) {
+                    char msg[16];
+                    memset(msg, 0, sizeof(msg));
+                    ok = (sys_write(cli, "PING", 4U) == 4) &&
+                         (sys_read(acc, msg, sizeof(msg)) == 4) &&
+                         (memcmp(msg, "PING", 4U) == 0) &&
+                         (sys_write(acc, "PONG", 4U) == 4) &&
+                         (sys_read(cli, msg, sizeof(msg)) == 4) &&
+                         (memcmp(msg, "PONG", 4U) == 0);
+                    (void)sys_close(acc);
+                } else {
+                    ok = false;
+                }
+                (void)sys_close(cli);
+            } else {
+                ok = false;
+            }
+            (void)sys_close(srv);
+            (void)sys_unlink("/.abi_sock");
+        } else {
+            ok = false;
+        }
+        sock_ok = ok;
+    }
+    println(sock_ok ? "  [PASS] AF_UNIX SOCK_STREAM (bind/listen/connect/accept/pair) & SYS_POLL"
+                    : "  [FAIL] AF_UNIX / SYS_POLL");
+    if (!sock_ok) { failures++; }
+
+
+    /* 14. Phase 10.1 L2/L3 network syscalls (SYS_NET_INFO + loopback ICMP SYS_NET_PING) */
+    bool net_ok = false;
+    {
+        struct eagleos_ping_req preq;
+        memset(&preq, 0, sizeof(preq));
+        preq.dst_ip = (127U << 24) | 1U;
+        preq.seq = 1U;
+        preq.timeout_ms = 1000U;
+        int prc = sys_net_ping(&preq);
+        bool ping_pass = (prc == 0 && preq.reply_ip == ((127U << 24) | 1U) && preq.reply_bytes == 64U);
+
+        struct eagleos_net_info ninfo;
+        int irc = sys_net_info(0U, &ninfo);
+        bool info_pass = (irc == -ENODEV) || (irc == 0 && ninfo.mtu == 1500U && ninfo.name[0] != '\0');
+        net_ok = ping_pass && info_pass;
+    }
+    println(net_ok ? "  [PASS] Phase 10.1 L2/L3 net (SYS_NET_INFO & loopback ICMP SYS_NET_PING)"
+                   : "  [FAIL] Phase 10.1 L2/L3 net");
+    if (!net_ok) { failures++; }
+
+
+    /* 15. Phase 10.2 AF_INET SOCK_DGRAM syscalls (SYS_SENDTO/RECVFROM/GETSOCKNAME/POLL) */
+    bool udp_ok = false;
+    {
+        int s1 = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_DGRAM, 0);
+        int s2 = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_DGRAM, 0);
+        if (s1 >= 0 && s2 >= 0) {
+            struct eagleos_sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = EAGLEOS_AF_INET;
+            sa.sin_port = 0U;
+            sa.sin_addr = 0x0100007FU; /* 127.0.0.1 in network byte order */
+
+            bool ok = (sys_bind(s1, &sa, sizeof(sa)) == 0);
+            struct eagleos_sockaddr_in bound;
+            uint32_t blen = (uint32_t)sizeof(bound);
+            ok = ok && (sys_getsockname(s1, &bound, &blen) == 0) && (bound.sin_port != 0U);
+            ok = ok && (sys_sendto(s2, "UDP!", 4U, 0U, &bound, sizeof(bound)) == 4);
+
+            struct eagleos_pollfd upfd = { s1, EAGLEOS_POLLIN, 0 };
+            ok = ok && (sys_poll(&upfd, 1U, 100) == 1) && ((upfd.revents & EAGLEOS_POLLIN) != 0);
+
+            char rbuf[16];
+            memset(rbuf, 0, sizeof(rbuf));
+            struct eagleos_sockaddr_in from;
+            uint32_t flen = (uint32_t)sizeof(from);
+            ok = ok && (sys_recvfrom(s1, rbuf, sizeof(rbuf), 0U, &from, &flen) == 4) &&
+                 (memcmp(rbuf, "UDP!", 4U) == 0) && (from.sin_addr == 0x0100007FU);
+
+            udp_ok = ok;
+        }
+        if (s1 >= 0) { (void)sys_close(s1); }
+        if (s2 >= 0) { (void)sys_close(s2); }
+    }
+    println(udp_ok ? "  [PASS] Phase 10.2 AF_INET UDP (bind/getsockname/sendto/poll/recvfrom)"
+                   : "  [FAIL] Phase 10.2 AF_INET UDP");
+    if (!udp_ok) { failures++; }
+
+
+    /* 16. Phase 10.3 AF_INET SOCK_STREAM syscalls (TCP handshake, stream, FIN EOF, RST) */
+    bool tcp_ok = false;
+    {
+        int srv = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+        int cli = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+        if (srv >= 0 && cli >= 0) {
+            struct eagleos_sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = EAGLEOS_AF_INET;
+            sa.sin_port = 0U;
+            sa.sin_addr = 0x0100007FU; /* 127.0.0.1 */
+
+            bool ok = (sys_bind(srv, &sa, sizeof(sa)) == 0) && (sys_listen(srv, 4) == 0);
+            struct eagleos_sockaddr_in bound;
+            uint32_t blen = (uint32_t)sizeof(bound);
+            ok = ok && (sys_getsockname(srv, &bound, &blen) == 0) && (bound.sin_port != 0U);
+            ok = ok && (sys_connect(cli, &bound, sizeof(bound)) == 0);
+
+            struct eagleos_pollfd tpfd = { srv, EAGLEOS_POLLIN, 0 };
+            ok = ok && (sys_poll(&tpfd, 1U, 100) == 1) && ((tpfd.revents & EAGLEOS_POLLIN) != 0);
+
+            struct eagleos_sockaddr_in peer;
+            uint32_t plen = (uint32_t)sizeof(peer);
+            int acc = ok ? sys_accept(srv, &peer, &plen, 0U) : -1;
+            if (ok && acc >= 0) {
+                char msg[16];
+                memset(msg, 0, sizeof(msg));
+                ok = (sys_write(cli, "TCP!", 4U) == 4) &&
+                     (sys_read(acc, msg, sizeof(msg)) == 4) &&
+                     (memcmp(msg, "TCP!", 4U) == 0) &&
+                     (sys_shutdown(acc, EAGLEOS_SHUT_WR) == 0) &&
+                     (sys_read(cli, msg, sizeof(msg)) == 0);
+                (void)sys_close(acc);
+            } else {
+                ok = false;
+            }
+
+            int ref = sys_socket(EAGLEOS_AF_INET, EAGLEOS_SOCK_STREAM, 0);
+            if (ok && ref >= 0) {
+                struct eagleos_sockaddr_in closed_sa;
+                memset(&closed_sa, 0, sizeof(closed_sa));
+                closed_sa.sin_family = EAGLEOS_AF_INET;
+                closed_sa.sin_port = 0x0100U; /* Port 1 network byte order */
+                closed_sa.sin_addr = 0x0100007FU;
+                ok = (sys_connect(ref, &closed_sa, sizeof(closed_sa)) == -ECONNREFUSED);
+                (void)sys_close(ref);
+            } else {
+                ok = false;
+            }
+            tcp_ok = ok;
+        }
+        if (cli >= 0) { (void)sys_close(cli); }
+        if (srv >= 0) { (void)sys_close(srv); }
+    }
+    println(tcp_ok ? "  [PASS] Phase 10.3 AF_INET TCP (handshake/stream/FIN EOF/RST ECONNREFUSED)"
+                   : "  [FAIL] Phase 10.3 AF_INET TCP");
+    if (!tcp_ok) { failures++; }
+
+
+    /* 17. Phase 11.1 /dev/fb0 & /dev/input (FBIOGET_INFO, VRAM mmap+fork, mouse/kbd poll) */
+    bool gfx_ok = false;
+    {
+        int fb = sys_open("/dev/fb0", EAGLEOS_O_RDWR, 0U);
+        int mf = sys_open("/dev/input/mouse0", EAGLEOS_O_RDONLY | EAGLEOS_O_NONBLOCK, 0U);
+        int kf = sys_open("/dev/input/kbd0", EAGLEOS_O_RDONLY | EAGLEOS_O_NONBLOCK, 0U);
+        if (fb >= 0 && mf >= 0 && kf >= 0) {
+            struct eagleos_fb_info fi;
+            memset(&fi, 0, sizeof(fi));
+            bool ok = (sys_ioctl(fb, EAGLEOS_FBIOGET_INFO, &fi) == 0) &&
+                      (fi.width > 0U) && (fi.height > 0U) &&
+                      (fi.bpp == 32U) && (fi.pitch >= fi.width * 4U) &&
+                      (fi.size >= fi.pitch * fi.height);
+
+            /* Verify /dev/fb0 VRAM mmap + fork() safety (VMM_FLAG_DEVICE) */
+            void *vm = ok ? sys_mmap_file(NULL, 4096U,
+                                          EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                          EAGLEOS_MAP_SHARED, fb, 0)
+                          : NULL;
+            ok = ok && (vm != NULL);
+            if (ok) {
+                int cpid = sys_fork();
+                if (cpid == 0) {
+                    volatile uint32_t *p = (volatile uint32_t *)vm;
+                    uint32_t sample = p[0];
+                    (void)sample;
+                    sys_exit(0);
+                } else if (cpid > 0) {
+                    int st = -1;
+                    ok = (sys_waitpid(cpid, &st) == cpid) && (st == 0);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_munmap(vm, 4096U) == 0);
+            }
+
+            /* Verify non-spinning poll() & O_NONBLOCK read on /dev/input/mouse0 + kbd0 */
+            struct eagleos_pollfd ipfds[2] = {
+                { mf, EAGLEOS_POLLIN, 0 },
+                { kf, EAGLEOS_POLLIN, 0 }
+            };
+            ok = ok && (sys_poll(ipfds, 2U, 10) >= 0);
+
+            struct eagleos_mouse_event mev;
+            int64_t mr = sys_read(mf, &mev, sizeof(mev));
+            ok = ok && (mr == -EAGAIN || mr == (int64_t)sizeof(mev));
+
+            gfx_ok = ok;
+        }
+        if (kf >= 0) { (void)sys_close(kf); }
+        if (mf >= 0) { (void)sys_close(mf); }
+        if (fb >= 0) { (void)sys_close(fb); }
+    }
+    println(gfx_ok ? "  [PASS] Phase 11.1 /dev/fb0 & /dev/input (FBIOGET_INFO, VRAM mmap+fork, poll)"
+                   : "  [FAIL] Phase 11.1 /dev/fb0 & /dev/input");
+    if (!gfx_ok) { failures++; }
+
+
+    /* 18. Phase 11.2 /dev/shm cross-process zero-copy MAP_SHARED */
+    bool devshm_ok = false;
+    {
+        const char *sp = "/dev/shm/abitest_shm";
+        (void)sys_unlink(sp);
+        int sfd = sys_open(sp, EAGLEOS_O_CREAT | EAGLEOS_O_RDWR | EAGLEOS_O_TRUNC, 0666U);
+        if (sfd >= 0) {
+            bool ok = (sys_ftruncate(sfd, 4096U) == 0);
+            volatile uint32_t *pmap = ok ? (volatile uint32_t *)sys_mmap_file(
+                NULL, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                EAGLEOS_MAP_SHARED, sfd, 0) : NULL;
+            ok = ok && (pmap != NULL);
+            if (ok) {
+                pmap[0] = 0x11112222U;
+                int cpid = sys_fork();
+                if (cpid == 0) {
+                    /* Child opens the same /dev/shm path INDEPENDENTLY and maps it fresh */
+                    int shm_cfd = sys_open(sp, EAGLEOS_O_RDWR, 0U);
+                    if (shm_cfd < 0) { sys_exit(2); }
+                    volatile uint32_t *cmap = (volatile uint32_t *)sys_mmap_file(
+                        NULL, 4096U, EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                        EAGLEOS_MAP_SHARED, shm_cfd, 0);
+                    if (cmap == NULL || cmap[0] != 0x11112222U) { sys_exit(3); }
+                    cmap[0] = 0xEA61E112U;
+                    cmap[1] = 0xCAFEBABEU;
+                    (void)sys_munmap((void *)cmap, 4096U);
+                    (void)sys_close(shm_cfd);
+                    sys_exit(0);
+                } else if (cpid > 0) {
+                    int st = -1;
+                    ok = (sys_waitpid(cpid, &st) == cpid) && (st == 0) &&
+                         (pmap[0] == 0xEA61E112U) && (pmap[1] == 0xCAFEBABEU);
+                } else {
+                    ok = false;
+                }
+                ok = ok && (sys_munmap((void *)pmap, 4096U) == 0);
+            }
+            (void)sys_close(sfd);
+            (void)sys_unlink(sp);
+            devshm_ok = ok;
+        }
+    }
+    println(devshm_ok ? "  [PASS] Phase 11.2 /dev/shm cross-process zero-copy MAP_SHARED"
+                   : "  [FAIL] Phase 11.2 /dev/shm cross-process MAP_SHARED");
+    if (!devshm_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.17.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    return (failures == 0) ? 0 : 1;
+}
