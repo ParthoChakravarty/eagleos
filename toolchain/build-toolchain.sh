@@ -257,6 +257,23 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/initramfs/bin/eaglectl"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/eaglectl"
 
+    echo "Compiling dynamic /bin/dhcpc, /bin/nslookup, & /mnt/bin/udp_test..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        -I"${REPO_ROOT}/include" \
+        "${REPO_ROOT}/userland/net/dhcpc.c" \
+        -o "${REPO_ROOT}/initramfs/bin/dhcpc"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/dhcpc"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/net/nslookup.c" \
+        -o "${REPO_ROOT}/initramfs/bin/nslookup"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/nslookup"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/examples/udp_test.c" \
+        -o "${REPO_ROOT}/diskfs/bin/udp_test"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/udp_test"
+
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"
     echo "  Compiler:     ${PREFIX}/bin/${TARGET}-gcc"

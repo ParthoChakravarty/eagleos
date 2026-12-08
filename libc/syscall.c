@@ -339,7 +339,7 @@ int sys_socket(int domain, int type, int protocol)
                          (uint64_t)(int64_t)type, (uint64_t)(int64_t)protocol);
 }
 
-int sys_bind(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen)
+int sys_bind(int fd, const void *addr, size_t addrlen)
 {
     return (int)syscall3(SYS_BIND, (uint64_t)(int64_t)fd,
                          (uint64_t)(uintptr_t)addr, (uint64_t)addrlen);
@@ -350,13 +350,13 @@ int sys_listen(int fd, int backlog)
     return (int)syscall2(SYS_LISTEN, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)backlog);
 }
 
-int sys_accept(int fd, struct eagleos_sockaddr_un *addr, uint32_t *addrlen, uint32_t flags)
+int sys_accept(int fd, void *addr, uint32_t *addrlen, uint32_t flags)
 {
     return (int)syscall4(SYS_ACCEPT, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)addr,
                          (uint64_t)(uintptr_t)addrlen, (uint64_t)flags);
 }
 
-int sys_connect(int fd, const struct eagleos_sockaddr_un *addr, size_t addrlen)
+int sys_connect(int fd, const void *addr, size_t addrlen)
 {
     return (int)syscall3(SYS_CONNECT, (uint64_t)(int64_t)fd,
                          (uint64_t)(uintptr_t)addr, (uint64_t)addrlen);
@@ -393,4 +393,42 @@ int sys_net_config(const struct eagleos_net_config *cfg)
 int sys_net_ping(struct eagleos_ping_req *req)
 {
     return (int)syscall1(SYS_NET_PING, (uint64_t)(uintptr_t)req);
+}
+
+int64_t sys_sendto(int fd, const void *buf, size_t len, uint32_t flags, const void *addr, size_t addrlen)
+{
+    return syscall6(SYS_SENDTO, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)buf,
+                    (uint64_t)len, (uint64_t)flags, (uint64_t)(uintptr_t)addr, (uint64_t)addrlen);
+}
+
+int64_t sys_recvfrom(int fd, void *buf, size_t len, uint32_t flags, void *addr, uint32_t *addrlen)
+{
+    return syscall6(SYS_RECVFROM, (uint64_t)(int64_t)fd, (uint64_t)(uintptr_t)buf,
+                    (uint64_t)len, (uint64_t)flags, (uint64_t)(uintptr_t)addr, (uint64_t)(uintptr_t)addrlen);
+}
+
+int sys_getsockname(int fd, void *addr, uint32_t *addrlen)
+{
+    return (int)syscall3(SYS_GETSOCKNAME, (uint64_t)(int64_t)fd,
+                         (uint64_t)(uintptr_t)addr, (uint64_t)(uintptr_t)addrlen);
+}
+
+int sys_getpeername(int fd, void *addr, uint32_t *addrlen)
+{
+    return (int)syscall3(SYS_GETPEERNAME, (uint64_t)(int64_t)fd,
+                         (uint64_t)(uintptr_t)addr, (uint64_t)(uintptr_t)addrlen);
+}
+
+int sys_setsockopt(int fd, int level, int optname, const void *optval, size_t optlen)
+{
+    return (int)syscall6(SYS_SETSOCKOPT, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)level,
+                         (uint64_t)(int64_t)optname, (uint64_t)(uintptr_t)optval,
+                         (uint64_t)optlen, 0ULL);
+}
+
+int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optlen)
+{
+    return (int)syscall6(SYS_GETSOCKOPT, (uint64_t)(int64_t)fd, (uint64_t)(int64_t)level,
+                         (uint64_t)(int64_t)optname, (uint64_t)(uintptr_t)optval,
+                         (uint64_t)(uintptr_t)optlen, 0ULL);
 }

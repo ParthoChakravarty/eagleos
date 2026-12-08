@@ -1,4 +1,4 @@
-# EagleOS v0.9.0 Declarative Service Manager (/etc/eagled.toml)
+# EagleOS v0.10.0-10.2 Declarative Service Manager (/etc/eagled.toml)
 
 [[service]]
 name = "motd"
@@ -6,6 +6,14 @@ exec = "/bin/cat"
 args = ["/etc/motd"]
 restart = "no"
 tty = true
+
+[[service]]
+name = "dhcpc"
+exec = "/bin/dhcpc"
+args = ["eth0"]
+after = ["motd"]
+restart = "no"
+tty = false
 
 [[service]]
 name = "shell"

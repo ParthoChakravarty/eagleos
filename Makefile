@@ -56,6 +56,8 @@ SOURCES := \
     kernel/net/icmp.c \
     kernel/net/ipv4.c \
     kernel/net/netdev.c \
+    kernel/net/socket.c \
+    kernel/net/udp.c \
     kernel/mm/heap.c \
     kernel/mm/pmm.c \
     kernel/mm/vmm.c \
@@ -240,7 +242,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.10.0-10.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.10.0-10.2!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
