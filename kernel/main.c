@@ -41,7 +41,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.12.1"
+#define EAGLEOS_VERSION "0.12.2"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);

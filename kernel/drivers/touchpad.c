@@ -1,8 +1,9 @@
 /*
- * EagleOS v0.12.1 Precision Touchpad Multi-Touch Gesture Engine
- * Fixes touchdown/lift-off capacitive jump with 2-frame settle + post-scroll
- * cooldown, validates serial-mode Scan Time pairing, and provides smooth
- * 1-finger cursor, 2-finger vertical scroll, tap-to-click, and physical buttons.
+ * EagleOS v0.12.2 Precision Touchpad Multi-Touch Gesture Engine
+ * - Touchdown motion anchor/deadzone (prevents cursor drift on tap)
+ * - 1-finger tap-to-click (Left) & 2-finger tap (Right)
+ * - Double-tap-and-drag (holds Left button on 2nd touchdown within 280 ms)
+ * - Smooth 2-finger vertical scroll with post-scroll cooldown
  */
 #include <eagleos/i2c_hid.h>
 #include <eagleos/string.h>
@@ -12,14 +13,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TP_MAX_TRACKED      8U
-#define TP_TAP_MAX_MS       200ULL
-#define TP_TAP_MAX_MOVE     18
-#define TP_SCROLL_COOLDOWN  80ULL
-#define TP_SCROLL_STEP      14
-#define TP_CURSOR_NUM       5
-#define TP_CURSOR_DEN       4
-#define TP_MAX_STEP_JUMP    140
+#define TP_MAX_TRACKED        8U
+#define TP_MOVE_DEADZONE      22
+#define TP_DRAG_DEADZONE      8
+#define TP_TAP_MAX_MS         240ULL
+#define TP_TAP_MAX_DISP       36
+#define TP_DOUBLE_TAP_MS      280ULL
+#define TP_DOUBLE_TAP_RADIUS  120
+#define TP_SCROLL_COOLDOWN    80ULL
+#define TP_SCROLL_STEP        14
+#define TP_CURSOR_NUM         5
+#define TP_CURSOR_DEN         4
+#define TP_MAX_STEP_JUMP      140
 
 struct tp_finger {
     bool active;
@@ -44,19 +49,30 @@ static struct hid_touchpad_layout tp_layout;
 static tp_emit_fn_t tp_emit = NULL;
 
 static struct tp_finger fingers[TP_MAX_TRACKED];
-static uint8_t prev_buttons = 0U;
+static uint8_t prev_eff_buttons = 0U;
 static int32_t prev_active_count = 0;
-static int32_t settle_frames = 0;
 static uint64_t scroll_cooldown_until = 0ULL;
 
 static int32_t acc_dx = 0;
 static int32_t acc_dy = 0;
 static int32_t acc_scroll_y = 0;
 
+static bool cursor_unlocked = false;
+static int32_t anchor_x = 0;
+static int32_t anchor_y = 0;
+static int32_t last_single_x = 0;
+static int32_t last_single_y = 0;
+
 static bool tap_armed = false;
 static int32_t tap_max_fingers = 0;
 static uint64_t tap_start_ms = 0ULL;
-static int32_t tap_total_move = 0;
+static int32_t tap_max_disp = 0;
+
+static bool tap_wait_drag = false;
+static uint64_t last_tap_ms = 0ULL;
+static int32_t last_tap_x = 0;
+static int32_t last_tap_y = 0;
+static bool tap_dragging = false;
 
 static struct tp_frame_contact serial_buf[HID_MAX_SLOTS];
 static uint8_t serial_expected = 0U;
@@ -71,17 +87,26 @@ void touchpad_init(const struct hid_touchpad_layout *layout, tp_emit_fn_t emit_c
     tp_emit = emit_cb;
     memset(fingers, 0, sizeof(fingers));
     memset(serial_buf, 0, sizeof(serial_buf));
-    prev_buttons = 0U;
+    prev_eff_buttons = 0U;
     prev_active_count = 0;
-    settle_frames = 0;
     scroll_cooldown_until = 0ULL;
     acc_dx = 0;
     acc_dy = 0;
     acc_scroll_y = 0;
+    cursor_unlocked = false;
+    anchor_x = 0;
+    anchor_y = 0;
+    last_single_x = 0;
+    last_single_y = 0;
     tap_armed = false;
     tap_max_fingers = 0;
     tap_start_ms = 0ULL;
-    tap_total_move = 0;
+    tap_max_disp = 0;
+    tap_wait_drag = false;
+    last_tap_ms = 0ULL;
+    last_tap_x = 0;
+    last_tap_y = 0;
+    tap_dragging = false;
     serial_expected = 0U;
     serial_got = 0U;
     serial_buttons = 0U;
@@ -105,8 +130,16 @@ static struct tp_finger *find_or_alloc_finger(uint8_t cid)
     return NULL;
 }
 
+static struct tp_finger *first_active_finger(void)
+{
+    for (size_t i = 0U; i < TP_MAX_TRACKED; i++) {
+        if (fingers[i].active) { return &fingers[i]; }
+    }
+    return NULL;
+}
+
 static void process_complete_frame(const struct tp_frame_contact *contacts, size_t n_contacts,
-                                   uint8_t buttons, uint64_t now_ms)
+                                   uint8_t phys_buttons, uint64_t now_ms)
 {
     bool seen[TP_MAX_TRACKED];
     memset(seen, 0, sizeof(seen));
@@ -119,7 +152,6 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
     int32_t active_now = 0;
     for (size_t i = 0U; i < n_contacts; i++) {
         if (!contacts[i].valid) { continue; }
-        /* Ignore bogus (0,0) touchdown/release glitch coordinates */
         if (contacts[i].tip && contacts[i].confidence &&
             !(contacts[i].x == 0 && contacts[i].y == 0)) {
             struct tp_finger *f = find_or_alloc_finger(contacts[i].cid);
@@ -142,60 +174,107 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
         if (!seen[i]) { fingers[i].active = false; }
     }
 
-    if (prev_active_count == 0 && active_now > 0 && buttons == 0U) {
-        tap_armed = true;
-        tap_max_fingers = active_now;
-        tap_start_ms = now_ms;
-        tap_total_move = 0;
-    } else if (active_now > 0) {
-        if (active_now > tap_max_fingers) { tap_max_fingers = active_now; }
-        if (buttons != 0U) { tap_armed = false; }
+    if (prev_active_count == 0 && active_now > 0) {
+        struct tp_finger *f0 = first_active_finger();
+        if (f0 != NULL) {
+            anchor_x = f0->x;
+            anchor_y = f0->y;
+            last_single_x = f0->x;
+            last_single_y = f0->y;
+        }
+        cursor_unlocked = false;
+        acc_dx = 0;
+        acc_dy = 0;
+        acc_scroll_y = 0;
+
+        if (active_now == 1 && phys_buttons == 0U && tap_wait_drag && f0 != NULL &&
+            now_ms >= last_tap_ms && (now_ms - last_tap_ms) <= TP_DOUBLE_TAP_MS &&
+            iabs32(f0->x - last_tap_x) <= TP_DOUBLE_TAP_RADIUS &&
+            iabs32(f0->y - last_tap_y) <= TP_DOUBLE_TAP_RADIUS) {
+            tap_dragging = true;
+            tap_wait_drag = false;
+            tap_armed = false;
+        } else {
+            tap_wait_drag = false;
+            tap_dragging = false;
+            if (phys_buttons == 0U) {
+                tap_armed = true;
+                tap_max_fingers = active_now;
+                tap_start_ms = now_ms;
+                tap_max_disp = 0;
+            } else {
+                tap_armed = false;
+            }
+        }
+    } else if (active_now != prev_active_count) {
+        if (prev_active_count >= 2 && active_now < 2) {
+            scroll_cooldown_until = now_ms + TP_SCROLL_COOLDOWN;
+        }
+        if (active_now >= 2) {
+            tap_dragging = false;
+            tap_wait_drag = false;
+            if (active_now > tap_max_fingers) { tap_max_fingers = active_now; }
+        } else if (active_now == 0) {
+            tap_dragging = false;
+        }
+        struct tp_finger *f0 = first_active_finger();
+        if (f0 != NULL) {
+            anchor_x = f0->x;
+            anchor_y = f0->y;
+            f0->prev_x = f0->x;
+            f0->prev_y = f0->y;
+        }
+        cursor_unlocked = false;
+        acc_dx = 0;
+        acc_dy = 0;
+        acc_scroll_y = 0;
     }
 
+    if (phys_buttons != 0U) {
+        tap_armed = false;
+        tap_wait_drag = false;
+        tap_dragging = false;
+    }
+
+    uint8_t eff_buttons = phys_buttons | (tap_dragging ? EAGLEOS_MOUSE_BTN_LEFT : 0U);
     int16_t emit_dx = 0;
     int16_t emit_dy = 0;
     int8_t  emit_dz = 0;
 
-    if (active_now != prev_active_count) {
-        /* Finger count changed: settle 2 frames on touchdown/transition so tapping
-         * or landing a 2nd finger NEVER causes the cursor to jump down-then-up! */
-        if (prev_active_count >= 2 && active_now < 2) {
-            scroll_cooldown_until = now_ms + TP_SCROLL_COOLDOWN;
-        }
-        settle_frames = (active_now > 0) ? 2 : 0;
-        acc_dx = 0;
-        acc_dy = 0;
-        acc_scroll_y = 0;
-    } else if (settle_frames > 0) {
-        settle_frames--;
-        /* Keep tap motion tally honest even while settling */
-        for (size_t i = 0U; i < TP_MAX_TRACKED; i++) {
-            if (fingers[i].active && fingers[i].prev_active) {
-                int32_t d = iabs32(fingers[i].x - fingers[i].prev_x) +
-                            iabs32(fingers[i].y - fingers[i].prev_y);
-                if (d < TP_MAX_STEP_JUMP) { tap_total_move += d; }
+    if (active_now == 1 && prev_active_count == 1) {
+        struct tp_finger *f = first_active_finger();
+        if (f != NULL && f->prev_active && now_ms >= scroll_cooldown_until) {
+            last_single_x = f->x;
+            last_single_y = f->y;
+
+            int32_t disp = iabs32(f->x - anchor_x) + iabs32(f->y - anchor_y);
+            if (disp > tap_max_disp) { tap_max_disp = disp; }
+
+            int32_t dz_thresh = (tap_dragging || phys_buttons != 0U)
+                                    ? TP_DRAG_DEADZONE : TP_MOVE_DEADZONE;
+            if (!cursor_unlocked) {
+                if (disp >= dz_thresh ||
+                    (now_ms >= tap_start_ms && (now_ms - tap_start_ms) >= 160ULL)) {
+                    cursor_unlocked = true;
+                    f->prev_x = f->x;
+                    f->prev_y = f->y;
+                }
             }
-        }
-    } else if (active_now == 1) {
-        if (now_ms >= scroll_cooldown_until) {
-            for (size_t i = 0U; i < TP_MAX_TRACKED; i++) {
-                if (fingers[i].active && fingers[i].prev_active) {
-                    int32_t raw_dx = fingers[i].x - fingers[i].prev_x;
-                    int32_t raw_dy = fingers[i].y - fingers[i].prev_y;
-                    if (iabs32(raw_dx) <= TP_MAX_STEP_JUMP && iabs32(raw_dy) <= TP_MAX_STEP_JUMP) {
-                        tap_total_move += iabs32(raw_dx) + iabs32(raw_dy);
-                        acc_dx += raw_dx * TP_CURSOR_NUM;
-                        acc_dy += raw_dy * TP_CURSOR_NUM;
-                        emit_dx = (int16_t)(acc_dx / TP_CURSOR_DEN);
-                        emit_dy = (int16_t)(acc_dy / TP_CURSOR_DEN);
-                        acc_dx -= (int32_t)emit_dx * TP_CURSOR_DEN;
-                        acc_dy -= (int32_t)emit_dy * TP_CURSOR_DEN;
-                    }
-                    break;
+
+            if (cursor_unlocked) {
+                int32_t raw_dx = f->x - f->prev_x;
+                int32_t raw_dy = f->y - f->prev_y;
+                if (iabs32(raw_dx) <= TP_MAX_STEP_JUMP && iabs32(raw_dy) <= TP_MAX_STEP_JUMP) {
+                    acc_dx += raw_dx * TP_CURSOR_NUM;
+                    acc_dy += raw_dy * TP_CURSOR_NUM;
+                    emit_dx = (int16_t)(acc_dx / TP_CURSOR_DEN);
+                    emit_dy = (int16_t)(acc_dy / TP_CURSOR_DEN);
+                    acc_dx -= (int32_t)emit_dx * TP_CURSOR_DEN;
+                    acc_dy -= (int32_t)emit_dy * TP_CURSOR_DEN;
                 }
             }
         }
-    } else if (active_now == 2) {
+    } else if (active_now == 2 && prev_active_count == 2) {
         int32_t sum_dy = 0, sum_dx = 0, moved = 0;
         for (size_t i = 0U; i < TP_MAX_TRACKED; i++) {
             if (fingers[i].active && fingers[i].prev_active) {
@@ -211,8 +290,7 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
         if (moved > 0) {
             int32_t avg_dx = sum_dx / moved;
             int32_t avg_dy = sum_dy / moved;
-            tap_total_move += iabs32(avg_dx) + iabs32(avg_dy);
-            /* Only scroll when vertical intent dominates or matches horizontal jitter */
+            tap_max_disp += iabs32(avg_dx) + iabs32(avg_dy);
             if (iabs32(avg_dy) * 2 >= iabs32(avg_dx)) {
                 acc_scroll_y += avg_dy;
                 int32_t ticks = acc_scroll_y / TP_SCROLL_STEP;
@@ -228,26 +306,32 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
     }
 
     if (tp_emit != NULL &&
-        (emit_dx != 0 || emit_dy != 0 || emit_dz != 0 || buttons != prev_buttons)) {
-        tp_emit(emit_dx, emit_dy, emit_dz, buttons);
+        (emit_dx != 0 || emit_dy != 0 || emit_dz != 0 || eff_buttons != prev_eff_buttons)) {
+        tp_emit(emit_dx, emit_dy, emit_dz, eff_buttons);
     }
 
     if (prev_active_count > 0 && active_now == 0) {
-        if (tap_armed && buttons == 0U && prev_buttons == 0U &&
+        if (tap_armed && eff_buttons == 0U && prev_eff_buttons == 0U &&
             now_ms >= tap_start_ms && (now_ms - tap_start_ms) <= TP_TAP_MAX_MS &&
-            tap_total_move <= TP_TAP_MAX_MOVE && tp_emit != NULL) {
-            uint8_t tap_btn = (tap_max_fingers >= 2)
-                                  ? EAGLEOS_MOUSE_BTN_RIGHT
-                                  : EAGLEOS_MOUSE_BTN_LEFT;
-            tp_emit(0, 0, 0, tap_btn);
-            tp_emit(0, 0, 0, 0U);
+            tap_max_disp <= TP_TAP_MAX_DISP && tp_emit != NULL) {
+            if (tap_max_fingers >= 2) {
+                tp_emit(0, 0, 0, EAGLEOS_MOUSE_BTN_RIGHT);
+                tp_emit(0, 0, 0, 0U);
+            } else {
+                tp_emit(0, 0, 0, EAGLEOS_MOUSE_BTN_LEFT);
+                tp_emit(0, 0, 0, 0U);
+                tap_wait_drag = true;
+                last_tap_ms = now_ms;
+                last_tap_x = last_single_x;
+                last_tap_y = last_single_y;
+            }
         }
         tap_armed = false;
         tap_max_fingers = 0;
-        tap_total_move = 0;
+        tap_max_disp = 0;
     }
 
-    prev_buttons = buttons;
+    prev_eff_buttons = eff_buttons;
     prev_active_count = active_now;
 }
 
@@ -267,8 +351,8 @@ void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms)
         int16_t dx = (int16_t)hid_extract_field(payload, plen, &tp_layout.mouse_x);
         int16_t dy = (int16_t)hid_extract_field(payload, plen, &tp_layout.mouse_y);
         int8_t  dz = (int8_t)hid_extract_field(payload, plen, &tp_layout.mouse_wheel);
-        if (dx != 0 || dy != 0 || dz != 0 || btns != prev_buttons) {
-            prev_buttons = btns;
+        if (dx != 0 || dy != 0 || dz != 0 || btns != prev_eff_buttons) {
+            prev_eff_buttons = btns;
             tp_emit(dx, dy, dz, btns);
         }
         return;
@@ -302,8 +386,6 @@ void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms)
         c.y = hid_extract_field(payload, plen, &sl->y);
 
         if (ccount > 0) {
-            /* If a previous partial serial frame has the same scan_time and a different cid,
-             * append to it (some ALPS firmwares repeat ccount on packet 2!). */
             bool same_frame = (serial_expected > 1U && serial_got > 0U &&
                                serial_got < serial_expected &&
                                tp_layout.scan_time.present && stime == serial_scan_time &&
@@ -315,11 +397,9 @@ void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms)
                 serial_scan_time = stime;
             }
         } else if (serial_expected == 0U) {
-            /* Pure button/release packet with ccount == 0 */
             process_complete_frame(&c, 1U, btns, now_ms);
             return;
         } else if (tp_layout.scan_time.present && stime != serial_scan_time) {
-            /* Orphaned continuation from a different scan_time: discard stale partial */
             serial_expected = 0U;
             serial_got = 0U;
             return;

@@ -37,8 +37,8 @@ struct hid_touchpad_layout {
     uint16_t ptp_payload_bytes;
     uint8_t slot_count;
     struct hid_contact_layout slots[HID_MAX_SLOTS];
-    struct hid_bitfield scan_time;     /* 0x0D:0x56 */
-    struct hid_bitfield contact_count; /* 0x0D:0x54 */
+    struct hid_bitfield scan_time;
+    struct hid_bitfield contact_count;
     struct hid_bitfield btn_left;
     struct hid_bitfield btn_right;
     struct hid_bitfield btn_middle;
@@ -64,23 +64,23 @@ struct i2c_hid_status {
     uint16_t w_input_reg;
     uint16_t w_cmd_reg;
     uint16_t w_data_reg;
-    int32_t  last_err;
-    uint32_t last_tx_abrt;
-    bool     use_input_reg_read;
-    bool     poller_stopped;
+    uint32_t irq_gsi;
+    bool irq_active_low;
+    bool irq_level_trig;
     bool ptp_mode_active;
     uint8_t last_rid;
-    uint8_t last_pkt_len;
-    uint8_t last_pkt[14];
     uint8_t ring_pkts[4][14];
     uint8_t ring_lens[4];
     uint8_t ring_count;
-    uint64_t xfer_errors;
+    uint64_t irqs_rx;
     uint64_t reports_rx;
     uint64_t ptp_reports;
     uint64_t mouse_reports;
     uint64_t scroll_events;
     uint64_t events_emitted;
+    uint64_t xfer_errors;
+    int32_t last_err;
+    uint32_t last_tx_abrt;
 };
 
 bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_touchpad_layout *out);
@@ -93,6 +93,7 @@ void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms)
 
 bool i2c_hid_init(bool verbose);
 bool i2c_hid_start_thread(void);
+void i2c_hid_handle_irq(void);
 bool i2c_hid_get_status(struct i2c_hid_status *out);
 
 #endif

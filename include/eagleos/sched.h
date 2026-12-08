@@ -91,6 +91,8 @@ void sched_sleep_ms(uint64_t milliseconds);
 void sched_wait_console(void);
 void sched_wait_console_timeout(uint64_t deadline_tick, bool has_deadline);
 void sched_wake_console(void);
+void sched_wait_i2c_hid(void);
+void sched_wake_i2c_hid(void);
 void sched_on_tick(void);
 void sched_reap_zombies(void);
 

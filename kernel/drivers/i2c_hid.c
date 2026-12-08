@@ -1,14 +1,19 @@
 /*
- * EagleOS v0.12.1 I2C-HID v1.0 Transport Driver
- * Proper reset-sentinel wait, verified PTP mode switching (with automatic
- * re-assertion if Mouse Mode 0x01 arrives), stale-packet deduplication,
- * and rich live telemetry for the `i2c` diagnostic command.
+ * EagleOS v0.12.2 Interrupt-Driven I2C-HID v1.0 Transport Driver
+ * Uses real IOAPIC Direct-IRQ (e.g. GSI 51 on Dell Sunrise Point-LP DELL081A:00)
+ * with IRQF_ONESHOT-style level-triggered mask/wake/read/unmask threading:
+ *   - 0 unsolicited I2C reads while idle
+ *   - Sub-millisecond wakeup when touchpad asserts INT# LOW
+ *   - Automatic multi-packet draining while INT# stays LOW
  */
 #include <eagleos/i2c_hid.h>
 #include <eagleos/acpi.h>
 #include <eagleos/console.h>
 #include <eagleos/heap.h>
 #include <eagleos/i2c.h>
+#include <eagleos/ioapic.h>
+#include <eagleos/irq.h>
+#include <eagleos/lapic.h>
 #include <eagleos/mouse.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
@@ -48,6 +53,7 @@ static struct i2c_hid_desc hid_desc;
 static struct hid_touchpad_layout hid_layout;
 static bool hid_verbose = false;
 static bool hid_thread_started = false;
+static volatile uint32_t hid_irq_pending = 0U;
 
 static void hid_log(const char *msg)
 {
@@ -66,6 +72,21 @@ static void hid_log_hex16(uint16_t v)
     buf[5] = hex[v & 0xFU];
     buf[6] = '\0';
     hid_log(buf);
+}
+
+static void hid_log_dec(uint32_t v)
+{
+    char tmp[12];
+    int n = 0;
+    if (v == 0U) { hid_log("0"); return; }
+    while (v > 0U && n < 11) {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    char out[12];
+    for (int i = 0; i < n; i++) { out[i] = tmp[n - 1 - i]; }
+    out[n] = '\0';
+    hid_log(out);
 }
 
 static void hid_delay_ms(uint32_t ms)
@@ -167,6 +188,11 @@ bool i2c_hid_init(bool verbose)
     memset(&hid_status, 0, sizeof(hid_status));
     memset(&hid_desc, 0, sizeof(hid_desc));
     memset(&hid_layout, 0, sizeof(hid_layout));
+    hid_irq_pending = 0U;
+
+    if (!irq_is_apic_mode() || !ioapic_is_initialized()) {
+        return false;
+    }
 
     size_t n_buses = i2c_bus_count();
     if (n_buses == 0U) { return false; }
@@ -175,6 +201,9 @@ bool i2c_hid_init(bool verbose)
     size_t found_bus = 0U;
     uint8_t found_addr = 0U;
     uint16_t found_reg = 0U;
+    uint32_t found_gsi = 0U;
+    bool found_alow = true;
+    bool found_lvl = true;
 
     struct acpi_i2c_hint hints[ACPI_MAX_I2C_HINTS];
     size_t nhints = acpi_get_i2c_hid_hints(hints, ACPI_MAX_I2C_HINTS);
@@ -185,6 +214,9 @@ bool i2c_hid_init(bool verbose)
                 found = true;
                 found_bus = hints[h].bus_hint;
                 found_addr = hints[h].addr;
+                found_gsi = hints[h].irq_gsi;
+                found_alow = hints[h].irq_active_low;
+                found_lvl = hints[h].irq_level_trig;
             }
         } else {
             for (size_t b = 0U; b < n_buses && !found; b++) {
@@ -192,6 +224,9 @@ bool i2c_hid_init(bool verbose)
                     found = true;
                     found_bus = b;
                     found_addr = hints[h].addr;
+                    found_gsi = hints[h].irq_gsi;
+                    found_alow = hints[h].irq_active_low;
+                    found_lvl = hints[h].irq_level_trig;
                 }
             }
         }
@@ -210,26 +245,36 @@ bool i2c_hid_init(bool verbose)
 
     if (!found) { return false; }
 
+    /* Known-good Intel Sunrise Point-LP Dell ALPS 044E:120A Direct IOAPIC GSI 51 fallback */
+    if (found_gsi == 0U && hid_desc.wVendorID == 0x044EU && hid_desc.wProductID == 0x120AU) {
+        found_gsi = 51U;
+        found_alow = true;
+        found_lvl = true;
+    }
+
     hid_log("  [i2c-hid] Found VID="); hid_log_hex16(hid_desc.wVendorID);
     hid_log(" PID="); hid_log_hex16(hid_desc.wProductID);
     hid_log(" addr="); hid_log_hex16(found_addr);
     hid_log(" reg="); hid_log_hex16(found_reg);
+    hid_log(" GSI="); hid_log_dec(found_gsi);
     hid_log("\n");
 
-    /* Power ON + RESET, then poll up to 120 ms until reset sentinel 0x0000 is drained */
+    /* Require a valid IOAPIC GSI so we NEVER stall the touchpad with unsolicited polling! */
+    if (found_gsi == 0U ||
+        !ioapic_route_gsi(found_gsi, (uint8_t)IRQ_I2C_HID_VECTOR, lapic_get_id(),
+                          found_alow, found_lvl, true /* keep masked until thread starts */)) {
+        hid_log("  [i2c-hid] No routable IOAPIC GSI; keeping PS/2 mouse active.\n");
+        return false;
+    }
+
+    /* Power ON + RESET, then drain 0x0000 reset sentinel */
     (void)i2c_hid_send_cmd(found_bus, found_addr, 0x00U, I2C_HID_OPCODE_SET_PWR);
     hid_delay_ms(10U);
     (void)i2c_hid_send_cmd(found_bus, found_addr, 0x00U, I2C_HID_OPCODE_RESET);
     hid_delay_ms(60U);
 
-    for (int tries = 0; tries < 10; tries++) {
-        uint8_t sentinel[2] = { 0xFFU, 0xFFU };
-        if (i2c_xfer(found_bus, found_addr, NULL, 0U, sentinel, 2U) == 0 &&
-            sentinel[0] == 0x00U && sentinel[1] == 0x00U) {
-            break;
-        }
-        hid_delay_ms(10U);
-    }
+    uint8_t sentinel[2] = { 0xFFU, 0xFFU };
+    (void)i2c_xfer(found_bus, found_addr, NULL, 0U, sentinel, 2U);
 
     uint16_t rlen = hid_desc.wReportDescLength;
     uint8_t *rdesc = (uint8_t *)kmalloc(rlen);
@@ -253,7 +298,7 @@ bool i2c_hid_init(bool verbose)
     }
 
     bool ptp_ok = i2c_hid_enable_ptp_mode(found_bus, found_addr);
-    hid_delay_ms(10U);
+    hid_delay_ms(5U);
 
     touchpad_init(&hid_layout, on_touchpad_emit);
 
@@ -268,48 +313,29 @@ bool i2c_hid_init(bool verbose)
     hid_status.w_input_reg = hid_desc.wInputRegister;
     hid_status.w_cmd_reg = hid_desc.wCommandRegister;
     hid_status.w_data_reg = hid_desc.wDataRegister;
+    hid_status.irq_gsi = found_gsi;
+    hid_status.irq_active_low = found_alow;
+    hid_status.irq_level_trig = found_lvl;
     hid_status.ptp_mode_active = ptp_ok;
 
-    hid_log(ptp_ok ? "  [i2c-hid] Precision Touchpad multi-touch mode ENABLED.\n"
-                   : "  [i2c-hid] Mouse compatibility mode enabled.\n");
+    hid_log(ptp_ok ? "  [i2c-hid] Precision Touchpad IRQ mode ENABLED (zero-poll).\n"
+                   : "  [i2c-hid] Mouse IRQ mode enabled.\n");
     return true;
 }
 
-static int i2c_hid_read_input_raw(uint8_t *buf, size_t read_len)
+/* Top-half hardware interrupt handler (runs in irq_dispatch with cli active). */
+void i2c_hid_handle_irq(void)
 {
-    int rc;
-    if (hid_status.use_input_reg_read) {
-        uint8_t ireg[2] = {
-            (uint8_t)(hid_desc.wInputRegister & 0xFFU),
-            (uint8_t)((hid_desc.wInputRegister >> 8) & 0xFFU)
-        };
-        rc = i2c_xfer(hid_status.bus_idx, hid_status.addr7, ireg, 2U, buf, read_len);
-    } else {
-        rc = i2c_xfer(hid_status.bus_idx, hid_status.addr7, NULL, 0U, buf, read_len);
-        if (rc != 0 && hid_status.reports_rx == 0ULL) {
-            uint8_t ireg[2] = {
-                (uint8_t)(hid_desc.wInputRegister & 0xFFU),
-                (uint8_t)((hid_desc.wInputRegister >> 8) & 0xFFU)
-            };
-            int rc2 = i2c_xfer(hid_status.bus_idx, hid_status.addr7, ireg, 2U, buf, read_len);
-            if (rc2 == 0) {
-                hid_status.use_input_reg_read = true;
-                return 0;
-            }
-            rc = rc2;
-        }
-    }
-    if (rc != 0) {
-        hid_status.last_err = (int32_t)rc;
-        struct i2c_bus_info bi;
-        if (i2c_get_bus_info(hid_status.bus_idx, &bi)) {
-            hid_status.last_tx_abrt = bi.tx_abrt_last;
-        }
-    }
-    return rc;
+    if (!hid_status.online || hid_status.irq_gsi == 0U) { return; }
+    /* IRQF_ONESHOT: mask level-triggered GSI before LAPIC EOI to prevent storms */
+    (void)ioapic_set_gsi_mask(hid_status.irq_gsi, true);
+    hid_status.irqs_rx++;
+    __atomic_store_n(&hid_irq_pending, 1U, __ATOMIC_RELEASE);
+    sched_wake_i2c_hid();
 }
 
-static void i2c_hid_poll_loop(void *arg)
+/* Bottom-half threaded IRQ service routine: ONLY reads I2C when INT# asserted! */
+static void i2c_hid_irq_thread(void *arg)
 {
     (void)arg;
     size_t read_len = hid_desc.wMaxInputLength;
@@ -317,77 +343,74 @@ static void i2c_hid_poll_loop(void *arg)
     if (read_len > 64U) { read_len = 64U; }
 
     uint8_t buf[64];
-    uint8_t prev_buf[64];
-    size_t prev_len = 0U;
     bool ps2_muted = false;
     uint32_t reassert_budget = 5U;
-    uint32_t consec_errs = 0U;
+
+    /* Unmask IOAPIC GSI now that our bottom-half thread is alive! */
+    __atomic_store_n(&hid_irq_pending, 0U, __ATOMIC_RELEASE);
+    (void)ioapic_set_gsi_mask(hid_status.irq_gsi, false);
 
     for (;;) {
-        for (int burst = 0; burst < 6; burst++) {
-            memset(buf, 0, read_len);
-            if (i2c_hid_read_input_raw(buf, read_len) != 0) {
-                hid_status.xfer_errors++;
-                consec_errs++;
-                break;
-            }
-            consec_errs = 0U;
+        while (__atomic_load_n(&hid_irq_pending, __ATOMIC_ACQUIRE) == 0U) {
+            sched_wait_i2c_hid();
+        }
 
+        /* Service the asserted interrupt (GSI is currently masked by top-half) */
+        memset(buf, 0, read_len);
+        int rc = i2c_xfer(hid_status.bus_idx, hid_status.addr7, NULL, 0U, buf, read_len);
+        if (rc != 0) {
+            hid_status.xfer_errors++;
+            hid_status.last_err = (int32_t)rc;
+            struct i2c_bus_info bi;
+            if (i2c_get_bus_info(hid_status.bus_idx, &bi)) {
+                hid_status.last_tx_abrt = bi.tx_abrt_last;
+            }
+        } else {
             uint16_t pkt_len = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-            if (pkt_len == 0U || pkt_len == 0xFFFFU || pkt_len < 3U || pkt_len > hid_desc.wMaxInputLength) {
-                break;
-            }
-            size_t avail = (pkt_len <= read_len) ? (size_t)pkt_len : read_len;
-            if (avail == prev_len && memcmp(buf, prev_buf, avail) == 0) { break; }
-            memcpy(prev_buf, buf, avail);
-            prev_len = avail;
+            if (pkt_len >= 3U && pkt_len <= hid_desc.wMaxInputLength) {
+                size_t avail = (pkt_len <= read_len) ? (size_t)pkt_len : read_len;
+                uint8_t rid = buf[2];
 
-            uint8_t rid = buf[2];
-            hid_status.reports_rx++;
-            hid_status.last_rid = rid;
-            hid_status.last_pkt_len = (uint8_t)avail;
-            size_t copy_diag = (avail < sizeof(hid_status.last_pkt)) ? avail : sizeof(hid_status.last_pkt);
-            memcpy(hid_status.last_pkt, buf, copy_diag);
-            uint8_t rslot = (uint8_t)(hid_status.reports_rx & 3U);
-            memcpy(hid_status.ring_pkts[rslot], buf, copy_diag);
-            hid_status.ring_lens[rslot] = (uint8_t)copy_diag;
-            if (hid_status.ring_count < 4U) { hid_status.ring_count++; }
+                uint8_t rslot = (uint8_t)(hid_status.reports_rx & 3U);
+                hid_status.reports_rx++;
+                hid_status.last_rid = rid;
+                size_t copy_diag = (avail < sizeof(hid_status.ring_pkts[0]))
+                                       ? avail : sizeof(hid_status.ring_pkts[0]);
+                memcpy(hid_status.ring_pkts[rslot], buf, copy_diag);
+                hid_status.ring_lens[rslot] = (uint8_t)copy_diag;
+                if (hid_status.ring_count < 4U) { hid_status.ring_count++; }
 
-            if (hid_layout.has_ptp && rid == hid_layout.ptp_report_id) {
-                hid_status.ptp_reports++;
-            } else if (hid_layout.has_mouse && rid == hid_layout.mouse_report_id) {
-                hid_status.mouse_reports++;
-                if (hid_layout.has_ptp && reassert_budget > 0U) {
-                    reassert_budget--;
-                    (void)i2c_hid_enable_ptp_mode(hid_status.bus_idx, hid_status.addr7);
+                if (hid_layout.has_ptp && rid == hid_layout.ptp_report_id) {
+                    hid_status.ptp_reports++;
+                } else if (hid_layout.has_mouse && rid == hid_layout.mouse_report_id) {
+                    hid_status.mouse_reports++;
+                    if (hid_layout.has_ptp && reassert_budget > 0U) {
+                        reassert_budget--;
+                        (void)i2c_hid_enable_ptp_mode(hid_status.bus_idx, hid_status.addr7);
+                    }
                 }
-            }
 
-            if (!ps2_muted) {
-                mouse_set_ps2_suppressed(true);
-                ps2_muted = true;
+                if (!ps2_muted) {
+                    mouse_set_ps2_suppressed(true);
+                    ps2_muted = true;
+                }
+
+                uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+                touchpad_process_report(buf + 2U, avail - 2U, now_ms);
             }
-            uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
-            touchpad_process_report(buf + 2U, avail - 2U, now_ms);
         }
 
-        if (hid_status.reports_rx == 0ULL && consec_errs >= 150U) {
-            if (hid_layout.has_input_mode) {
-                (void)i2c_hid_set_feature_byte(hid_status.bus_idx, hid_status.addr7,
-                                               hid_layout.input_mode_report_id, 0x00U);
-            }
-            mouse_set_ps2_suppressed(false);
-            hid_status.poller_stopped = true;
-            kthread_exit();
-        }
-        sched_sleep_ms(10ULL);
+        /* Clear pending flag BEFORE unmasking GSI so if INT# is still LOW
+         * (e.g. finger #2 waiting in FIFO), IOAPIC immediately re-triggers vector 48! */
+        __atomic_store_n(&hid_irq_pending, 0U, __ATOMIC_RELEASE);
+        (void)ioapic_set_gsi_mask(hid_status.irq_gsi, false);
     }
 }
 
 bool i2c_hid_start_thread(void)
 {
     if (!hid_status.online || hid_thread_started) { return false; }
-    int tid = kthread_create("i2c-hid", i2c_hid_poll_loop, NULL, false);
+    int tid = kthread_create("i2c-hid", i2c_hid_irq_thread, NULL, false);
     if (tid > 0) {
         hid_thread_started = true;
         return true;

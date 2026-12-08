@@ -18,5 +18,8 @@ bool ioapic_get_details(
     uint32_t *pin_count_out
 );
 bool ioapic_route_isa_irq(uint8_t isa_irq, uint8_t vector, uint8_t dest_lapic_id);
+bool ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t dest_lapic_id,
+                      bool active_low, bool level_triggered, bool initially_masked);
+bool ioapic_set_gsi_mask(uint32_t gsi, bool masked);
 
 #endif

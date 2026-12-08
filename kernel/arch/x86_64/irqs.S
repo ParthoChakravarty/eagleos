@@ -27,6 +27,7 @@ IRQ_STUB 12, 44
 IRQ_STUB 13, 45
 IRQ_STUB 14, 46
 IRQ_STUB 15, 47
+IRQ_STUB 16, 48
 
 .global irq_spurious
 .type irq_spurious, @function

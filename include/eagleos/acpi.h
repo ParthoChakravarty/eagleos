@@ -47,6 +47,9 @@ struct acpi_i2c_hint {
     uint8_t bus_hint;     /* 0..3 for I2C0..I2C3, 0xFF if unknown */
     uint8_t addr;         /* 7-bit I2C slave address */
     uint16_t hid_desc_reg;/* 0xFFFF if unknown */
+    uint32_t irq_gsi;     /* 0 if unknown, else IOAPIC GSI (e.g. 51) */
+    bool irq_active_low;
+    bool irq_level_trig;
     char device_id[12];   /* e.g. "DELL081A" or "PNP0C50" */
 };
 

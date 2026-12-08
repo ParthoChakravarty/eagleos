@@ -8,7 +8,8 @@
 #define IRQ_TIMER_VECTOR 32U
 #define IRQ_KBD_VECTOR   33U
 #define IRQ_COM1_VECTOR  36U
-#define IRQ_MOUSE_VECTOR 44U
+#define IRQ_MOUSE_VECTOR   44U
+#define IRQ_I2C_HID_VECTOR 48U
 
 void irq_init(void);
 void irq_set_apic_mode(bool enabled);

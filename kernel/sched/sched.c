@@ -49,6 +49,7 @@ struct kthread {
     bool is_user;
     bool is_thread_leader;
     bool waiting_console;
+    bool waiting_i2c_hid;
     bool waiting_child;
     bool waiting_futex;
     bool futex_timed_out;
@@ -83,6 +84,7 @@ static size_t current_slot = 0;
 static size_t idle_slot = 1;
 static uint32_t next_tid = 1;
 static volatile uint32_t console_wake_seq = 0;
+static volatile uint32_t i2c_hid_wake_seq = 0;
 static bool sched_ready = false;
 
 static void schedule_locked(void);
@@ -1560,6 +1562,35 @@ void sched_wait_console_timeout(uint64_t deadline_tick, bool has_deadline)
 void sched_wait_console(void)
 {
     sched_wait_console_timeout(0ULL, false);
+}
+
+void sched_wait_i2c_hid(void)
+{
+    if (!sched_ready) { __asm__ volatile ("sti\n\thlt" ::: "memory"); return; }
+    uint32_t seq_before = __atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE);
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    if (__atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
+        !sched_has_pending_fatal_signal()) {
+        threads[current_slot].waiting_i2c_hid = true;
+        threads[current_slot].state = KTHREAD_BLOCKED;
+        schedule_locked();
+        threads[current_slot].waiting_i2c_hid = false;
+    }
+    spinlock_irq_restore(&sched_lock, flags);
+}
+
+void sched_wake_i2c_hid(void)
+{
+    if (!sched_ready) { return; }
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    __atomic_add_fetch(&i2c_hid_wake_seq, 1U, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_i2c_hid) {
+            threads[i].waiting_i2c_hid = false;
+            threads[i].state = KTHREAD_READY;
+        }
+    }
+    spinlock_irq_restore(&sched_lock, flags);
 }
 
 void sched_wake_console(void)

@@ -991,18 +991,23 @@ void ui_win_end_frame(struct ui_window *w)
 int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
 {
     if (!w || w->sock_fd < 0 || !out) { return -1; }
-    struct pollfd pfd = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr < 0) { return (errno == EINTR) ? 0 : -1; }
-    if (pr == 0) { return 0; }
-    if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
-        return -1;
+
+    if (w->has_pending_msg) {
+        *out = w->pending_msg;
+        w->has_pending_msg = false;
+    } else {
+        struct pollfd pfd = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, timeout_ms);
+        if (pr < 0) { return (errno == EINTR) ? 0 : -1; }
+        if (pr == 0) { return 0; }
+        if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            return -1;
+        }
+        if (!recv_all(w->sock_fd, out, sizeof(*out))) { return -1; }
     }
-    if (!recv_all(w->sock_fd, out, sizeof(*out))) { return -1; }
     if (out->magic != EAGLE_WM_MAGIC) { return -1; }
 
     if (out->type == WM_MSG_RESIZE) {
-        /* Drain any newer queued WM_MSG_RESIZE so rapid drags only remap once */
         for (int burst = 0; burst < 16; burst++) {
             struct pollfd np = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
             if (poll(&np, 1, 0) <= 0 || (np.revents & POLLIN) == 0) { break; }
@@ -1013,15 +1018,13 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
             if (peek.type == WM_MSG_RESIZE) {
                 *out = peek;
             } else {
-                (void)remap_window_shm(w, out->a, out->b, out->text);
-                *out = peek;
+                w->pending_msg = peek;
+                w->has_pending_msg = true;
                 break;
             }
         }
-        if (out->type == WM_MSG_RESIZE) {
-            (void)remap_window_shm(w, out->a, out->b, out->text);
-            return 1;
-        }
+        (void)remap_window_shm(w, out->a, out->b, out->text);
+        return 1;
     }
 
     if (out->type == WM_MSG_FOCUS) {
@@ -1029,38 +1032,31 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
     } else if (out->type == WM_MSG_MOUSE) {
         w->input.mx = out->a;
         w->input.my = out->b;
-        w->input.buttons = (uint8_t)out->c;
+        uint8_t new_btn = (uint8_t)out->c;
+        bool btn_changed = (new_btn != w->input.prev_buttons);
+        w->input.buttons = new_btn;
         int32_t dz_sum = out->d;
-        for (int burst = 0; burst < 24; burst++) {
-            struct pollfd np = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
-            if (poll(&np, 1, 0) <= 0 || (np.revents & POLLIN) == 0) { break; }
-            struct eagle_wm_msg peek;
-            if (!recv_all(w->sock_fd, &peek, sizeof(peek)) || peek.magic != EAGLE_WM_MAGIC) {
-                break;
-            }
-            if (peek.type == WM_MSG_MOUSE && (uint8_t)peek.c == w->input.buttons) {
-                w->input.mx = peek.a;
-                w->input.my = peek.b;
-                dz_sum += peek.d;
-                out->a = peek.a;
-                out->b = peek.b;
-                out->d = dz_sum;
-            } else {
-                *out = peek;
-                if (peek.type == WM_MSG_FOCUS) { w->input.focused = (peek.a != 0); }
-                else if (peek.type == WM_MSG_RESIZE) { (void)remap_window_shm(w, peek.a, peek.b, peek.text); }
-                else if (peek.type == WM_MSG_MOUSE) {
+
+        if (!btn_changed) {
+            for (int burst = 0; burst < 24; burst++) {
+                struct pollfd np = { .fd = w->sock_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&np, 1, 0) <= 0 || (np.revents & POLLIN) == 0) { break; }
+                struct eagle_wm_msg peek;
+                if (!recv_all(w->sock_fd, &peek, sizeof(peek)) || peek.magic != EAGLE_WM_MAGIC) {
+                    break;
+                }
+                if (peek.type == WM_MSG_MOUSE && (uint8_t)peek.c == new_btn) {
                     w->input.mx = peek.a;
                     w->input.my = peek.b;
-                    w->input.buttons = (uint8_t)peek.c;
                     dz_sum += peek.d;
-                } else if (peek.type == WM_MSG_KEY) {
-                    w->input.key_pressed = (peek.b == EAGLEOS_KEY_STATE_PRESS);
-                    w->input.key_scancode = (uint16_t)peek.a;
-                    w->input.key_mods = (uint8_t)peek.c;
-                    w->input.key_cp = (uint32_t)peek.d;
+                    out->a = peek.a;
+                    out->b = peek.b;
+                    out->d = dz_sum;
+                } else {
+                    w->pending_msg = peek;
+                    w->has_pending_msg = true;
+                    break;
                 }
-                break;
             }
         }
         if (dz_sum > 120) { dz_sum = 120; }

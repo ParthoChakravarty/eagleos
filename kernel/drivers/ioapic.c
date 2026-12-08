@@ -57,6 +57,7 @@ bool ioapic_init(const struct acpi_apic_info *info)
 
         uint32_t ver = ioapic_read(mmio, IOAPIC_REG_VER);
         uint32_t pins = ((ver >> 16) & 0xFFU) + 1U;
+        if (pins > 120U) { pins = 120U; }
 
         /* Mask every redirection entry until explicitly routed. */
         for (uint32_t pin = 0; pin < pins; pin++) {
@@ -154,5 +155,53 @@ bool ioapic_route_isa_irq(uint8_t isa_irq, uint8_t vector, uint8_t dest_lapic_id
         }
     }
 
+    return false;
+}
+
+
+bool ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t dest_lapic_id,
+                      bool active_low, bool level_triggered, bool initially_masked)
+{
+    if (!ioapic_ready) { return false; }
+
+    for (size_t i = 0U; i < ioapic_count; i++) {
+        struct ioapic_device *dev = &ioapics[i];
+        if (gsi >= dev->gsi_base && gsi < dev->gsi_base + dev->pin_count) {
+            uint32_t pin = gsi - dev->gsi_base;
+            uint8_t reg_low = (uint8_t)(IOAPIC_REG_REDIR + pin * 2U);
+            uint8_t reg_high = (uint8_t)(reg_low + 1U);
+
+            uint32_t low = (uint32_t)vector;
+            if (active_low) { low |= IOAPIC_ACTIVE_LOW; }
+            if (level_triggered) { low |= IOAPIC_LEVEL_TRIG; }
+            uint32_t high = (uint32_t)dest_lapic_id << 24;
+
+            ioapic_write(dev->mmio, reg_low, low | IOAPIC_MASKED);
+            ioapic_write(dev->mmio, reg_high, high);
+            if (!initially_masked) {
+                ioapic_write(dev->mmio, reg_low, low);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ioapic_set_gsi_mask(uint32_t gsi, bool masked)
+{
+    if (!ioapic_ready) { return false; }
+
+    for (size_t i = 0U; i < ioapic_count; i++) {
+        struct ioapic_device *dev = &ioapics[i];
+        if (gsi >= dev->gsi_base && gsi < dev->gsi_base + dev->pin_count) {
+            uint32_t pin = gsi - dev->gsi_base;
+            uint8_t reg_low = (uint8_t)(IOAPIC_REG_REDIR + pin * 2U);
+            uint32_t low = ioapic_read(dev->mmio, reg_low);
+            if (masked) { low |= IOAPIC_MASKED; }
+            else { low &= ~IOAPIC_MASKED; }
+            ioapic_write(dev->mmio, reg_low, low);
+            return true;
+        }
+    }
     return false;
 }

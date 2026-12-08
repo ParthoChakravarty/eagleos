@@ -131,11 +131,16 @@ open-source software compiles cleanly for EagleOS.
   - Added ACPI DSDT/SSDT `I2cSerialBusV2` (`0x8E`) scanner (`kernel/drivers/acpi.c`), Microsoft I2C-HID v1.0 transport (`kernel/drivers/i2c_hid.c`), generic binary HID Report Descriptor parser (`kernel/drivers/hid_parser.c` verified directly against Dell ALPS `044E:120A`), and multi-touch gesture engine (`kernel/drivers/touchpad.c`: 1-finger cursor + tap-to-click, 2-finger smooth vertical scroll + 2-finger tap right-click, discrete PTP physical buttons + click-and-drag).
   - Added 100 Hz burst-draining `i2c-hid` kernel poller thread with automatic legacy PS/2 suppression once live I2C-HID packets arrive, `i2c` shell diagnostic command (`SYSCTL_I2CINFO`), and `noi2chid` Limine safe-boot option.
 
-- **v0.12.1 (Current — Bare-Metal Responsiveness, PAT Write-Combining, & Touchpad Gesture Stability)**:
+- **v0.12.1 (Bare-Metal Responsiveness, PAT Write-Combining, & Touchpad Gesture Stability)**:
   - Enabled x86-64 `IA32_PAT` Write-Combining (`WC`) on PAT1 (`kernel/mm/vmm.c`) so `/dev/fb0` VRAM blits run 10–30× faster on bare-metal Intel UEFI GOP framebuffers.
   - Replaced `cli` spinlocks in `kernel/drivers/i2c_dw.c` with an interrupt-friendly atomic bus lock and hot `IC_TAR`/`IC_ENABLE` fast path.
   - Upgraded `i2c_hid.c` + `touchpad.c`: 60–150 ms reset-sentinel drain, automatic PTP mode re-assertion on fallback `0x01` reports, stale-packet deduplication, 2-frame touchdown settle (eliminates tap jump), 80 ms post-scroll cooldown, `Scan Time` (`0x0D:0x56`) serial-frame pairing, and live raw-packet telemetry in `i2c`.
   - Upgraded `eagledm.c` to an 8-slot multi-rect dirty list with Dock hover-slot caching, and eliminated full-window TrueType repaints on idle mouse hover in `Terminal.app` and `Files.app`.
+
+- **v0.12.2 (Current — True IOAPIC Interrupt-Driven I2C-HID Precision Touchpad)**:
+  - Replaced 100 Hz I2C-HID polling with true **hardware IOAPIC level-triggered threaded IRQs** (`ioapic_route_gsi`, `ioapic_set_gsi_mask`, IDT vector `48`, ACPI Extended Interrupt `0x89` scanner + Sunrise Point-LP `DELL081A:00` GSI `51` support, and dedicated `sched_wait_i2c_hid`/`sched_wake_i2c_hid`).
+  - Top-half `i2c_hid_handle_irq()` masks GSI 51 (`IRQF_ONESHOT`) before LAPIC EOI and wakes the bottom-half thread instantly; bottom-half reads the exact 30-byte report and unmasks GSI 51—eliminating unsolicited I2C reads that stalled ALPS `044E:120A`.
+  - Baked in the `sh.c` `i2c` builtin fix, fast perimeter-only `eagledm` window shadows, and 1-frame touchdown settle.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

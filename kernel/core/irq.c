@@ -4,6 +4,7 @@
 #include <eagleos/idt.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/mouse.h>
+#include <eagleos/i2c_hid.h>
 #include <eagleos/lapic.h>
 #include <eagleos/pic.h>
 #include <eagleos/sched.h>
@@ -15,12 +16,14 @@ DECLARE_IRQ(0);  DECLARE_IRQ(1);  DECLARE_IRQ(2);  DECLARE_IRQ(3);
 DECLARE_IRQ(4);  DECLARE_IRQ(5);  DECLARE_IRQ(6);  DECLARE_IRQ(7);
 DECLARE_IRQ(8);  DECLARE_IRQ(9);  DECLARE_IRQ(10); DECLARE_IRQ(11);
 DECLARE_IRQ(12); DECLARE_IRQ(13); DECLARE_IRQ(14); DECLARE_IRQ(15);
+DECLARE_IRQ(16);
 
 extern void irq_spurious(void);
 
-static void (*const irq_stubs[16])(void) = {
+static void (*const irq_stubs[17])(void) = {
     irq0, irq1, irq2, irq3, irq4, irq5, irq6, irq7,
-    irq8, irq9, irq10, irq11, irq12, irq13, irq14, irq15
+    irq8, irq9, irq10, irq11, irq12, irq13, irq14, irq15,
+    irq16
 };
 
 static bool apic_mode = false;
@@ -29,7 +32,7 @@ void irq_init(void)
 {
     __asm__ volatile ("cli" ::: "memory");
 
-    for (uint8_t i = 0; i < 16; i++) {
+    for (uint8_t i = 0; i < 17; i++) {
         idt_set_gate((uint8_t)(IRQ_VECTOR_BASE + i), irq_stubs[i], 0);
     }
 
@@ -49,7 +52,7 @@ bool irq_is_apic_mode(void)
 
 void irq_dispatch(uint64_t vector)
 {
-    if (vector < 32 || vector > 47) {
+    if (vector < 32 || vector > 48) {
         __asm__ volatile ("cli" ::: "memory");
         serial_write("[FATAL] Invalid hardware interrupt vector.\n");
         for (;;) {
@@ -68,6 +71,8 @@ void irq_dispatch(uint64_t vector)
         serial_handle_irq();
     } else if (vector == IRQ_MOUSE_VECTOR) {
         mouse_handle_irq();
+    } else if (vector == IRQ_I2C_HID_VECTOR) {
+        i2c_hid_handle_irq();
     } else if (!apic_mode) {
         /* Unhandled legacy PIC lines are disabled so they cannot storm the CPU. */
         pic_mask(irq);

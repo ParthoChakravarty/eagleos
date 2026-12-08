@@ -228,13 +228,19 @@ static void parse_dsdt_s5(const uint8_t *dsdt, uint32_t length)
 }
 
 
-static void record_i2c_hint(uint8_t bus_hint, uint8_t addr, uint16_t hid_reg, const char *dev_id)
+static void record_i2c_hint(uint8_t bus_hint, uint8_t addr, uint16_t hid_reg,
+                            uint32_t gsi, bool active_low, bool level_trig, const char *dev_id)
 {
     if (addr < 0x08U || addr > 0x77U) { return; }
     for (size_t i = 0U; i < i2c_hint_count; i++) {
         if (i2c_hints[i].addr == addr && i2c_hints[i].bus_hint == bus_hint) {
             if (i2c_hints[i].hid_desc_reg == 0xFFFFU && hid_reg != 0xFFFFU) {
                 i2c_hints[i].hid_desc_reg = hid_reg;
+            }
+            if (i2c_hints[i].irq_gsi == 0U && gsi != 0U) {
+                i2c_hints[i].irq_gsi = gsi;
+                i2c_hints[i].irq_active_low = active_low;
+                i2c_hints[i].irq_level_trig = level_trig;
             }
             return;
         }
@@ -244,6 +250,9 @@ static void record_i2c_hint(uint8_t bus_hint, uint8_t addr, uint16_t hid_reg, co
     h->bus_hint = bus_hint;
     h->addr = addr;
     h->hid_desc_reg = hid_reg;
+    h->irq_gsi = gsi;
+    h->irq_active_low = active_low;
+    h->irq_level_trig = level_trig;
     size_t k = 0U;
     if (dev_id != NULL) {
         while (dev_id[k] != '\0' && k + 1U < sizeof(h->device_id)) {
@@ -290,7 +299,29 @@ static void scan_aml_for_i2c_hid(const uint8_t *aml, uint32_t length)
             }
         }
 
-        record_i2c_hint(bus_hint, (uint8_t)slave, 0xFFFFU, tag);
+        /* Scan nearby (+/- 384 bytes) for ACPI Extended Interrupt Descriptor (tag 0x89) */
+        uint32_t found_gsi = 0U;
+        bool found_alow = true;
+        bool found_lvl = true;
+        uint32_t iscan_start = (i > 384U) ? (i - 384U) : ACPI_SDT_HDR_LEN;
+        uint32_t iscan_end = (i + 384U < length) ? (i + 384U) : length;
+        for (uint32_t q = iscan_start; q + 9U <= iscan_end; q++) {
+            if (aml[q] != 0x89U) { continue; }
+            uint16_t ilen = read_u16(aml + q + 1U);
+            if (ilen < 6U || ilen > 32U || q + 3U + (uint32_t)ilen > length) { continue; }
+            uint8_t iflags = aml[q + 3U];
+            uint8_t icnt = aml[q + 4U];
+            if ((iflags & 0x01U) == 0U || icnt == 0U || icnt > 4U) { continue; }
+            uint32_t g = read_u32(aml + q + 5U);
+            if (g >= 16U && g < 120U) {
+                found_gsi = g;
+                found_lvl = ((iflags & 0x02U) == 0U);  /* bit 1: 0=Level, 1=Edge */
+                found_alow = ((iflags & 0x04U) != 0U); /* bit 2: 1=ActiveLow, 0=ActiveHigh */
+                break;
+            }
+        }
+
+        record_i2c_hint(bus_hint, (uint8_t)slave, 0xFFFFU, found_gsi, found_alow, found_lvl, tag);
     }
 }
 

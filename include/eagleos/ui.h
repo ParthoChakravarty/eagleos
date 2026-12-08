@@ -81,6 +81,8 @@ struct ui_window {
     char shm_path[96];
     struct ui_surface surf;
     struct ui_input_state input;
+    bool has_pending_msg;
+    struct eagle_wm_msg pending_msg;
 };
 
 /* ---- Surface & Clipping ---- */
