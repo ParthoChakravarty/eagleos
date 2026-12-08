@@ -79,6 +79,26 @@ static uint8_t serial_expected = 0U;
 static uint8_t serial_got = 0U;
 static uint8_t serial_buttons = 0U;
 static uint16_t serial_scan_time = 0U;
+static struct eagleos_touchpad_cfg tp_cfg = {
+    .speed_level = 1U,
+    .tap_to_click = 1U,
+    .double_tap_drag = 1U,
+    .natural_scroll = 0U
+};
+
+void touchpad_get_config(struct eagleos_touchpad_cfg *out)
+{
+    if (out != NULL) { *out = tp_cfg; }
+}
+
+void touchpad_set_config(const struct eagleos_touchpad_cfg *cfg)
+{
+    if (cfg == NULL) { return; }
+    tp_cfg.speed_level     = (cfg->speed_level <= 2U) ? cfg->speed_level : 1U;
+    tp_cfg.tap_to_click    = (cfg->tap_to_click != 0U) ? 1U : 0U;
+    tp_cfg.double_tap_drag = (cfg->double_tap_drag != 0U) ? 1U : 0U;
+    tp_cfg.natural_scroll  = (cfg->natural_scroll != 0U) ? 1U : 0U;
+}
 
 void touchpad_init(const struct hid_touchpad_layout *layout, tp_emit_fn_t emit_cb)
 {
@@ -123,10 +143,15 @@ static int32_t iabs32(int32_t v) { return (v < 0) ? -v : v; }
 static int32_t pointer_accel_num(int32_t raw_dx, int32_t raw_dy)
 {
     int32_t mag = iabs32(raw_dx) + iabs32(raw_dy);
-    if (mag <= 4)  { return 4; }
-    if (mag <= 12) { return 5; }
-    if (mag <= 24) { return 7; }
-    return 9;
+    int32_t base;
+    if (mag <= 4)       { base = 4; }
+    else if (mag <= 12) { base = 5; }
+    else if (mag <= 24) { base = 7; }
+    else                { base = 9; }
+
+    if (tp_cfg.speed_level == 0U) { return (base > 3) ? (base - 2) : 2; }
+    if (tp_cfg.speed_level == 2U) { return base + 3; }
+    return base;
 }
 
 static struct tp_finger *find_or_alloc_finger(uint8_t cid)
@@ -201,7 +226,8 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
         acc_dy = 0;
         acc_scroll_y = 0;
 
-        if (active_now == 1 && phys_buttons == 0U && tap_wait_drag && f0 != NULL &&
+        if (tp_cfg.tap_to_click && tp_cfg.double_tap_drag &&
+            active_now == 1 && phys_buttons == 0U && tap_wait_drag && f0 != NULL &&
             now_ms >= last_tap_ms && (now_ms - last_tap_ms) <= TP_DOUBLE_TAP_MS &&
             iabs32(f0->x - last_tap_x) <= TP_DOUBLE_TAP_RADIUS &&
             iabs32(f0->y - last_tap_y) <= TP_DOUBLE_TAP_RADIUS) {
@@ -311,7 +337,7 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
                 int32_t ticks = acc_scroll_y / TP_SCROLL_STEP;
                 if (ticks != 0) {
                     acc_scroll_y -= ticks * TP_SCROLL_STEP;
-                    int32_t dz32 = -ticks;
+                    int32_t dz32 = tp_cfg.natural_scroll ? ticks : -ticks;
                     if (dz32 > 8)  { dz32 = 8; }
                     if (dz32 < -8) { dz32 = -8; }
                     emit_dz = (int8_t)dz32;
@@ -326,7 +352,7 @@ static void process_complete_frame(const struct tp_frame_contact *contacts, size
     }
 
     if (prev_active_count > 0 && active_now == 0) {
-        if (tap_armed && eff_buttons == 0U && prev_eff_buttons == 0U &&
+        if (tp_cfg.tap_to_click && tap_armed && eff_buttons == 0U && prev_eff_buttons == 0U &&
             now_ms >= tap_start_ms && (now_ms - tap_start_ms) <= TP_TAP_MAX_MS &&
             tap_max_disp <= TP_TAP_MAX_DISP && tp_emit != NULL) {
             if (tap_max_fingers >= 2) {

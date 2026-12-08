@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.14.0 (Single-Stick UEFI+ext2 USB & Read/Write FAT32)
+# Build and validation status — EagleOS v0.15.0 (Self-Hosting Desktop Suite & Native GUI SDK)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 62 objects, 0 unresolved, 0 SSE/x87). Includes full read/write FAT32 + VFAT LFN driver (`kernel/fs/fat32.c`), USB 3.0 xHCI (HID + Mass Storage SCSI), and MBR/GPT partition slices.
-- **FAT32 & Single-Stick E2E Unit Tests:** Verified `scripts/mkbootusb.py` (80 MiB GPT UEFI+FAT32+ext2 image & 41 MiB MBR FAT32 stick) and tested `kernel/fs/fat32.c` end-to-end across `readdir`, `lookup` (8.3 + LFN + case-insensitive), `read`, `create`, multi-cluster `write`, `truncate`, `mkdir`, `rename` (same-dir + cross-dir), `unlink`, `rmdir`, and remount persistence.
-- **Userland & Desktop:** `libeagle.a`, all 17 native binaries, `/lib/libeagleui.so`, and all 7 dynamically linked GUI apps (including `/usb` navigation in `Files.app`) compiled cleanly with `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 62 objects, 0 unresolved, 0 SSE/x87). Includes `SYSCTL_LSBLK`, `/dev/input/mouse0` touchpad runtime config ioctls (`EAGLEOS_TP_GET_CFG`/`EAGLEOS_TP_SET_CFG`), and USB HID typematic key auto-repeat.
+- **Desktop & Native Apps:** `libeagleui.so`, all 9 dynamically linked GUI apps (`eagledm`, `terminal`, `files`, `notes`, `settings`, `sysmon`, `guihello`, `fontview`, `helloapp`), plus `/mnt/hello_gui.c` starter template compiled cleanly with `-O2 -Wall -Wextra -Werror`.
+- **Shell & Unit Tests:** `sh` (`lsblk`, quote-aware Tab completion, backslash escaping) and touchpad runtime configuration unit tests passed 100%.

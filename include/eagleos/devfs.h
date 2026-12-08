@@ -6,5 +6,6 @@
 
 struct vfs_node *devfs_create_root(void);
 bool devfs_is_fb_node(const struct vfs_node *node);
+bool devfs_is_mouse_node(const struct vfs_node *node);
 
 #endif

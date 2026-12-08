@@ -2,6 +2,7 @@
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
 #include <eagleos/framebuffer.h>
+#include <eagleos/i2c_hid.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
 #include <eagleos/gdt.h>
@@ -386,6 +387,26 @@ static int64_t sys_ioctl(int fd, uint32_t req, uint64_t user_arg)
         }
     }
 
+    /* /dev/input/mouse0 touchpad runtime configuration ioctls */
+    if (devfs_is_mouse_node(f->node)) {
+        switch (req) {
+            case EAGLEOS_TP_GET_CFG: {
+                struct eagleos_touchpad_cfg cfg;
+                touchpad_get_config(&cfg);
+                return copy_to_user(user_arg, &cfg, sizeof(cfg));
+            }
+            case EAGLEOS_TP_SET_CFG: {
+                struct eagleos_touchpad_cfg cfg;
+                int rc = copy_from_user(&cfg, user_arg, sizeof(cfg));
+                if (rc < 0) { return rc; }
+                touchpad_set_config(&cfg);
+                return 0;
+            }
+            default:
+                return -ENOTTY;
+        }
+    }
+
     /* Console TTY ioctls */
     if (f->node != console_get_vnode()) { return -ENOTTY; }
 
@@ -500,8 +521,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.14.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.14.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.15.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.15.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();

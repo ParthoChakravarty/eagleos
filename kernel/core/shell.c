@@ -32,7 +32,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.14.0"
+#define VERSION_STRING "0.15.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -918,6 +918,65 @@ static void diag_usb(void)
     }
 }
 
+
+static void diag_lsblk(void)
+{
+    size_t bcnt = blkdev_count();
+    if (bcnt == 0U) {
+        out_write("No block devices detected.\n");
+        return;
+    }
+
+    size_t mcnt = vfs_mount_count();
+    out_write("NAME         SIZE        TYPE       FSTYPE   MOUNTPOINT\n");
+    for (size_t i = 0U; i < bcnt; i++) {
+        struct blkdev *b = blkdev_get(i);
+        if (b == NULL) { continue; }
+
+        char devpath[32];
+        strlcpy(devpath, "/dev/", sizeof(devpath));
+        strlcpy(devpath + 5, b->name, sizeof(devpath) - 5U);
+
+        const char *fstype = "-";
+        const char *mp = "";
+        struct vfs_mount_info mi;
+        for (size_t m = 0U; m < mcnt; m++) {
+            if (vfs_get_mount_info(m, &mi) && strcmp(mi.device, devpath) == 0) {
+                fstype = mi.fs_type;
+                mp = mi.path;
+                break;
+            }
+        }
+
+        if (b->is_partition) { out_write("  "); }
+        out_write(b->name);
+        size_t nlen = strlen(b->name) + (b->is_partition ? 2U : 0U);
+        size_t pad = (nlen < 13U) ? (13U - nlen) : 1U;
+        while (pad-- > 0U) { out_putc(' '); }
+
+        uint64_t mib = (b->sector_count * (uint64_t)b->sector_size) / (1024ULL * 1024ULL);
+        write_u64(mib);
+        out_write(" MiB");
+        size_t mlen = 4U;
+        uint64_t tmp = mib;
+        do { mlen++; tmp /= 10ULL; } while (tmp > 0ULL);
+        size_t mpad = (mlen < 12U) ? (12U - mlen) : 1U;
+        while (mpad-- > 0U) { out_putc(' '); }
+
+        const char *kind = b->is_partition ? "part" : "disk";
+        out_write(kind);
+        size_t kpad = (strlen(kind) < 11U) ? (11U - strlen(kind)) : 1U;
+        while (kpad-- > 0U) { out_putc(' '); }
+
+        out_write(fstype);
+        size_t fpad = (strlen(fstype) < 9U) ? (9U - strlen(fstype)) : 1U;
+        while (fpad-- > 0U) { out_putc(' '); }
+
+        out_write(mp);
+        out_putc('\n');
+    }
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -937,6 +996,7 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_NETINFO:  diag_net(); return 0;
         case SYSCTL_I2CINFO:  diag_i2c(); return 0;
         case SYSCTL_USBINFO:  diag_usb(); return 0;
+        case SYSCTL_LSBLK:    diag_lsblk(); return 0;
         default:              return -EINVAL;
     }
 }

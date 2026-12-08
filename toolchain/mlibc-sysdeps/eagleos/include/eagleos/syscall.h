@@ -100,6 +100,7 @@
 #define SYSCTL_POWEROFF 14U
 #define SYSCTL_I2CINFO  15U
 #define SYSCTL_USBINFO  16U
+#define SYSCTL_LSBLK    17U
 
 /* Standard POSIX signals */
 #define SIGHUP   1
@@ -375,6 +376,18 @@ struct eagleos_mouse_event {
     uint8_t  buttons;        /* bit0=left, bit1=right, bit2=middle */
     uint16_t reserved;
     uint64_t timestamp_ms;
+};
+
+
+/* Touchpad runtime configuration ioctls on /dev/input/mouse0 */
+#define EAGLEOS_TP_GET_CFG 0x4D01U
+#define EAGLEOS_TP_SET_CFG 0x4D02U
+
+struct eagleos_touchpad_cfg {
+    uint8_t speed_level;     /* 0 = Slow, 1 = Normal (default), 2 = Fast */
+    uint8_t tap_to_click;    /* 0 = Off, 1 = On (default) */
+    uint8_t double_tap_drag; /* 0 = Off, 1 = On (default) */
+    uint8_t natural_scroll;  /* 0 = Standard (default), 1 = Natural/Inverted */
 };
 
 #define EAGLEOS_KEY_STATE_RELEASE 0U

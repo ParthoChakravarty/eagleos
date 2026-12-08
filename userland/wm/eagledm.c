@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.12.3 macOS-Style Compositor (/bin/eagledm)
+ * EagleOS v0.15.0 macOS-Style Compositor (/bin/eagledm)
  * Features:
  *   - Multi-rect dirty compositing + pre-rendered mesh-gradient wallpaper
  *   - 8-way live window resizing (all 4 edges + all 4 corners) with dedicated resize cursors
@@ -191,6 +191,8 @@ struct comp_window {
 enum dock_icon_kind {
     ICON_TERMINAL = 0,
     ICON_FILES,
+    ICON_NOTES,
+    ICON_SETTINGS,
     ICON_SYSMON,
     ICON_FONTVIEW,
     ICON_BUNDLE,
@@ -241,6 +243,8 @@ struct compositor {
     bool sys_menu_open;
     bool dock_revealed;
     bool dock_was_visible;
+    int  wallpaper_theme;
+    bool dock_intellihide;
     struct dock_entry dock[MAX_DOCK_APPS];
     int dock_count;
 
@@ -322,7 +326,7 @@ static void mark_topbar_dirty(void)
 
 static void mark_sysmenu_dirty(void)
 {
-    mark_dirty(4, TOPBAR_H, 200, 7 * 26 + 24);
+    mark_dirty(4, TOPBAR_H, 200, 9 * 26 + 24);
 }
 
 static void get_dock_geometry(int *dx_out, int *dy_out, int *dw_out, int *slot_w_out)
@@ -354,6 +358,7 @@ static void mark_dock_dirty(void)
 /* Ubuntu-style Intellihide: hide Dock when any visible window is maximized or touches Dock */
 static bool dock_should_auto_hide(void)
 {
+    if (!g_dm.dock_intellihide) { return false; }
     int dx, dy, dw, sw;
     get_dock_geometry(&dx, &dy, &dw, &sw);
     for (int i = 0; i < g_dm.z_count; i++) {
@@ -743,6 +748,8 @@ static void parse_menu_spec(struct comp_window *w, const char *spec)
     }
 }
 
+static void prerender_wallpaper(void);
+
 static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
 {
     struct comp_window *w = &g_dm.wins[slot];
@@ -852,6 +859,18 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
             parse_menu_spec(w, msg->text);
             mark_topbar_dirty();
             break;
+        case WM_MSG_SET_CONFIG:
+            if (msg->a >= 0 && msg->a <= 3 && msg->a != g_dm.wallpaper_theme) {
+                g_dm.wallpaper_theme = msg->a;
+                prerender_wallpaper();
+                mark_dirty_all();
+            }
+            if (msg->b == 0 || msg->b == 1) {
+                g_dm.dock_intellihide = (msg->b != 0);
+                sync_dock_visibility();
+                mark_dock_dirty();
+            }
+            break;
         case WM_MSG_DESTROY:
             destroy_window_slot(slot);
             break;
@@ -886,6 +905,8 @@ static bool dock_app_has_open_window(const struct dock_entry *de)
         if (!w->active) { continue; }
         if (de->icon == ICON_TERMINAL && strstr(w->title, "Terminal")) { return true; }
         if (de->icon == ICON_FILES    && strstr(w->title, "Files"))    { return true; }
+        if (de->icon == ICON_NOTES    && strstr(w->title, "Notes"))    { return true; }
+        if (de->icon == ICON_SETTINGS && strstr(w->title, "Settings")) { return true; }
         if (de->icon == ICON_SYSMON   && strstr(w->title, "System"))   { return true; }
         if (de->icon == ICON_FONTVIEW && strstr(w->title, "Font"))     { return true; }
         if (de->icon == ICON_BUNDLE   && strstr(w->title, de->label))  { return true; }
@@ -965,6 +986,8 @@ static void scan_dock_apps(void)
 
     add_dock_launcher("Terminal", "Terminal.app", "terminal", "/bin/terminal", 0x22C55EU, ICON_TERMINAL);
     add_dock_launcher("Files",    "Files.app",    "files",    "/bin/files",    0x38BDF8U, ICON_FILES);
+    add_dock_launcher("Notes",    "Notes.app",    "notes",    "/bin/notes",    0xF59E0BU, ICON_NOTES);
+    add_dock_launcher("Settings", "Settings.app", "settings", "/bin/settings", 0x94A3B8U, ICON_SETTINGS);
     add_dock_launcher("SysMon",   "SysMon.app",   "sysmon",   "/bin/sysmon",   0x10B981U, ICON_SYSMON);
     add_dock_launcher("FontView", "FontView.app", "fontview", "/bin/fontview", 0x8B5CF6U, ICON_FONTVIEW);
 
@@ -985,34 +1008,47 @@ static void prerender_wallpaper(void)
     int w = (int)g_dm.fb_info.width;
     int h = (int)g_dm.fb_info.height;
     float fw = (float)w, fh = (float)h;
+    int theme = g_dm.wallpaper_theme;
 
     for (int y = 0; y < h; y++) {
         float ny = (float)y / fh;
         uint32_t *line = &ws.pixels[(size_t)y * (size_t)ws.stride_px];
         for (int x = 0; x < w; x++) {
             float nx = (float)x / fw;
-
-            float r = 10.0f + 12.0f * (1.0f - ny);
-            float g = 14.0f + 16.0f * ny;
-            float b = 28.0f + 26.0f * (1.0f - ny * 0.5f);
+            float r, g, b;
 
             float dx1 = nx - 0.78f, dy1 = ny - 0.22f;
             float d1 = dx1 * dx1 * 1.4f + dy1 * dy1 * 2.2f;
             float glow1 = (d1 < 0.65f) ? (1.0f - d1 / 0.65f) : 0.0f;
             glow1 *= glow1;
-            r += glow1 * 72.0f; g += glow1 * 22.0f; b += glow1 * 96.0f;
 
             float dx2 = nx - 0.22f, dy2 = ny - 0.78f;
             float d2 = dx2 * dx2 * 1.3f + dy2 * dy2 * 2.0f;
             float glow2 = (d2 < 0.75f) ? (1.0f - d2 / 0.75f) : 0.0f;
             glow2 *= glow2;
-            r += glow2 * 10.0f; g += glow2 * 64.0f; b += glow2 * 88.0f;
 
             float dy3 = ny - (0.48f + 0.06f * (nx - 0.5f));
             float d3 = dy3 * dy3 * 18.0f;
             float glow3 = (d3 < 1.0f) ? (1.0f - d3) : 0.0f;
             glow3 *= glow3;
-            r += glow3 * 14.0f; g += glow3 * 28.0f; b += glow3 * 48.0f;
+
+            if (theme == 1) { /* Midnight Ocean */
+                r = 6.0f + 8.0f * (1.0f - ny) + glow1 * 14.0f + glow2 * 8.0f + glow3 * 10.0f;
+                g = 18.0f + 22.0f * ny + glow1 * 54.0f + glow2 * 78.0f + glow3 * 36.0f;
+                b = 36.0f + 38.0f * (1.0f - ny * 0.4f) + glow1 * 96.0f + glow2 * 90.0f + glow3 * 52.0f;
+            } else if (theme == 2) { /* Emerald Aurora */
+                r = 7.0f + 8.0f * (1.0f - ny) + glow1 * 16.0f + glow2 * 12.0f + glow3 * 18.0f;
+                g = 20.0f + 24.0f * ny + glow1 * 84.0f + glow2 * 64.0f + glow3 * 44.0f;
+                b = 20.0f + 18.0f * (1.0f - ny * 0.5f) + glow1 * 56.0f + glow2 * 72.0f + glow3 * 34.0f;
+            } else if (theme == 3) { /* Obsidian Graphite */
+                r = 14.0f + 12.0f * (1.0f - ny) + glow1 * 26.0f + glow2 * 18.0f + glow3 * 14.0f;
+                g = 16.0f + 14.0f * (1.0f - ny) + glow1 * 28.0f + glow2 * 22.0f + glow3 * 16.0f;
+                b = 22.0f + 18.0f * (1.0f - ny) + glow1 * 38.0f + glow2 * 30.0f + glow3 * 22.0f;
+            } else { /* 0: Sequoia Dusk */
+                r = 10.0f + 12.0f * (1.0f - ny) + glow1 * 72.0f + glow2 * 10.0f + glow3 * 14.0f;
+                g = 14.0f + 16.0f * ny + glow1 * 22.0f + glow2 * 64.0f + glow3 * 28.0f;
+                b = 28.0f + 26.0f * (1.0f - ny * 0.5f) + glow1 * 96.0f + glow2 * 88.0f + glow3 * 48.0f;
+            }
 
             int ir = (int)r, ig = (int)g, ib = (int)b;
             if (ir > 255) { ir = 255; }
@@ -1150,9 +1186,11 @@ static void draw_topbar(void)
 static void draw_sys_menu_dropdown(void)
 {
     if (!g_dm.sys_menu_open) { return; }
-    static const char *items[7] = {
+    static const char *items[9] = {
         "Terminal",
         "Files",
+        "Notes",
+        "Settings",
         "System Monitor",
         "Font & Widget View",
         "Exit to Shell",
@@ -1160,7 +1198,7 @@ static void draw_sys_menu_dropdown(void)
         "Shutdown"
     };
     int mx = 6, my = TOPBAR_H + 4, mw = 184, row_h = 26;
-    int mh = 7 * row_h + 10;
+    int mh = 9 * row_h + 10;
     if (!rects_intersect(g_dm.dx0, g_dm.dy0, g_dm.dx1, g_dm.dy1,
                          mx - 6, my - 4, mx + mw + 10, my + mh + 10)) {
         return;
@@ -1171,14 +1209,14 @@ static void draw_sys_menu_dropdown(void)
     ui_draw_rounded_outline(s, mx, my, mw, mh, 8, 0xFFFFFFU, 40U);
 
     int lh = ui_font_line_height(g_dm.ui_font);
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 9; i++) {
         int ry = my + 5 + i * row_h;
         bool hover = (g_dm.mx >= mx + 4 && g_dm.mx < mx + mw - 4 &&
                       g_dm.my >= ry && g_dm.my < ry + row_h);
         if (hover) {
             ui_fill_rounded_rect(s, mx + 5, ry + 1, mw - 10, row_h - 2, 5, UI_COL_ACCENT);
         }
-        uint32_t col = hover ? 0xFFFFFFU : ((i >= 5) ? 0xFF8A80U : UI_COL_TEXT);
+        uint32_t col = hover ? 0xFFFFFFU : ((i >= 7) ? 0xFF8A80U : UI_COL_TEXT);
         ui_draw_text(s, g_dm.ui_font, mx + 14, ry + (row_h - lh) / 2, items[i], col);
     }
 }
@@ -1202,6 +1240,27 @@ static void draw_dock_icon(struct ui_surface *s, int ix, int iy, const struct do
             ui_fill_rect(s, ix + 12, iy + 27, 16, 2, 0x0F172AU);
             ui_fill_rect(s, ix + 10, iy + 25, 2, 2, 0x0F172AU);
             ui_fill_rect(s, ix + 28, iy + 25, 2, 2, 0x0F172AU);
+            break;
+        }
+        case ICON_NOTES: {
+            ui_fill_rounded_rect(s, ix, iy, sz, sz, 9, 0xFEF3C7U);
+            ui_fill_rounded_rect(s, ix, iy, sz, 11, 9, 0xF59E0BU);
+            ui_fill_rect(s, ix, iy + 7, sz, 4, 0xF59E0BU);
+            ui_draw_rounded_outline(s, ix, iy, sz, sz, 9, 0xFCD34DU, 130U);
+            ui_fill_rect(s, ix + 7, iy + 16, sz - 14, 2, 0x92400EU);
+            ui_fill_rect(s, ix + 7, iy + 22, sz - 14, 2, 0xB45309U);
+            ui_fill_rect(s, ix + 7, iy + 28, sz - 20, 2, 0xB45309U);
+            break;
+        }
+        case ICON_SETTINGS: {
+            ui_fill_rounded_rect(s, ix, iy, sz, sz, 9, 0x334155U);
+            ui_draw_rounded_outline(s, ix, iy, sz, sz, 9, 0xCBD5E1U, 90U);
+            ui_fill_rect(s, ix + 8,  iy + 12, 24, 2, 0x94A3B8U);
+            ui_fill_rounded_rect(s, ix + 20, iy + 9, 8, 8, 4, 0x38BDF8U);
+            ui_fill_rect(s, ix + 8,  iy + 21, 24, 2, 0x94A3B8U);
+            ui_fill_rounded_rect(s, ix + 11, iy + 18, 8, 8, 4, 0x4ADE80U);
+            ui_fill_rect(s, ix + 8,  iy + 30, 24, 2, 0x94A3B8U);
+            ui_fill_rounded_rect(s, ix + 23, iy + 27, 8, 8, 4, 0xF59E0BU);
             break;
         }
         case ICON_SYSMON: {
@@ -1431,7 +1490,7 @@ static bool handle_topbar_click(int mx, int my)
 static bool handle_sys_menu_click(int mx, int my)
 {
     if (!g_dm.sys_menu_open) { return false; }
-    int x0 = 6, y0 = TOPBAR_H + 4, mw = 184, row_h = 26, mh = 7 * row_h + 10;
+    int x0 = 6, y0 = TOPBAR_H + 4, mw = 184, row_h = 26, mh = 9 * row_h + 10;
     g_dm.sys_menu_open = false;
     mark_topbar_dirty();
     mark_sysmenu_dirty();
@@ -1440,11 +1499,13 @@ static bool handle_sys_menu_click(int mx, int my)
     int idx = (my - (y0 + 5)) / row_h;
     if (idx == 0)      { spawn_detached(resolve_app_bin("Terminal.app", "terminal", "/bin/terminal")); }
     else if (idx == 1) { spawn_detached(resolve_app_bin("Files.app", "files", "/bin/files")); }
-    else if (idx == 2) { spawn_detached(resolve_app_bin("SysMon.app", "sysmon", "/bin/sysmon")); }
-    else if (idx == 3) { spawn_detached(resolve_app_bin("FontView.app", "fontview", "/bin/fontview")); }
-    else if (idx == 4) { g_dm.running = false; }
-    else if (idx == 5) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
-    else if (idx == 6) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
+    else if (idx == 2) { spawn_detached(resolve_app_bin("Notes.app", "notes", "/bin/notes")); }
+    else if (idx == 3) { spawn_detached(resolve_app_bin("Settings.app", "settings", "/bin/settings")); }
+    else if (idx == 4) { spawn_detached(resolve_app_bin("SysMon.app", "sysmon", "/bin/sysmon")); }
+    else if (idx == 5) { spawn_detached(resolve_app_bin("FontView.app", "fontview", "/bin/fontview")); }
+    else if (idx == 6) { g_dm.running = false; }
+    else if (idx == 7) { trigger_eagled_cmd("reboot"); g_dm.running = false; }
+    else if (idx == 8) { trigger_eagled_cmd("poweroff"); g_dm.running = false; }
     return true;
 }
 
@@ -1758,6 +1819,42 @@ static void handle_key_event(const struct eagleos_key_event *ev)
     }
 }
 
+static void load_desktop_config(void)
+{
+    g_dm.wallpaper_theme = 0;
+    g_dm.dock_intellihide = true;
+
+    struct eagleos_touchpad_cfg tp = { 1U, 1U, 1U, 0U };
+    bool have_tp = false;
+
+    FILE *fp = fopen("/mnt/etc/desktop.conf", "r");
+    if (!fp) { fp = fopen("/etc/desktop.conf", "r"); }
+    if (!fp) { return; }
+
+    char line[128];
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        int v = 0;
+        if (sscanf(line, "wallpaper_theme=%d", &v) == 1 && v >= 0 && v <= 3) {
+            g_dm.wallpaper_theme = v;
+        } else if (sscanf(line, "dock_intellihide=%d", &v) == 1) {
+            g_dm.dock_intellihide = (v != 0);
+        } else if (sscanf(line, "tp_speed=%d", &v) == 1 && v >= 0 && v <= 2) {
+            tp.speed_level = (uint8_t)v; have_tp = true;
+        } else if (sscanf(line, "tp_tap=%d", &v) == 1) {
+            tp.tap_to_click = (uint8_t)(v != 0); have_tp = true;
+        } else if (sscanf(line, "tp_drag=%d", &v) == 1) {
+            tp.double_tap_drag = (uint8_t)(v != 0); have_tp = true;
+        } else if (sscanf(line, "tp_natural_scroll=%d", &v) == 1) {
+            tp.natural_scroll = (uint8_t)(v != 0); have_tp = true;
+        }
+    }
+    fclose(fp);
+
+    if (have_tp && g_dm.mouse_fd >= 0) {
+        (void)ioctl(g_dm.mouse_fd, EAGLEOS_TP_SET_CFG, &tp);
+    }
+}
+
 static void on_sigterm(int sig) { (void)sig; g_dm.running = false; }
 
 int main(int argc, char **argv)
@@ -1836,6 +1933,7 @@ int main(int argc, char **argv)
     g_dm.mx = (int)g_dm.fb_info.width / 2;
     g_dm.my = (int)g_dm.fb_info.height / 2;
     g_dm.running = true;
+    load_desktop_config();
     scan_dock_apps();
     prerender_wallpaper();
     mark_dirty_all();

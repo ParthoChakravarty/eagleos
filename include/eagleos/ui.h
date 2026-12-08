@@ -136,6 +136,7 @@ void ui_scrollbox_end(struct ui_surface *s, struct ui_scrollbox_state *sb);
 bool ui_win_create(struct ui_window *w, const char *title, int width, int height, int x, int y);
 bool ui_win_set_title(struct ui_window *w, const char *title);
 bool ui_win_set_menu(struct ui_window *w, const char *menu_spec);
+bool ui_win_set_desktop_config(struct ui_window *w, int wallpaper_theme, int dock_intellihide);
 bool ui_win_damage(struct ui_window *w, int x, int y, int cw, int ch);
 bool ui_win_damage_all(struct ui_window *w);
 int  ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms);

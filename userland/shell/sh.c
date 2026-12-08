@@ -36,7 +36,7 @@ static size_t history_count = 0;
 static const char *const shell_builtins[] = {
     "help", "about", "version", "clear", "echo", "pwd", "cd",
     "mkdir", "touch", "write", "rm", "rmdir", "stat",
-    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "mount", "alloc",
+    "ps", "uptime", "mem", "heap", "apic", "cpu", "pci", "lspci", "i2c", "usb", "lsusb", "lsblk", "mount", "alloc",
     "selftest", "kill", "reboot", "shutdown", "poweroff", "halt", "exit",
     NULL
 };
@@ -145,7 +145,6 @@ static bool needs_shell_escape(char c)
 
 static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
 {
-    /* Forward-scan up to *pos to track quotes, escapes, command position, and current word */
     size_t word_start = 0U;
     bool in_word = false;
     bool first_word = true;
@@ -169,14 +168,9 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
                 continue;
             }
             if (!in_word) { word_start = i; in_word = true; }
-            if (c == '"' || c == '\'') {
-                quote = c;
-            }
+            if (c == '"' || c == '\'') { quote = c; }
         } else if (quote == '"') {
-            if (c == '\\' && i + 1U < *pos) {
-                i++;
-                continue;
-            }
+            if (c == '\\' && i + 1U < *pos) { i++; continue; }
             if (c == '"') { quote = '\0'; }
         } else {
             if (c == '\'') { quote = '\0'; }
@@ -184,36 +178,25 @@ static void handle_tab_completion(char *buf, size_t *len, size_t *pos)
     }
     if (!in_word) { word_start = *pos; }
 
-    /* Decode current word [word_start..*pos) into unquoted/unescaped token[] */
     char token[EAGLEOS_PATH_MAX];
     size_t tpos = 0U;
     char tq = '\0';
     for (size_t i = word_start; i < *pos && tpos + 1U < sizeof(token); i++) {
         char c = buf[i];
         if (tq == '\0') {
-            if (c == '\\' && i + 1U < *pos) {
-                token[tpos++] = buf[++i];
-            } else if (c == '"' || c == '\'') {
-                tq = c;
-            } else {
-                token[tpos++] = c;
-            }
+            if (c == '\\' && i + 1U < *pos) { token[tpos++] = buf[++i]; }
+            else if (c == '"' || c == '\'') { tq = c; }
+            else { token[tpos++] = c; }
         } else if (tq == '"') {
             if (c == '\\' && i + 1U < *pos &&
                 (buf[i + 1U] == '"' || buf[i + 1U] == '\\' ||
                  buf[i + 1U] == '$' || buf[i + 1U] == '`')) {
                 token[tpos++] = buf[++i];
-            } else if (c == '"') {
-                tq = '\0';
-            } else {
-                token[tpos++] = c;
-            }
+            } else if (c == '"') { tq = '\0'; }
+            else { token[tpos++] = c; }
         } else {
-            if (c == '\'') {
-                tq = '\0';
-            } else {
-                token[tpos++] = c;
-            }
+            if (c == '\'') { tq = '\0'; }
+            else { token[tpos++] = c; }
         }
     }
     token[tpos] = '\0';
@@ -660,6 +643,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
     if (strcmp(cmd, "pci") == 0 || strcmp(cmd, "lspci") == 0) { (void)sys_sysctl(SYSCTL_PCIINFO); return 0; }
     if (strcmp(cmd, "i2c") == 0)      { (void)sys_sysctl(SYSCTL_I2CINFO); return 0; }
     if (strcmp(cmd, "usb") == 0 || strcmp(cmd, "lsusb") == 0) { (void)sys_sysctl(SYSCTL_USBINFO); return 0; }
+    if (strcmp(cmd, "lsblk") == 0)    { (void)sys_sysctl(SYSCTL_LSBLK); return 0; }
     if (strcmp(cmd, "mount") == 0)    { (void)sys_sysctl(SYSCTL_MOUNTS); return 0; }
     if (strcmp(cmd, "alloc") == 0)    { (void)sys_sysctl(SYSCTL_ALLOC); return 0; }
     if (strcmp(cmd, "selftest") == 0) { (void)sys_sysctl(SYSCTL_SELFTEST); return 0; }

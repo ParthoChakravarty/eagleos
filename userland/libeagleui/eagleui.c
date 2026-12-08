@@ -952,6 +952,20 @@ bool ui_win_set_menu(struct ui_window *w, const char *menu_spec)
     return send_all(w->sock_fd, &msg, sizeof(msg));
 }
 
+
+bool ui_win_set_desktop_config(struct ui_window *w, int wallpaper_theme, int dock_intellihide)
+{
+    if (!w || w->sock_fd < 0) { return false; }
+    struct eagle_wm_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.magic = EAGLE_WM_MAGIC;
+    msg.type = WM_MSG_SET_CONFIG;
+    msg.win_id = w->id;
+    msg.a = wallpaper_theme;
+    msg.b = dock_intellihide;
+    return send_all(w->sock_fd, &msg, sizeof(msg));
+}
+
 bool ui_win_damage(struct ui_window *w, int x, int y, int cw, int ch)
 {
     if (!w || w->sock_fd < 0) { return false; }

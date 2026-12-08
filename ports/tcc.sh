@@ -167,7 +167,7 @@ cp -f "${SYSROOT}/usr/lib/crti.o" "${SDK_ROOT}/lib/crti.o"
 cp -f "${SYSROOT}/usr/lib/crtn.o" "${SDK_ROOT}/lib/crtn.o"
 
 # Stage stripped shared libraries so tcc resolves -lc/-lm/-lpthread/-ldl/-lrt at link time
-for lib in libc.so libm.so libpthread.so libdl.so librt.so; do
+for lib in libc.so libm.so libpthread.so libdl.so librt.so libeagleui.so; do
     if [ -f "${SYSROOT}/usr/lib/${lib}" ]; then
         cp -f "${SYSROOT}/usr/lib/${lib}" "${SDK_ROOT}/lib/${lib}"
         "${STRIP}" --strip-unneeded "${SDK_ROOT}/lib/${lib}"

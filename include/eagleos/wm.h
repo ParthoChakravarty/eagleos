@@ -12,6 +12,7 @@
 #define WM_MSG_SET_TITLE   3U  /* win_id, text=title */
 #define WM_MSG_SET_MENU    4U  /* win_id, text="Item1|Item2|Item3" (Global Menu bar) */
 #define WM_MSG_DESTROY     5U  /* win_id */
+#define WM_MSG_SET_CONFIG  6U  /* a=wallpaper_theme (0..3, -1 keep), b=dock_intellihide (0/1, -1 keep) */
 
 /* Compositor -> Client message types */
 #define WM_MSG_CREATED     101U /* win_id, a=w, b=h, text=shm_path (/dev/shm/wm_N) */

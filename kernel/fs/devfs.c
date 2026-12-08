@@ -402,3 +402,8 @@ struct vfs_node *devfs_create_root(void)
     vfs_node_ref(&devfs_root_node);
     return &devfs_root_node;
 }
+
+bool devfs_is_mouse_node(const struct vfs_node *node)
+{
+    return node == &dev_mouse0_node;
+}

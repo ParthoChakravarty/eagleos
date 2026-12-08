@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.14.0 Files.app (/Applications/Files.app/files, /bin/files)
+ * EagleOS v0.15.0 Files.app (/Applications/Files.app/files, /bin/files)
  * Interactive GUI File Manager:
  *   - Real per-mount Trash (/.Trash on RAMFS & /mnt/.Trash on ext2) with Restore!
  *   - Never permanently deletes on "Move to Trash"; protects critical system dirs
@@ -268,6 +268,29 @@ static void navigate_up(struct files_app *app)
     refresh_dir(app);
 }
 
+static void spawn_binary_arg(const char *exec_path, const char *arg1, int wm_sock, int wm_shm)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (wm_sock > 2) { close(wm_sock); }
+        if (wm_shm > 2)  { close(wm_shm); }
+        char *argv[3] = { (char *)exec_path, (char *)arg1, NULL };
+        execv(exec_path, argv);
+        _exit(127);
+    }
+}
+
+static const char *resolve_notes_bin(void)
+{
+    if (access("/mnt/Applications/Notes.app/notes", X_OK) == 0) {
+        return "/mnt/Applications/Notes.app/notes";
+    }
+    if (access("/Applications/Notes.app/notes", X_OK) == 0) {
+        return "/Applications/Notes.app/notes";
+    }
+    return "/bin/notes";
+}
+
 static void spawn_binary(const char *exec_path, int wm_sock, int wm_shm)
 {
     pid_t pid = fork();
@@ -331,7 +354,13 @@ static void open_selected(struct files_app *app, int wm_sock, int wm_shm)
         spawn_binary(full, wm_sock, wm_shm);
         snprintf(app->status, sizeof(app->status), "Launched %.64s", it->name);
     } else {
-        load_preview(app);
+        const char *notes_bin = resolve_notes_bin();
+        if (access(notes_bin, X_OK) == 0) {
+            spawn_binary_arg(notes_bin, full, wm_sock, wm_shm);
+            snprintf(app->status, sizeof(app->status), "Opened %.48s in Notes", it->name);
+        } else {
+            load_preview(app);
+        }
     }
 }
 
@@ -467,7 +496,7 @@ static void create_sample_note(struct files_app *app)
     join_path(path, sizeof(path), app->cwd, "note.txt");
     FILE *fp = fopen(path, "w");
     if (fp) {
-        fprintf(fp, "Created from EagleOS v0.14.0 Files.app!\n");
+        fprintf(fp, "Created from EagleOS v0.15.0 Files.app!\n");
         fclose(fp);
         refresh_dir(app);
         snprintf(app->status, sizeof(app->status), "Created note.txt");

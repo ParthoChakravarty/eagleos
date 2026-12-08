@@ -307,8 +307,8 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.14.0 compositor & native desktop apps against -leagleui..."
-    for wm_app in eagledm terminal files sysmon guihello fontview; do
+    echo "Compiling EagleOS v0.15.0 compositor & native desktop apps against -leagleui..."
+    for wm_app in eagledm terminal files notes settings sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
             "${REPO_ROOT}/userland/wm/${wm_app}.c" \
@@ -327,7 +327,7 @@ build_mlibc_and_verify() {
 format = "eagleos-pkg-v1"
 [package]
 name = "${name}"
-version = "0.14.0"
+version = "0.15.0"
 type = "app"
 bundle = "${bundle}"
 description = "${desc}"
@@ -341,9 +341,19 @@ EOF
     for target_apps in "${REPO_ROOT}/initramfs/Applications" "${REPO_ROOT}/diskfs/Applications"; do
         stage_app_bundle "${target_apps}" "terminal" "Terminal.app" "terminal" "EagleOS native GUI Terminal emulator"
         stage_app_bundle "${target_apps}" "files"    "Files.app"    "files"    "EagleOS native GUI File Manager"
+        stage_app_bundle "${target_apps}" "notes"    "Notes.app"    "notes"    "EagleOS native GUI Text & C Editor"
+        stage_app_bundle "${target_apps}" "settings" "Settings.app" "settings" "EagleOS System Preferences"
         stage_app_bundle "${target_apps}" "sysmon"   "SysMon.app"   "sysmon"   "EagleOS System Telemetry Monitor"
         stage_app_bundle "${target_apps}" "fontview" "FontView.app" "fontview" "EagleOS TrueType & Widget Showcase"
     done
+
+
+    echo "Staging native libeagleui GUI SDK (headers + libeagleui.so) into diskfs/usr/..."
+    mkdir -p "${REPO_ROOT}/diskfs/usr/include/eagleos" "${REPO_ROOT}/diskfs/usr/lib"
+    cp -f "${REPO_ROOT}/include/eagleos/syscall.h" "${REPO_ROOT}/diskfs/usr/include/eagleos/syscall.h"
+    cp -f "${REPO_ROOT}/include/eagleos/wm.h"      "${REPO_ROOT}/diskfs/usr/include/eagleos/wm.h"
+    cp -f "${REPO_ROOT}/include/eagleos/ui.h"      "${REPO_ROOT}/diskfs/usr/include/eagleos/ui.h"
+    cp -f "${REPO_ROOT}/initramfs/lib/libeagleui.so" "${REPO_ROOT}/diskfs/usr/lib/libeagleui.so"
 
     echo ""
     echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"

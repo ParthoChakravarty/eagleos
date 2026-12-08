@@ -1,6 +1,7 @@
 #ifndef EAGLEOS_I2C_HID_H
 #define EAGLEOS_I2C_HID_H
 
+#include <eagleos/syscall.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -90,6 +91,8 @@ typedef void (*tp_emit_fn_t)(int16_t dx, int16_t dy, int8_t dz, uint8_t buttons)
 
 void touchpad_init(const struct hid_touchpad_layout *layout, tp_emit_fn_t emit_cb);
 void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms);
+void touchpad_get_config(struct eagleos_touchpad_cfg *out);
+void touchpad_set_config(const struct eagleos_touchpad_cfg *cfg);
 
 bool i2c_hid_init(bool verbose);
 bool i2c_hid_start_thread(void);
