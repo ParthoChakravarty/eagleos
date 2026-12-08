@@ -6,7 +6,10 @@
 /* Initialize the PS/2 keyboard. */
 bool keyboard_init(void);
 
-/* Poll for a character. Returns true when a character is available. */
+/* IRQ1 entry: read one scan code and queue it for the shell. */
+void keyboard_irq_handler(void);
+
+/* Poll for a translated character. Returns true when one is available. */
 bool keyboard_poll(char *character);
 
 #endif

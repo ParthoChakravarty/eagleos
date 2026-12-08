@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 128
-#define VERSION_STRING "0.1.0"
+#define VERSION_STRING "0.1.1"
 
 static void write_u64(uint64_t value)
 {
