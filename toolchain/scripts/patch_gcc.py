@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotently patch GNU GCC (14.x-15.x) for target x86_64-eagleos."""
+"""Idempotently patch GNU GCC (14.x-15.x) for target x86_64-eagleos (static + dynamic/PIE)."""
 import os
 import re
 import sys
@@ -39,11 +39,11 @@ def main():
             '#undef LIB_SPEC\n'
             '#define LIB_SPEC "-lc"\n\n'
             '#undef STARTFILE_SPEC\n'
-            '#define STARTFILE_SPEC "crt0.o%s crti.o%s crtbegin.o%s"\n\n'
+            '#define STARTFILE_SPEC "%{!shared: %{pie:Scrt0.o%s;:crt0.o%s}} crti.o%s %{static:crtbeginT.o%s;shared|pie:crtbeginS.o%s;:crtbegin.o%s}"\n\n'
             '#undef ENDFILE_SPEC\n'
-            '#define ENDFILE_SPEC "crtend.o%s crtn.o%s"\n\n'
+            '#define ENDFILE_SPEC "%{shared|pie:crtendS.o%s;:crtend.o%s} crtn.o%s"\n\n'
             '#undef LINK_SPEC\n'
-            '#define LINK_SPEC "-z max-page-size=0x1000 %{shared:-shared} %{static:-static} %{!shared: %{!static: -static}}"\n\n'
+            '#define LINK_SPEC "-z max-page-size=0x1000 %{shared:-shared} %{static:-static} %{!shared: %{!static: %{rdynamic:-export-dynamic} -dynamic-linker /lib/ld.so}}"\n\n'
             '#undef TARGET_OS_CPP_BUILTINS\n'
             '#define TARGET_OS_CPP_BUILTINS()         \\\n'
             '  do {                                   \\\n'
@@ -89,19 +89,33 @@ def main():
     else:
         print(f"  [skip] {cfg_gcc} already patched")
 
-    # libgcc builds crtbegin.o and crtend.o; mlibc provides crt0.o, crti.o, crtn.o.
-    libgcc_snippet = (
-        'x86_64-*-eagleos*)\n'
-        '\textra_parts="$extra_parts crtbegin.o crtend.o"\n'
-        '\ttmake_file="$tmake_file i386/t-crtstuff t-crtstuff-pic t-libgcc-pic"\n'
-        '\t;;\n'
-    )
-    insert_regex_once(
-        os.path.join(src, 'libgcc/config.host'),
-        r'^[ \t]*x86_64-\*-elf\*[^\n]*\)',
-        libgcc_snippet,
-        after=False
-    )
+    # libgcc builds crtbegin/crtend (regular, shared/PIE S, and static T); mlibc provides crt0/Scrt0/crti/crtn.
+    libgcc_host = os.path.join(src, 'libgcc/config.host')
+    with open(libgcc_host, 'r', encoding='utf-8') as f:
+        lg = f.read()
+    old_parts = 'extra_parts="$extra_parts crtbegin.o crtend.o"'
+    new_parts = 'extra_parts="$extra_parts crtbegin.o crtend.o crtbeginS.o crtendS.o crtbeginT.o"'
+    if 'x86_64-*-eagleos*)' in lg:
+        if 'crtbeginS.o' not in lg:
+            lg = lg.replace(old_parts, new_parts, 1)
+            with open(libgcc_host, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(lg)
+            print(f"  [ok]   Upgraded {libgcc_host} with crtbeginS/crtendS/crtbeginT")
+        else:
+            print(f"  [skip] {libgcc_host} already patched")
+    else:
+        libgcc_snippet = (
+            'x86_64-*-eagleos*)\n'
+            f'\t{new_parts}\n'
+            '\ttmake_file="$tmake_file i386/t-crtstuff t-crtstuff-pic t-libgcc-pic"\n'
+            '\t;;\n'
+        )
+        insert_regex_once(
+            libgcc_host,
+            r'^[ \t]*x86_64-\*-elf\*[^\n]*\)',
+            libgcc_snippet,
+            after=False
+        )
 
     insert_regex_once(
         os.path.join(src, 'fixincludes/mkfixinc.sh'),

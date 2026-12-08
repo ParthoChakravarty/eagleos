@@ -10,7 +10,7 @@
 
 extern const char *__eagleos_execfn;
 
-/* Syscall wrappers (v0.9.0-9.1B ABI: 0..55) */
+/* Syscall wrappers (v0.9.0-9.2 ABI: 0..55) */
 __attribute__((noreturn)) void sys_exit(int status);
 int64_t sys_read(int fd, void *buf, size_t count);
 int64_t sys_write(int fd, const void *buf, size_t count);

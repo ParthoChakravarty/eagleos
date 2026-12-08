@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Regenerate the verified 33-applet EagleOS v0.9.0-9.1B Toybox .config and build static toybox.
+# Regenerate the verified 33-applet EagleOS v0.9.0-9.2 Toybox .config and build static toybox.
 # Usage:
 #   ./scripts/reconfigure-toybox.sh [path-to-toybox-0.8.15]
 
@@ -37,7 +37,9 @@ TC_BIN="${REPO_ROOT}/toolchain/prefix/bin"
 CROSS_COMPILE="${TC_BIN}/x86_64-eagleos-" \
 CC=gcc \
 HOSTCC=gcc \
-CFLAGS="-O2 -D_GNU_SOURCE --sysroot=${REPO_ROOT}/toolchain/sysroot" \
+SYSROOT_DIR="${REPO_ROOT}/toolchain/prefix/sysroot"
+[ -d "${SYSROOT_DIR}" ] || SYSROOT_DIR="${REPO_ROOT}/toolchain/sysroot"
+CFLAGS="-O2 -D_GNU_SOURCE --sysroot=${SYSROOT_DIR}" \
 LDFLAGS="--static" \
 make
 

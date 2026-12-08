@@ -447,7 +447,7 @@ static bool is_builtin_name(const char *cmd)
 
 static void cmd_help(void)
 {
-    println("\x1b[1;36mEagleOS v0.9.0-9.1B Ring 3 Shell (/bin/sh)\x1b[0m");
+    println("\x1b[1;36mEagleOS v0.9.0-9.2 Ring 3 Shell (/bin/sh)\x1b[0m");
     println("External Ring 3 programs (/bin):");
     println("  hello, ls [-la1], cat [FILE...], uname [-a], grep [-inv c] PAT");
     println("  wc [-lwc] [FILE], ln TARGET LINK, date, sleep MS, forktest, abitest, faulttest");
@@ -464,7 +464,7 @@ static int run_builtin(size_t argc, char **argv, bool *should_exit)
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 0; }
     if (strcmp(cmd, "about") == 0) {
-        println("EagleOS v0.9.0-9.1B — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
+        println("EagleOS v0.9.0-9.2 — independent x86-64 Unix-like OS (Path A: POSIX + mlibc).");
         println("Features fork()+CoW, execve(), pipe(), mmap()/brk(), signals, UTF-8 AA console.");
         return 0;
     }

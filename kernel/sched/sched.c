@@ -774,10 +774,8 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
                 if (pv != NULL) { (void)pmm_free_page(pv); }
             }
         }
-    } else if (addr != 0 && (addr & (VMM_PAGE_SIZE - 1ULL)) == 0 &&
-               addr >= USER_MMAP_BASE && addr < USER_MMAP_LIMIT - aligned_len) {
-        base = addr;
     } else {
+        /* Always allocate non-FIXED mappings sequentially from mmap_next so hints never clobber live DSOs. */
         base = cur->mmap_next;
     }
 

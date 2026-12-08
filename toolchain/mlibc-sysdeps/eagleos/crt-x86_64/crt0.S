@@ -4,7 +4,7 @@
 _start:
     xorq %rbp, %rbp
     movq %rsp, %rdi
-    movq $main, %rsi
+    lea main(%rip), %rsi
     call __mlibc_entry
     ud2
 

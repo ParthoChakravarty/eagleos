@@ -87,8 +87,29 @@ def main():
         f.write(opt_header + sm)
     print(f"  [ok]   Updated {sysdep_meson} with {len(collected_headers)} abi-bits headers ({rtld_prefix})")
 
+    dso_flags_block = (
+        "\tinternal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)\n"
+        "\tinternal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)\n"
+        "\tinternal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)\n"
+    )
     if "'eagleos'" in root_meson:
-        print(f"  [skip] {meson_path} already patched")
+        # Upgrade existing eagleos dispatch block with dynamic DSO flags if missing.
+        m_eag = re.search(
+            r"(host_machine\.system\(\)\s*==\s*'eagleos'.*?)([ \t]*subdir\('sysdeps/eagleos'\))",
+            root_meson,
+            flags=re.DOTALL,
+        )
+        if m_eag and "MLIBC_MAP_DSO_SEGMENTS" not in m_eag.group(1):
+            root_meson = (
+                root_meson[:m_eag.start(2)]
+                + dso_flags_block
+                + root_meson[m_eag.start(2):]
+            )
+            with open(meson_path, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(root_meson)
+            print(f"  [ok]   Upgraded {meson_path} with MLIBC_MAP_DSO_SEGMENTS + MLIBC_MMAP_ALLOCATE_DSO")
+        else:
+            print(f"  [skip] {meson_path} already patched")
     elif "subdir('sysdeps/' + host_machine.system())" in root_meson:
         print(f"  [ok]   {meson_path} auto-discovers sysdeps/eagleos")
     else:
@@ -97,12 +118,13 @@ def main():
             raise RuntimeError(f"Could not locate host_machine.system() dispatch in {meson_path}")
         indent = m.group(1)
         kw = 'elif' if m.group(2) else 'if'
-        disable_lines = ""
         snippet = (
             f"{indent}{kw} host_machine.system() == 'eagleos'\n"
-            f"{disable_lines}"
             f"{indent}\t{rtld_prefix}_include_dirs += include_directories('sysdeps/eagleos/include')\n"
             f"{indent}\tlibc_include_dirs += include_directories('sysdeps/eagleos/include')\n"
+            f"{indent}\tinternal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)\n"
+            f"{indent}\tinternal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)\n"
+            f"{indent}\tinternal_conf.set10('MLIBC_MAP_FILE_WINDOWS', true)\n"
             f"{indent}\tsubdir('sysdeps/eagleos')\n"
             f"{indent}el{m.group(3)}"
         )

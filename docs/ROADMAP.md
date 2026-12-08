@@ -34,10 +34,16 @@ open-source software compiles cleanly for EagleOS.
   - Implemented `SYS_RENAME` (`46`) across VFS, `ramfs`, `ext2` (verified with `e2fsck -fn`), and `mlibc` (`sys_rename`/`sys_renameat`).
   - Added `scripts/setup-toolchain.sh` and sysroot-pinned `toolchain/build-toolchain.sh` wrappers.
 
-- **v0.9.0-9.1B (Current — Phase 9.1B: Native `*at()`, `sigprocmask`, & Process-Group Job Control)**:
+- **v0.9.0-9.1B ( Phase 9.1B: Native `*at()`, `sigprocmask`, & Process-Group Job Control)**:
   - Implemented mount-crossing vnode `*at()` syscalls (`SYS_OPENAT`, `SYS_FSTATAT`, `SYS_MKDIRAT`, `SYS_UNLINKAT`, `SYS_FACCESSAT`, `SYS_RENAMEAT`) and retired `eagleos_fd_paths` from `mlibc`.
   - Implemented 64-bit kernel `SYS_SIGPROCMASK` (`53`) with deferred delivery on blocked signals and uncatchable `SIGKILL`/`SIGSTOP`.
   - Implemented `SYS_SETPGID` (`54`), `SYS_GETPGID` (`55`), process-group `SYS_KILL` (`0`, `-pgid`, `-1`, `sig=0`), pipeline process groups in `/bin/sh`, and foreground process-group `Ctrl+C` delivery in `console.c`.
+
+- **v0.9.0-9.2 (Current — Phase 9.2: Dynamic Linking `ld.so`, PIE, `$ORIGIN` RPATH, & Relocatable GCC)**:
+  - Upgraded `kernel/core/elf.c` to load `ET_DYN` (PIE at `0x400000`), `PT_INTERP` (`/lib/ld.so` at `0x40000000`), and emit `AT_BASE` in the auxiliary vector.
+  - Enabled standalone `ld.so` + shared `libc.so` (`-Ddefault_library=both`, `MLIBC_MAP_DSO_SEGMENTS`, `MLIBC_MMAP_ALLOCATE_DSO`, RIP-relative `crt0.S`/`Scrt0.S`).
+  - Upgraded `patch_gcc.py` and `build-toolchain.sh` to relocatable `SYSROOT="${PREFIX}/sysroot"`, `--enable-initfini-array`, `crtbeginS.o`/`crtendS.o`/`crtbeginT.o`, and `-dynamic-linker /lib/ld.so`.
+  - Added dynamic PIE + `$ORIGIN` RPATH verification suite (`userland/examples/libdemo.c` + `userland/examples/mlibc_dyn.c`).
 
 ---
 

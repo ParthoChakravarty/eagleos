@@ -212,10 +212,11 @@ $(USER_BUILD)/bin/%: $(USER_BUILD)/userland/coreutils/%.o $(USER_LIB) userland/u
 
 $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt
+	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt
 	cp -a initramfs/. $(INITRAMFS_ROOT)/
 	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
 	chmod 0755 $(INITRAMFS_ROOT)/bin/*
+	@if ls $(INITRAMFS_ROOT)/lib/*.so >/dev/null 2>&1; then chmod 0755 $(INITRAMFS_ROOT)/lib/*.so; fi
 	$(TAR) --format=ustar -cf $@ -C $(INITRAMFS_ROOT) .
 	@echo "USTAR initramfs ready: $@"
 

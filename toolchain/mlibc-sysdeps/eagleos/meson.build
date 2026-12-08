@@ -16,11 +16,19 @@ if not no_headers
 endif
 
 if not headers_only
-    crt = custom_target('crt0',
+    crt0 = custom_target('crt0',
         build_by_default: true,
         command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
         input: 'crt-x86_64/crt0.S',
         output: 'crt0.o',
+        install: true,
+        install_dir: get_option('libdir')
+    )
+    scrt0 = custom_target('Scrt0',
+        build_by_default: true,
+        command: c_compiler.cmd_array() + ['-fPIE', '-c', '-o', '@OUTPUT@', '@INPUT@'],
+        input: 'crt-x86_64/Scrt0.S',
+        output: 'Scrt0.o',
         install: true,
         install_dir: get_option('libdir')
     )

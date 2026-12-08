@@ -1,4 +1,4 @@
-EagleOS v0.9.0-9.1B — mlibc Kernel ABI & x86_64-eagleos Cross-Toolchain
+EagleOS v0.9.0-9.2 — mlibc Kernel ABI & x86_64-eagleos Cross-Toolchain
 ==================================================================
 Key features active right now:
   • IA32_FS_BASE Thread-Local Storage (SYS_TCB_SET) across sleep & fork

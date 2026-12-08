@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.9.0-9.1B mlibc ABI self-tests...");
+    println("Running EagleOS v0.9.0-9.2 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -452,6 +452,6 @@ int main(int argc, char **argv, char **envp)
                     : "  [FAIL] SYS_SETPGID / SYS_GETPGID / kill(-pgid)");
     if (!pgid_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.9.0-9.1B mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    println(failures == 0 ? "All v0.9.0-9.2 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

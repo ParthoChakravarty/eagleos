@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# EagleOS v0.9.0-9.1B Cross-Toolchain Builder (Binutils + GCC + mlibc) for Fedora 45
+# EagleOS v0.9.0-9.2 Relocatable Cross-Toolchain Builder (Binutils + GCC + static & shared mlibc)
 # Target triple: x86_64-eagleos
+#
 # Usage:
 #   ./toolchain/build-toolchain.sh            # Run all steps (1..5)
-#   ./toolchain/build-toolchain.sh --from=3   # Resume from step 3
+#   ./toolchain/build-toolchain.sh --from=5   # Rebuild mlibc (static + shared) & verification apps
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 TARGET="x86_64-eagleos"
 PREFIX="${SCRIPT_DIR}/prefix"
-SYSROOT="${SCRIPT_DIR}/sysroot"
+# Placing SYSROOT inside PREFIX enables GCC's built-in relative sysroot relocation:
+# moving or copying toolchain/prefix anywhere automatically updates -print-sysroot.
+SYSROOT="${PREFIX}/sysroot"
 SRC_DIR="${SCRIPT_DIR}/src"
 BUILD_DIR="${SCRIPT_DIR}/build"
 JOBS="${JOBS:-$(nproc)}"
@@ -29,9 +32,7 @@ for arg in "$@"; do
     esac
 done
 
-TOOL_BIN="${PREFIX}/bin"
-[ -x "${SCRIPT_DIR}/bin/${TARGET}-gcc" ] && TOOL_BIN="${SCRIPT_DIR}/bin"
-export PATH="${TOOL_BIN}:${PREFIX}/bin:${PATH}"
+export PATH="${PREFIX}/bin:${PATH}"
 
 mkdir -p "${PREFIX}" "${SYSROOT}/usr/include" "${SYSROOT}/usr/lib" "${SRC_DIR}" "${BUILD_DIR}"
 
@@ -49,7 +50,7 @@ check_deps() {
 }
 
 fetch_sources() {
-    echo "=== [Step 1/5] Fetching Binutils ${BINUTILS_VER}, GCC ${GCC_VER}, and mlibc ${MLIBC_TAG} ==="
+    echo "=== [Step 1/5] Fetching & patching Binutils ${BINUTILS_VER}, GCC ${GCC_VER}, and mlibc ${MLIBC_TAG} ==="
     cd "${SRC_DIR}"
 
     if [ ! -d "binutils-${BINUTILS_VER}" ]; then
@@ -75,14 +76,12 @@ fetch_sources() {
 }
 
 write_meson_cross_file() {
-    local tbin="${PREFIX}/bin"
-    [ -x "${SCRIPT_DIR}/bin/${TARGET}-gcc" ] && tbin="${SCRIPT_DIR}/bin"
     cat > "${BUILD_DIR}/eagleos-cross.ini" <<EOF
 [binaries]
-c = '${tbin}/${TARGET}-gcc'
-cpp = '${tbin}/${TARGET}-g++'
-ar = '${tbin}/${TARGET}-ar'
-strip = '${tbin}/${TARGET}-strip'
+c = '${PREFIX}/bin/${TARGET}-gcc'
+cpp = '${PREFIX}/bin/${TARGET}-g++'
+ar = '${PREFIX}/bin/${TARGET}-ar'
+strip = '${PREFIX}/bin/${TARGET}-strip'
 
 [built-in options]
 c_args = ['--sysroot=${SYSROOT}']
@@ -118,10 +117,12 @@ for name in ("linux", "crypt"):
         if m:
             opts.append(f"-D{name}_option=disabled" if m.group(1) == "feature" else f"-D{name}_option=false")
 
-# Always disable host-libc tests / test suite during cross-build
 for test_opt in ("build_tests", "build_tests_host_libc"):
     if re.search(rf"option\(\s*'{test_opt}'", opt_text):
         opts.append(f"-D{test_opt}=false")
+
+if re.search(r"option\(\s*'default_library_paths'", opt_text):
+    opts.append('-Ddefault_library_paths=["/lib","/usr/lib","/mnt/lib"]')
 
 print(" ".join(opts))
 PYEOF
@@ -162,7 +163,7 @@ install_mlibc_headers() {
 }
 
 build_gcc() {
-    echo "=== [Step 4/5] Building ${TARGET} GCC ${GCC_VER} (C + C++ + libgcc) ==="
+    echo "=== [Step 4/5] Building ${TARGET} GCC ${GCC_VER} (C + C++ + PIC libgcc + crtbeginS/T) ==="
     rm -rf "${BUILD_DIR}/gcc"
     mkdir -p "${BUILD_DIR}/gcc"
     cd "${BUILD_DIR}/gcc"
@@ -177,6 +178,7 @@ build_gcc() {
         --prefix="${PREFIX}" \
         --with-sysroot="${SYSROOT}" \
         --enable-languages=c,c++ \
+        --enable-initfini-array \
         --disable-nls \
         --disable-shared \
         --disable-multilib
@@ -189,7 +191,7 @@ build_gcc() {
 }
 
 build_mlibc_and_verify() {
-    echo "=== [Step 5/5] Building static mlibc + compiling mlibc_hello verification app ==="
+    echo "=== [Step 5/5] Building static + shared mlibc (ld.so + libc.so) & verification apps ==="
     python3 "${SCRIPT_DIR}/scripts/patch_mlibc.py" "${SRC_DIR}/mlibc" "${SCRIPT_DIR}/mlibc-sysdeps/eagleos"
     write_meson_cross_file
     rm -rf "${BUILD_DIR}/mlibc"
@@ -200,26 +202,49 @@ build_mlibc_and_verify() {
         --cross-file="${BUILD_DIR}/eagleos-cross.ini" \
         --prefix=/usr \
         --libdir=lib \
-        -Ddefault_library=static \
+        -Ddefault_library=both \
         ${extra_opts}
     DESTDIR="${SYSROOT}" ninja -C "${BUILD_DIR}/mlibc" install
 
-    echo "Compiling userland/examples/mlibc_hello.c with ${TARGET}-gcc..."
-    mkdir -p "${REPO_ROOT}/initramfs/bin"
-    "${TOOL_BIN}/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
+    # Stage runtime linker & libc.so into initramfs/lib/ so every dynamic ELF finds /lib/ld.so & /lib/libc.so
+    mkdir -p "${REPO_ROOT}/initramfs/lib" "${REPO_ROOT}/initramfs/bin" "${REPO_ROOT}/diskfs/bin"
+    cp -f "${SYSROOT}/usr/lib/ld.so" "${REPO_ROOT}/initramfs/lib/ld.so"
+    cp -f "${SYSROOT}/usr/lib/libc.so" "${REPO_ROOT}/initramfs/lib/libc.so"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/ld.so"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libc.so"
+
+    echo "Compiling static userland/examples/mlibc_hello.c -> initramfs/bin/mlibc_hello..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -static \
         "${REPO_ROOT}/userland/examples/mlibc_hello.c" \
         -o "${REPO_ROOT}/initramfs/bin/mlibc_hello"
-    "${TOOL_BIN}/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/mlibc_hello"
+
+    echo "Compiling shared libdemo.so + dynamic PIE mlibc_dyn (\$ORIGIN RPATH) -> diskfs/bin/..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIC -shared \
+        -Wl,-soname,libdemo.so \
+        "${REPO_ROOT}/userland/examples/libdemo.c" \
+        -o "${REPO_ROOT}/diskfs/bin/libdemo.so"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/diskfs/bin/libdemo.so"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie \
+        "${REPO_ROOT}/userland/examples/mlibc_dyn.c" \
+        -L"${REPO_ROOT}/diskfs/bin" -ldemo \
+        -Wl,-rpath,'$ORIGIN' \
+        -o "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
 
     echo ""
-    echo "SUCCESS! x86_64-eagleos toolchain and mlibc are ready:"
-    echo "  Compiler: ${PREFIX}/bin/${TARGET}-gcc"
-    echo "  Sysroot:  ${SYSROOT}"
-    echo "  Test app: ${REPO_ROOT}/initramfs/bin/mlibc_hello"
+    echo "SUCCESS! Relocatable x86_64-eagleos toolchain (static + dynamic ld.so) is ready:"
+    echo "  Compiler:     ${PREFIX}/bin/${TARGET}-gcc"
+    echo "  Sysroot:      $("${PREFIX}/bin/${TARGET}-gcc" -print-sysroot)"
+    echo "  Runtime libs: initramfs/lib/ld.so, initramfs/lib/libc.so"
+    echo "  Static test:  initramfs/bin/mlibc_hello"
+    echo "  Dynamic test: diskfs/bin/mlibc_dyn + diskfs/bin/libdemo.so (\$ORIGIN RPATH)"
     echo ""
-    echo "Rebuild EagleOS and test mlibc_hello inside QEMU:"
-    echo "  make clean && make && make check && make run"
+    echo "Rebuild EagleOS and test both static and dynamic binaries inside QEMU:"
+    echo "  make disk && make && make check && make run"
     echo "  eagle:/$ mlibc_hello"
+    echo "  eagle:/$ mlibc_dyn"
 }
 
 check_deps

@@ -174,6 +174,48 @@ int sys_open(const char *pathname, int flags, mode_t mode, int *fd) {
     return 0;
 }
 
+int sys_close(int fd) {
+    int64_t rc = raw_syscall1(SYS_CLOSE, static_cast<uint64_t>(fd));
+    return (rc < 0) ? static_cast<int>(-rc) : 0;
+}
+
+int sys_read(int fd, void *buf, size_t count, ssize_t *bytes_read) {
+    int64_t rc = raw_syscall3(SYS_READ, static_cast<uint64_t>(fd),
+                              reinterpret_cast<uint64_t>(buf), count);
+    if (rc < 0) return static_cast<int>(-rc);
+    *bytes_read = static_cast<ssize_t>(rc);
+    return 0;
+}
+
+int sys_seek(int fd, off_t offset, int whence, off_t *new_offset) {
+    int64_t rc = raw_syscall3(SYS_LSEEK, static_cast<uint64_t>(fd),
+                              static_cast<uint64_t>(offset), static_cast<uint64_t>(whence));
+    if (rc < 0) return static_cast<int>(-rc);
+    *new_offset = static_cast<off_t>(rc);
+    return 0;
+}
+
+int sys_stat(fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
+    eagleos_stat est;
+    int64_t rc = -EINVAL;
+    if (fsfdt == fsfd_target::fd) {
+        rc = raw_syscall2(SYS_FSTAT, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&est));
+    } else if (fsfdt == fsfd_target::path) {
+        rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(path), reinterpret_cast<uint64_t>(&est));
+    } else if (fsfdt == fsfd_target::fd_path) {
+        rc = raw_syscall4(SYS_FSTATAT,
+                          static_cast<uint64_t>(static_cast<int64_t>(fd)),
+                          reinterpret_cast<uint64_t>(path ? path : ""),
+                          reinterpret_cast<uint64_t>(&est),
+                          static_cast<uint64_t>(flags));
+    } else {
+        return ENOSYS;
+    }
+    if (rc < 0) return static_cast<int>(-rc);
+    translate_stat(est, statbuf);
+    return 0;
+}
+
 #endif // MLIBC_BUILDING_RTLD || !MLIBC_STATIC_BUILD
 
 #if !defined(MLIBC_BUILDING_RTLD) && !defined(MLIBC_BUILDING_RTDL)
@@ -226,53 +268,11 @@ int sys_read_entries(int handle, void *buffer, size_t max_size, size_t *bytes_re
     return 0;
 }
 
-int sys_close(int fd) {
-    int64_t rc = raw_syscall1(SYS_CLOSE, static_cast<uint64_t>(fd));
-    return (rc < 0) ? static_cast<int>(-rc) : 0;
-}
-
-int sys_read(int fd, void *buf, size_t count, ssize_t *bytes_read) {
-    int64_t rc = raw_syscall3(SYS_READ, static_cast<uint64_t>(fd),
-                              reinterpret_cast<uint64_t>(buf), count);
-    if (rc < 0) return static_cast<int>(-rc);
-    *bytes_read = static_cast<ssize_t>(rc);
-    return 0;
-}
-
 int sys_write(int fd, const void *buf, size_t count, ssize_t *bytes_written) {
     int64_t rc = raw_syscall3(SYS_WRITE, static_cast<uint64_t>(fd),
                               reinterpret_cast<uint64_t>(buf), count);
     if (rc < 0) return static_cast<int>(-rc);
     *bytes_written = static_cast<ssize_t>(rc);
-    return 0;
-}
-
-int sys_seek(int fd, off_t offset, int whence, off_t *new_offset) {
-    int64_t rc = raw_syscall3(SYS_LSEEK, static_cast<uint64_t>(fd),
-                              static_cast<uint64_t>(offset), static_cast<uint64_t>(whence));
-    if (rc < 0) return static_cast<int>(-rc);
-    *new_offset = static_cast<off_t>(rc);
-    return 0;
-}
-
-int sys_stat(fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
-    eagleos_stat est;
-    int64_t rc = -EINVAL;
-    if (fsfdt == fsfd_target::fd) {
-        rc = raw_syscall2(SYS_FSTAT, static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&est));
-    } else if (fsfdt == fsfd_target::path) {
-        rc = raw_syscall2(SYS_STAT, reinterpret_cast<uint64_t>(path), reinterpret_cast<uint64_t>(&est));
-    } else if (fsfdt == fsfd_target::fd_path) {
-        rc = raw_syscall4(SYS_FSTATAT,
-                          static_cast<uint64_t>(static_cast<int64_t>(fd)),
-                          reinterpret_cast<uint64_t>(path ? path : ""),
-                          reinterpret_cast<uint64_t>(&est),
-                          static_cast<uint64_t>(flags));
-    } else {
-        return ENOSYS;
-    }
-    if (rc < 0) return static_cast<int>(-rc);
-    translate_stat(est, statbuf);
     return 0;
 }
 
