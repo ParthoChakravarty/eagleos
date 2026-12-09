@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.20.0-20.1 Terminal.app (/Applications/Terminal.app/terminal, /bin/terminal)
+ * EagleOS v0.20.0 Terminal.app (/Applications/Terminal.app/terminal, /bin/terminal)
  * Full Unix98 PTY GUI Terminal Emulator:
  *   - Opens /dev/ptmx + /dev/pts/<N> so isatty(), tcgetattr/tcsetattr, kilo, dash,
  *     lua, and sh foreground job control (Ctrl+C SIGINT) work natively inside GUI

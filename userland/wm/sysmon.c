@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.20.0-20.1 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
+ * EagleOS v0.20.0 System Monitor (/Applications/SysMon.app/sysmon, /bin/sysmon)
  * Reads live multi-core CPU busy/idle deltas from /proc/stat on a steady 1 Hz
  * monotonic cadence (decoupled from mouse hover events so cursor motion never
  * triggers /proc spikes or redundant repaints).

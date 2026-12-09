@@ -1,5 +1,5 @@
-# Build and validation status — EagleOS v0.20.0-20.1 (Phase 20.1: Zero-Flicker SMP Compositor & IPI Balancing)
+# Build and validation status — EagleOS v0.20.0 (Zero-Flicker SMP Desktop, CSPRNG, SNTP, & HTTPS/TLS 1.3)
 
-- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 68 objects, 0 unresolved, 0 SSE/x87). Includes `SHMFS_MAX_PAGES = 8192` (32 MiB) and round-robin idle-CPU wakeup balancing (`rr_idle_cursor`) in `kernel/sched/sched.c`.
-- **Host Unit Tests:** Verified multi-threaded concurrent producer/consumer lock-free triple-buffered SHM mailbox protocol (50,000 frames with zero torn reads) and round-robin idle-CPU IPI balancing.
-- **Userland & Desktop:** `libeagle.a`, all 17 native binaries (`22`-suite `abitest`), `/bin/play`, triple-buffered `libeagleui.so`, and all 10 dynamically linked GUI apps (including triple-buffered `eagledm`, decoupled 1 Hz `SysMon.app`, and throttled `Notes.app`/`FontView.app`) passed `-Werror`.
+- **Kernel (`kernel.elf`):** Compiled cleanly in both `debug` and `release` modes (`-Wall -Wextra -Wshadow -Wconversion -Werror`, 69 objects, 0 unresolved, 0 SSE/x87). Includes ChaCha20 CSPRNG (`kernel/core/random.c`), `/dev/urandom`, `/dev/random`, `rtc_set_realtime()`, `SYS_GETRANDOM` (`79`), `SYS_CLOCK_SETTIME` (`80`), `SHMFS_MAX_PAGES = 8192`, and round-robin idle-CPU IPI balancing.
+- **Host Unit Tests:** Verified ChaCha20 CSPRNG output diversity/rekeying/entropy mixing, `/dev/urandom` VFS reads, `rtc_set_realtime()` updates, lock-free triple-buffered SHM mailbox (50,000 frames, 0 torn reads), and both mbedTLS-enabled and HTTP-only compilation of `fetch.c` and `pkg.c`.
+- **Userland & Ports:** `libeagle.a`, all 17 native binaries (`23`-suite `abitest`), `/bin/ntpdate`, `/bin/fetch`, `/bin/pkg`, `/bin/play`, `libeagleui.so`, all 10 GUI apps, and `ports/mbedtls.sh` passed `-Werror` and syntax checks.

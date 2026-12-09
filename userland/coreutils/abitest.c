@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.20.0-20.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.20.0 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -952,6 +952,42 @@ int main(int argc, char **argv, char **envp)
                        : "  [FAIL] Phase 19.2 Parallel SMP stress");
     if (!smp_par_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.20.0-20.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 23. Phase 20.2 Kernel CSPRNG (/dev/urandom + SYS_GETRANDOM) & SYS_CLOCK_SETTIME */
+    bool crypto_ok = false;
+    {
+        bool ok = true;
+        uint8_t ur1[32], ur2[32], gr1[64], gr2[64];
+        memset(ur1, 0, sizeof(ur1)); memset(ur2, 0, sizeof(ur2));
+        memset(gr1, 0, sizeof(gr1)); memset(gr2, 0, sizeof(gr2));
+
+        int ufd = sys_open("/dev/urandom", EAGLEOS_O_RDONLY, 0U);
+        ok = ok && (ufd >= 0) &&
+             (sys_read(ufd, ur1, sizeof(ur1)) == (int64_t)sizeof(ur1)) &&
+             (sys_read(ufd, ur2, sizeof(ur2)) == (int64_t)sizeof(ur2)) &&
+             (memcmp(ur1, ur2, sizeof(ur1)) != 0);
+        if (ufd >= 0) { (void)sys_close(ufd); }
+
+        ok = ok && (sys_getrandom(gr1, sizeof(gr1), 0U) == (int64_t)sizeof(gr1)) &&
+             (sys_getrandom(gr2, sizeof(gr2), 0U) == (int64_t)sizeof(gr2)) &&
+             (memcmp(gr1, gr2, sizeof(gr1)) != 0);
+
+        struct eagleos_timespec ct0, ctset, ct1;
+        memset(&ct0, 0, sizeof(ct0)); memset(&ct1, 0, sizeof(ct1));
+        ok = ok && (sys_clock_gettime(EAGLEOS_CLOCK_REALTIME, &ct0) == 0);
+        ctset.tv_sec = ct0.tv_sec + 10;
+        ctset.tv_nsec = ct0.tv_nsec;
+        ok = ok && (sys_clock_settime(EAGLEOS_CLOCK_REALTIME, &ctset) == 0) &&
+             (sys_clock_gettime(EAGLEOS_CLOCK_REALTIME, &ct1) == 0) &&
+             (ct1.tv_sec >= ct0.tv_sec + 9);
+        /* Restore original realtime clock cleanly */
+        (void)sys_clock_settime(EAGLEOS_CLOCK_REALTIME, &ct0);
+
+        crypto_ok = ok;
+    }
+    println(crypto_ok ? "  [PASS] Phase 20.2 Kernel CSPRNG (/dev/urandom, SYS_GETRANDOM) & SYS_CLOCK_SETTIME"
+                      : "  [FAIL] Phase 20.2 Kernel CSPRNG & SYS_CLOCK_SETTIME");
+    if (!crypto_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.20.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

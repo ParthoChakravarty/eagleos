@@ -4,6 +4,7 @@
 #include <eagleos/framebuffer.h>
 #include <eagleos/hda.h>
 #include <eagleos/pty.h>
+#include <eagleos/random.h>
 #include <eagleos/i2c_hid.h>
 #include <eagleos/elf.h>
 #include <eagleos/errno.h>
@@ -520,6 +521,34 @@ static int64_t sys_clock_gettime(int clock_id, uint64_t user_ts)
     return (rc < 0) ? rc : 0;
 }
 
+static int64_t sys_clock_settime(int clock_id, uint64_t user_ts)
+{
+    if (clock_id != EAGLEOS_CLOCK_REALTIME) { return -EINVAL; }
+    struct eagleos_timespec ts;
+    int rc = copy_from_user(&ts, user_ts, sizeof(ts));
+    if (rc < 0) { return rc; }
+    return rtc_set_realtime(ts.tv_sec, ts.tv_nsec) ? 0 : -EINVAL;
+}
+
+static int64_t sys_getrandom(uint64_t user_buf, size_t len, uint32_t flags)
+{
+    (void)flags;
+    if (len == 0U) { return 0; }
+    if (user_buf == 0ULL) { return -EFAULT; }
+    size_t max_len = (len > 4096U) ? 4096U : len;
+    uint8_t kbuf[256];
+    size_t done = 0U;
+    while (done < max_len) {
+        size_t chunk = max_len - done;
+        if (chunk > sizeof(kbuf)) { chunk = sizeof(kbuf); }
+        random_bytes(kbuf, chunk);
+        int rc = copy_to_user(user_buf + done, kbuf, chunk);
+        if (rc < 0) { return (done > 0U) ? (int64_t)done : rc; }
+        done += chunk;
+    }
+    return (int64_t)done;
+}
+
 static int64_t sys_getdents(int fd, uint64_t user_buf, size_t max_entries)
 {
     if (max_entries == 0U) { return 0; }
@@ -560,8 +589,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.20.0-20.1", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.20.0-20.1 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.20.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.20.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -1119,6 +1148,8 @@ int64_t syscall_dispatch(struct syscall_frame *frame)
             ret = (rc < 0) ? rc : vfs_umount(upath, (a2 & VFS_UMOUNT_FORCE) != 0ULL);
             break;
         }
+        case SYS_GETRANDOM:     ret = sys_getrandom(a1, (size_t)a2, (uint32_t)a3); break;
+        case SYS_CLOCK_SETTIME: ret = sys_clock_settime((int)a1, a2); break;
         default:                ret = -ENOSYS; break;
     }
 

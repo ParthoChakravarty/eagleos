@@ -492,6 +492,21 @@ int sys_clock_get(int clock, time_t *secs, long *nanos) {
     return 0;
 }
 
+int sys_getentropy(void *buffer, size_t length) {
+    if (!buffer && length > 0) return EFAULT;
+    uint8_t *dst = static_cast<uint8_t *>(buffer);
+    size_t done = 0;
+    while (done < length) {
+        int64_t rc = raw_syscall3(SYS_GETRANDOM,
+                                  reinterpret_cast<uint64_t>(dst + done),
+                                  static_cast<uint64_t>(length - done), 0ULL);
+        if (rc < 0) return static_cast<int>(-rc);
+        if (rc == 0) return EIO;
+        done += static_cast<size_t>(rc);
+    }
+    return 0;
+}
+
 int sys_sleep(time_t *secs, long *nanos) {
     uint64_t ms = static_cast<uint64_t>(*secs) * 1000ULL +
                   static_cast<uint64_t>(*nanos) / 1000000ULL;

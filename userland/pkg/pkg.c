@@ -10,6 +10,7 @@
  *   - Developer tooling: pkg init, pkg init --template, pkg build
  *   - Consumer tooling:  pkg update, search, info, list, install, remove, verify, run
  */
+#include "../net/tls_client.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -880,7 +881,7 @@ static bool inspect_and_validate_pkg(const char *pkg_path, struct pkg_meta *meta
  * Built-in HTTP/1.1 Downloader (same proven TCP logic as /bin/fetch)
  * ------------------------------------------------------------------------- */
 struct http_reader {
-    int fd;
+    struct eagle_tls_conn *conn;
     uint8_t buf[4096];
     size_t pos;
     size_t len;
@@ -889,7 +890,7 @@ struct http_reader {
 static int hr_getc(struct http_reader *hr)
 {
     if (hr->pos >= hr->len) {
-        ssize_t n = recv(hr->fd, hr->buf, sizeof(hr->buf), 0);
+        ssize_t n = eagle_tls_recv(hr->conn, hr->buf, sizeof(hr->buf));
         if (n <= 0) { return -1; }
         hr->pos = 0U;
         hr->len = (size_t)n;
@@ -922,173 +923,227 @@ static size_t hr_read(struct http_reader *hr, uint8_t *dst, size_t count)
         hr->pos += take;
         return take;
     }
-    ssize_t n = recv(hr->fd, dst, count, 0);
+    ssize_t n = eagle_tls_recv(hr->conn, dst, count);
     return (n > 0) ? (size_t)n : 0U;
 }
 
-static bool http_download(const char *url, const char *dest_path)
+static bool http_download(const char *start_url, const char *dest_path)
 {
-    if (strncmp(url, "http://", 7) != 0) {
-        fprintf(stderr, "pkg: only http:// URLs are supported (got '%s')\n", url);
-        return false;
-    }
-    const char *p = url + 7;
-    const char *slash = strchr(p, '/');
-    size_t auth_len = slash ? (size_t)(slash - p) : strlen(p);
-    if (auth_len == 0U || auth_len >= 255U) { return false; }
+    char cur_url[1024];
+    snprintf(cur_url, sizeof(cur_url), "%.1023s", start_url);
 
-    char host[256], port_str[16], path[768];
-    const char *colon = memchr(p, ':', auth_len);
-    if (colon) {
-        size_t hlen = (size_t)(colon - p);
-        size_t plen = auth_len - hlen - 1U;
-        if (hlen == 0U || plen == 0U || plen >= sizeof(port_str)) { return false; }
-        memcpy(host, p, hlen); host[hlen] = '\0';
-        memcpy(port_str, colon + 1, plen); port_str[plen] = '\0';
-    } else {
-        memcpy(host, p, auth_len); host[auth_len] = '\0';
-        snprintf(port_str, sizeof(port_str), "80");
-    }
-    if (slash) { snprintf(path, sizeof(path), "%.767s", slash); }
-    else { snprintf(path, sizeof(path), "/"); }
-
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons((uint16_t)strtoul(port_str, NULL, 10));
-
-    if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
-        struct addrinfo hints, *res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
-            fprintf(stderr, "pkg: DNS lookup failed for '%s'\n", host);
+    for (int hop = 0; hop <= 5; hop++) {
+        bool is_https = false;
+        const char *p = NULL;
+        if (strncmp(cur_url, "https://", 8) == 0) {
+            is_https = true;
+            p = cur_url + 8;
+        } else if (strncmp(cur_url, "http://", 7) == 0) {
+            is_https = false;
+            p = cur_url + 7;
+        } else {
+            fprintf(stderr, "pkg: URL must start with http:// or https:// (got '%s')\n", cur_url);
             return false;
         }
-        sin.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-        freeaddrinfo(res);
-    }
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { perror("pkg: socket"); return false; }
+        const char *slash = strchr(p, '/');
+        size_t auth_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (auth_len == 0U || auth_len >= 255U) { return false; }
 
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
-        fprintf(stderr, "pkg: cannot connect to %s:%s (%s)\n", host, port_str, strerror(errno));
-        close(fd);
-        return false;
-    }
-
-    char req[1280];
-    int rlen = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s:%s\r\n"
-        "User-Agent: EagleOS-pkg/0.10.1\r\n"
-        "Accept: */*\r\n"
-        "Connection: close\r\n\r\n",
-        path, host, port_str);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { close(fd); return false; }
-
-    size_t sent = 0U;
-    while (sent < (size_t)rlen) {
-        ssize_t n = send(fd, req + sent, (size_t)rlen - sent, 0);
-        if (n <= 0) { close(fd); return false; }
-        sent += (size_t)n;
-    }
-
-    struct http_reader hr;
-    memset(&hr, 0, sizeof(hr));
-    hr.fd = fd;
-
-    char status_line[256];
-    if (!hr_readline(&hr, status_line, sizeof(status_line))) {
-        fprintf(stderr, "pkg: empty HTTP response from %s\n", url);
-        close(fd);
-        return false;
-    }
-    int status = 0;
-    const char *sp = strchr(status_line, ' ');
-    if (sp) { status = atoi(sp + 1); }
-
-    bool has_cl = false, is_chunked = false;
-    uint64_t content_len = 0ULL;
-    char hline[512];
-    while (hr_readline(&hr, hline, sizeof(hline))) {
-        if (hline[0] == '\0') { break; }
-        if (ascii_strncasecmp(hline, "Content-Length:", 15) == 0) {
-            const char *v = hline + 15;
-            while (*v == ' ' || *v == '\t') { v++; }
-            content_len = (uint64_t)strtoull(v, NULL, 10);
-            has_cl = true;
-        } else if (ascii_strncasecmp(hline, "Transfer-Encoding:", 18) == 0) {
-            if (ascii_contains_ci(hline + 18, "chunked")) { is_chunked = true; }
+        char host[256], port_str[16], path[768];
+        const char *colon = memchr(p, ':', auth_len);
+        if (colon) {
+            size_t hlen = (size_t)(colon - p);
+            size_t plen = auth_len - hlen - 1U;
+            if (hlen == 0U || plen == 0U || plen >= sizeof(port_str)) { return false; }
+            memcpy(host, p, hlen); host[hlen] = '\0';
+            memcpy(port_str, colon + 1, plen); port_str[plen] = '\0';
+        } else {
+            memcpy(host, p, auth_len); host[auth_len] = '\0';
+            snprintf(port_str, sizeof(port_str), "%s", is_https ? "443" : "80");
         }
-    }
+        if (slash) { snprintf(path, sizeof(path), "%.767s", slash); }
+        else { snprintf(path, sizeof(path), "/"); }
 
-    if (status < 200 || status >= 300) {
-        fprintf(stderr, "pkg: HTTP %d fetching %s\n", status, url);
-        close(fd);
-        return false;
-    }
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons((uint16_t)strtoul(port_str, NULL, 10));
 
-    if (!mkdir_parents(dest_path)) {
-        close(fd);
-        return false;
-    }
-    (void)unlink(dest_path);
-    FILE *out = fopen(dest_path, "wb");
-    if (!out) {
-        fprintf(stderr, "pkg: cannot write '%s': %s\n", dest_path, strerror(errno));
-        close(fd);
-        return false;
-    }
+        if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+                fprintf(stderr, "pkg: DNS lookup failed for '%s'\n", host);
+                return false;
+            }
+            sin.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+            freeaddrinfo(res);
+        }
 
-    bool ok = true;
-    uint8_t tmp[4096];
-    if (is_chunked) {
-        char cline[128];
-        for (;;) {
-            if (!hr_readline(&hr, cline, sizeof(cline))) { ok = false; break; }
-            char *semi = strchr(cline, ';');
-            if (semi) { *semi = '\0'; }
-            unsigned long csz = strtoul(cline, NULL, 16);
-            if (csz == 0UL) { break; }
-            size_t rem = (size_t)csz;
-            while (rem > 0U) {
-                size_t want = (rem < sizeof(tmp)) ? rem : sizeof(tmp);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { perror("pkg: socket"); return false; }
+
+        struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+            fprintf(stderr, "pkg: cannot connect to %s:%s (%s)\n", host, port_str, strerror(errno));
+            close(fd);
+            return false;
+        }
+
+        struct eagle_tls_conn conn;
+        eagle_tls_init(&conn, fd);
+        if (is_https) {
+            if (!eagle_tls_handshake(&conn, host, NULL, false, false, "pkg")) {
+                eagle_tls_close(&conn);
+                return false;
+            }
+        }
+
+        char req[1280];
+        bool def_port = (is_https && strcmp(port_str, "443") == 0) ||
+                        (!is_https && strcmp(port_str, "80") == 0);
+        int rlen = def_port
+            ? snprintf(req, sizeof(req),
+                "GET %s HTTP/1.1\r\n"
+                "Host: %s\r\n"
+                "User-Agent: EagleOS-pkg/0.20.0\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n\r\n",
+                path, host)
+            : snprintf(req, sizeof(req),
+                "GET %s HTTP/1.1\r\n"
+                "Host: %s:%s\r\n"
+                "User-Agent: EagleOS-pkg/0.20.0\r\n"
+                "Accept: */*\r\n"
+                "Connection: close\r\n\r\n",
+                path, host, port_str);
+        if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { eagle_tls_close(&conn); return false; }
+
+        if (!eagle_tls_send_all(&conn, req, (size_t)rlen)) {
+            eagle_tls_close(&conn);
+            return false;
+        }
+
+        struct http_reader hr;
+        memset(&hr, 0, sizeof(hr));
+        hr.conn = &conn;
+
+        char status_line[256];
+        if (!hr_readline(&hr, status_line, sizeof(status_line))) {
+            fprintf(stderr, "pkg: empty HTTP response from %s\n", cur_url);
+            eagle_tls_close(&conn);
+            return false;
+        }
+        int status = 0;
+        const char *sp = strchr(status_line, ' ');
+        if (sp) { status = atoi(sp + 1); }
+
+        bool has_cl = false, is_chunked = false;
+        uint64_t content_len = 0ULL;
+        char location[768] = { 0 };
+        char hline[512];
+        while (hr_readline(&hr, hline, sizeof(hline))) {
+            if (hline[0] == '\0') { break; }
+            if (ascii_strncasecmp(hline, "Content-Length:", 15) == 0) {
+                const char *v = hline + 15;
+                while (*v == ' ' || *v == '\t') { v++; }
+                content_len = (uint64_t)strtoull(v, NULL, 10);
+                has_cl = true;
+            } else if (ascii_strncasecmp(hline, "Transfer-Encoding:", 18) == 0) {
+                if (ascii_contains_ci(hline + 18, "chunked")) { is_chunked = true; }
+            } else if (ascii_strncasecmp(hline, "Location:", 9) == 0) {
+                const char *v = hline + 9;
+                while (*v == ' ' || *v == '\t') { v++; }
+                snprintf(location, sizeof(location), "%.767s", v);
+            }
+        }
+
+        if ((status == 301 || status == 302 || status == 303 ||
+             status == 307 || status == 308) && location[0] != '\0') {
+            eagle_tls_close(&conn);
+            if (hop == 5) {
+                fprintf(stderr, "pkg: too many redirects fetching %s\n", start_url);
+                return false;
+            }
+            const char *scheme = is_https ? "https" : "http";
+            if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0) {
+                snprintf(cur_url, sizeof(cur_url), "%.1023s", location);
+            } else if (location[0] == '/') {
+                snprintf(cur_url, sizeof(cur_url), "%s://%.255s:%.15s%.700s", scheme, host, port_str, location);
+            } else {
+                snprintf(cur_url, sizeof(cur_url), "%s://%.255s:%.15s/%.700s", scheme, host, port_str, location);
+            }
+            continue;
+        }
+
+        if (status < 200 || status >= 300) {
+            fprintf(stderr, "pkg: HTTP %d fetching %s\n", status, cur_url);
+            eagle_tls_close(&conn);
+            return false;
+        }
+
+        if (!mkdir_parents(dest_path)) {
+            eagle_tls_close(&conn);
+            return false;
+        }
+        (void)unlink(dest_path);
+        FILE *out = fopen(dest_path, "wb");
+        if (!out) {
+            fprintf(stderr, "pkg: cannot write '%s': %s\n", dest_path, strerror(errno));
+            eagle_tls_close(&conn);
+            return false;
+        }
+
+        bool ok = true;
+        uint8_t tmp[4096];
+        if (is_chunked) {
+            char cline[128];
+            for (;;) {
+                if (!hr_readline(&hr, cline, sizeof(cline))) { ok = false; break; }
+                char *semi = strchr(cline, ';');
+                if (semi) { *semi = '\0'; }
+                unsigned long csz = strtoul(cline, NULL, 16);
+                if (csz == 0UL) { break; }
+                size_t rem = (size_t)csz;
+                while (rem > 0U) {
+                    size_t want = (rem < sizeof(tmp)) ? rem : sizeof(tmp);
+                    size_t got = hr_read(&hr, tmp, want);
+                    if (got == 0U || fwrite(tmp, 1U, got, out) != got) { ok = false; break; }
+                    rem -= got;
+                }
+                if (!ok) { break; }
+                (void)hr_readline(&hr, cline, sizeof(cline));
+            }
+        } else if (has_cl) {
+            uint64_t rem = content_len;
+            while (rem > 0ULL) {
+                size_t want = (rem < sizeof(tmp)) ? (size_t)rem : sizeof(tmp);
                 size_t got = hr_read(&hr, tmp, want);
                 if (got == 0U || fwrite(tmp, 1U, got, out) != got) { ok = false; break; }
-                rem -= got;
+                rem -= (uint64_t)got;
             }
-            if (!ok) { break; }
-            (void)hr_readline(&hr, cline, sizeof(cline));
+        } else {
+            for (;;) {
+                size_t got = hr_read(&hr, tmp, sizeof(tmp));
+                if (got == 0U) { break; }
+                if (fwrite(tmp, 1U, got, out) != got) { ok = false; break; }
+            }
         }
-    } else if (has_cl) {
-        uint64_t rem = content_len;
-        while (rem > 0ULL) {
-            size_t want = (rem < sizeof(tmp)) ? (size_t)rem : sizeof(tmp);
-            size_t got = hr_read(&hr, tmp, want);
-            if (got == 0U || fwrite(tmp, 1U, got, out) != got) { ok = false; break; }
-            rem -= (uint64_t)got;
-        }
-    } else {
-        for (;;) {
-            size_t got = hr_read(&hr, tmp, sizeof(tmp));
-            if (got == 0U) { break; }
-            if (fwrite(tmp, 1U, got, out) != got) { ok = false; break; }
-        }
-    }
 
-    fclose(out);
-    close(fd);
-    if (!ok) {
-        (void)unlink(dest_path);
-        fprintf(stderr, "pkg: truncated HTTP download from %s\n", url);
+        fclose(out);
+        eagle_tls_close(&conn);
+        if (!ok) {
+            (void)unlink(dest_path);
+            fprintf(stderr, "pkg: truncated download from %s\n", cur_url);
+        }
+        return ok;
     }
-    return ok;
+    return false;
 }
 
 /* -------------------------------------------------------------------------

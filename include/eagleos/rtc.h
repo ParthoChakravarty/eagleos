@@ -15,6 +15,7 @@ struct rtc_datetime {
 
 bool rtc_init(void);
 void rtc_get_realtime(int64_t *sec_out, int64_t *nsec_out);
+bool rtc_set_realtime(int64_t sec, int64_t nsec);
 void rtc_get_monotonic(int64_t *sec_out, int64_t *nsec_out);
 int64_t rtc_boot_epoch(void);
 

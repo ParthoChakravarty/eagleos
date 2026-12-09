@@ -90,6 +90,8 @@ int sys_dup(int oldfd);
 int sys_dup2(int oldfd, int newfd);
 int64_t sys_sysctl(uint32_t cmd);
 int sys_umount(const char *path, uint32_t flags);
+int64_t sys_getrandom(void *buf, size_t len, uint32_t flags);
+int sys_clock_settime(int clock_id, const struct eagleos_timespec *ts);
 
 /* User-space heap allocator (backed by sys_brk) */
 void *malloc(size_t size);

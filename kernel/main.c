@@ -31,6 +31,7 @@
 #include <eagleos/pic.h>
 #include <eagleos/pmm.h>
 #include <eagleos/ramfs.h>
+#include <eagleos/random.h>
 #include <eagleos/rtc.h>
 #include <eagleos/sched.h>
 #include <eagleos/serial.h>
@@ -47,7 +48,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.20.0-20.1"
+#define EAGLEOS_VERSION "0.20.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -358,6 +359,10 @@ void kmain(void)
 
     (void)rtc_init();
     boot_log("[OK] CMOS RTC wall-clock initialized.\n");
+    random_init();
+    boot_log(random_has_hw_rdrand()
+                 ? "[OK] Kernel CSPRNG online (/dev/urandom, ChaCha20 + HW RDRAND).\n"
+                 : "[OK] Kernel CSPRNG online (/dev/urandom, ChaCha20 + RDTSC/RTC).\n");
 
     boot_log("[..] Initializing PS/2 keyboard & mouse...\n");
     bool keyboard_ready = keyboard_init();

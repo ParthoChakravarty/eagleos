@@ -437,3 +437,13 @@ int sys_umount(const char *path, uint32_t flags)
 {
     return (int)syscall2(SYS_UMOUNT, (uint64_t)(uintptr_t)path, (uint64_t)flags);
 }
+
+int64_t sys_getrandom(void *buf, size_t len, uint32_t flags)
+{
+    return syscall3(SYS_GETRANDOM, (uint64_t)(uintptr_t)buf, (uint64_t)len, (uint64_t)flags);
+}
+
+int sys_clock_settime(int clock_id, const struct eagleos_timespec *ts)
+{
+    return (int)syscall2(SYS_CLOCK_SETTIME, (uint64_t)(int64_t)clock_id, (uint64_t)(uintptr_t)ts);
+}

@@ -4,6 +4,7 @@
 #include <eagleos/framebuffer.h>
 #include <eagleos/hda.h>
 #include <eagleos/pty.h>
+#include <eagleos/random.h>
 #include <eagleos/keyboard.h>
 #include <eagleos/mouse.h>
 #include <eagleos/sched.h>
@@ -332,6 +333,61 @@ static struct vfs_node dev_shm_dir_node = {
 };
 
 
+
+/* ---- /dev/urandom & /dev/random ---- */
+static int64_t dev_random_read(struct vfs_node *node, uint64_t off, void *buf, size_t count)
+{
+    (void)node; (void)off;
+    if (buf == NULL) { return -EINVAL; }
+    if (count == 0U) { return 0; }
+    random_bytes(buf, count);
+    return (int64_t)count;
+}
+
+static int64_t dev_random_write(struct vfs_node *node, uint64_t off, const void *buf, size_t count)
+{
+    (void)node; (void)off;
+    if (buf == NULL) { return -EINVAL; }
+    size_t mix = (count > 512U) ? 512U : count;
+    random_add_entropy(buf, mix);
+    return (int64_t)count;
+}
+
+static int dev_random_poll(struct vfs_node *node, uint32_t events)
+{
+    (void)node;
+    int rev = 0;
+    if ((events & EAGLEOS_POLLIN) != 0U)  { rev |= EAGLEOS_POLLIN; }
+    if ((events & EAGLEOS_POLLOUT) != 0U) { rev |= EAGLEOS_POLLOUT; }
+    return rev;
+}
+
+static const struct vfs_ops dev_random_ops = {
+    .read  = dev_random_read,
+    .write = dev_random_write,
+    .poll  = dev_random_poll
+};
+
+static struct vfs_node dev_urandom_node = {
+    .ino = 0xFFFFFFF8ULL,
+    .type = VFS_TYPE_CHARDEV,
+    .mode = 0666U,
+    .size = 0,
+    .nlink = 1U,
+    .refcount = 1U,
+    .ops = &dev_random_ops
+};
+
+static struct vfs_node dev_random_node = {
+    .ino = 0xFFFFFFF9ULL,
+    .type = VFS_TYPE_CHARDEV,
+    .mode = 0666U,
+    .size = 0,
+    .nlink = 1U,
+    .refcount = 1U,
+    .ops = &dev_random_ops
+};
+
 /* ---- /dev/ptmx & /dev/pts ---- */
 static const struct vfs_ops dev_ptmx_ops = {
     .open = pty_open_ptmx
@@ -442,6 +498,16 @@ static int devfs_lookup(struct vfs_node *dir, const char *name, struct vfs_node 
         *out = &dev_pts_dir_node;
         return 0;
     }
+    if (strcmp(name, "urandom") == 0) {
+        vfs_node_ref(&dev_urandom_node);
+        *out = &dev_urandom_node;
+        return 0;
+    }
+    if (strcmp(name, "random") == 0) {
+        vfs_node_ref(&dev_random_node);
+        *out = &dev_random_node;
+        return 0;
+    }
     return -ENOENT;
 }
 
@@ -493,6 +559,14 @@ static int devfs_readdir(struct vfs_node *dir, size_t index, struct vfs_dirent *
         case 10:
             out->ino = dev_pts_dir_node.ino; out->type = VFS_TYPE_DIR; out->mode = 0755U; out->size = 0;
             strlcpy(out->name, "pts", sizeof(out->name));
+            return 0;
+        case 11:
+            out->ino = dev_urandom_node.ino; out->type = VFS_TYPE_CHARDEV; out->mode = 0666U; out->size = 0;
+            strlcpy(out->name, "urandom", sizeof(out->name));
+            return 0;
+        case 12:
+            out->ino = dev_random_node.ino; out->type = VFS_TYPE_CHARDEV; out->mode = 0666U; out->size = 0;
+            strlcpy(out->name, "random", sizeof(out->name));
             return 0;
         default:
             return -ENOENT;

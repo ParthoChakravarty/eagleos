@@ -1,4 +1,5 @@
 #include <eagleos/rtc.h>
+#include <eagleos/spinlock.h>
 #include <eagleos/timer.h>
 
 #include <stddef.h>
@@ -7,7 +8,9 @@
 #define CMOS_ADDR_PORT 0x70U
 #define CMOS_DATA_PORT 0x71U
 
+static spinlock_t rtc_lock = SPINLOCK_INIT;
 static int64_t boot_epoch_sec = 0;
+static int64_t boot_epoch_nsec = 0;
 static uint64_t boot_ticks = 0;
 static bool rtc_ready = false;
 
@@ -138,11 +141,35 @@ void rtc_get_monotonic(int64_t *sec_out, int64_t *nsec_out)
 
 void rtc_get_realtime(int64_t *sec_out, int64_t *nsec_out)
 {
+    uint64_t irq = spinlock_irq_save(&rtc_lock);
     uint64_t now_ticks = timer_get_ticks();
     uint64_t delta_ticks = (now_ticks >= boot_ticks) ? (now_ticks - boot_ticks) : 0ULL;
     uint64_t delta_ms = delta_ticks * (1000ULL / TIMER_HZ);
 
-    int64_t base = rtc_ready ? boot_epoch_sec : 1767225600LL;
-    if (sec_out != NULL)  { *sec_out  = base + (int64_t)(delta_ms / 1000ULL); }
-    if (nsec_out != NULL) { *nsec_out = (int64_t)((delta_ms % 1000ULL) * 1000000ULL); }
+    int64_t base_s  = rtc_ready ? boot_epoch_sec  : 1767225600LL;
+    int64_t base_ns = rtc_ready ? boot_epoch_nsec : 0LL;
+    spinlock_irq_restore(&rtc_lock, irq);
+
+    int64_t sec  = base_s + (int64_t)(delta_ms / 1000ULL);
+    int64_t nsec = base_ns + (int64_t)((delta_ms % 1000ULL) * 1000000ULL);
+    if (nsec >= 1000000000LL) {
+        sec  += nsec / 1000000000LL;
+        nsec %= 1000000000LL;
+    }
+    if (sec_out != NULL)  { *sec_out  = sec; }
+    if (nsec_out != NULL) { *nsec_out = nsec; }
+}
+
+bool rtc_set_realtime(int64_t sec, int64_t nsec)
+{
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) {
+        return false;
+    }
+    uint64_t irq = spinlock_irq_save(&rtc_lock);
+    boot_epoch_sec  = sec;
+    boot_epoch_nsec = nsec;
+    boot_ticks      = timer_get_ticks();
+    rtc_ready       = true;
+    spinlock_irq_restore(&rtc_lock, irq);
+    return true;
 }

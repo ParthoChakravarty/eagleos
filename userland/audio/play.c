@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.20.0-20.1 Audio Utility (/bin/play)
+ * EagleOS v0.20.0 Audio Utility (/bin/play)
  * Usage:
  *   play --chime                Play EagleOS startup chord on /dev/audio
  *   play --beep [hz] [ms]       Play a clean sine tone (default 440 Hz, 350 ms)

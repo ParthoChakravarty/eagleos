@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build reproducible dynamic ports for EagleOS v0.9.0.
+# Build reproducible dynamic ports for EagleOS v0.20.0.
 # Usage:
-#   ./ports/build-ports.sh                     # Build all ports (toybox, lua, kilo, dash, tcc)
+#   ./ports/build-ports.sh                     # Build all ports (toybox, lua, kilo, dash, tcc, mbedtls)
 #   ./ports/build-ports.sh toybox lua tcc      # Build selected ports only
 
 PORTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ $# -eq 0 ] || [ "$1" = "all" ]; then
-    PORTS=(toybox lua kilo dash tcc)
+    PORTS=(toybox lua kilo dash tcc mbedtls)
 else
     PORTS=("$@")
 fi

@@ -274,9 +274,24 @@ build_mlibc_and_verify() {
         -o "${REPO_ROOT}/diskfs/bin/udp_test"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/udp_test"
 
+    echo "Compiling dynamic /bin/ntpdate (SNTPv4 clock sync) -> initramfs/bin/ntpdate..."
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
+        -I"${REPO_ROOT}/include" \
+        "${REPO_ROOT}/userland/net/ntpdate.c" \
+        -o "${REPO_ROOT}/initramfs/bin/ntpdate"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/ntpdate"
+
+    TLS_CFLAGS=()
+    TLS_LIBS=()
+    if [ -f "${SYSROOT}/usr/lib/libmbedtls.a" ] && [ -f "${SYSROOT}/usr/include/mbedtls/ssl.h" ]; then
+        TLS_CFLAGS=(-DEAGLEOS_HAVE_MBEDTLS)
+        TLS_LIBS=(-lmbedtls -lmbedx509 -lmbedcrypto)
+        echo "Detected mbedTLS in sysroot — enabling HTTPS/TLS 1.2+1.3 in /bin/fetch and /bin/pkg!"
+    fi
+
     echo "Compiling dynamic /bin/fetch & /mnt/bin/tcp_test..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
-        "${REPO_ROOT}/userland/net/fetch.c" \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra "${TLS_CFLAGS[@]}" -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/net/fetch.c" "${TLS_LIBS[@]}" \
         -o "${REPO_ROOT}/initramfs/bin/fetch"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/fetch"
 
@@ -286,8 +301,8 @@ build_mlibc_and_verify() {
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/tcp_test"
 
     echo "Compiling dynamic /bin/pkg -> initramfs/bin/pkg..."
-    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
-        "${REPO_ROOT}/userland/pkg/pkg.c" \
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra "${TLS_CFLAGS[@]}" -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/pkg/pkg.c" "${TLS_LIBS[@]}" \
         -o "${REPO_ROOT}/initramfs/bin/pkg"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/initramfs/bin/pkg"
 
@@ -314,7 +329,7 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.20.0-20.1 compositor & native desktop apps against -leagleui..."
+    echo "Compiling EagleOS v0.20.0 compositor & native desktop apps against -leagleui..."
     for wm_app in eagledm terminal files notes settings sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
@@ -334,7 +349,7 @@ build_mlibc_and_verify() {
 format = "eagleos-pkg-v1"
 [package]
 name = "${name}"
-version = "0.20.0-20.1"
+version = "0.20.0"
 type = "app"
 bundle = "${bundle}"
 description = "${desc}"

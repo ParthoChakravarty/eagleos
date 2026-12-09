@@ -1,2 +1,2 @@
-Welcome to EagleOS v0.20.0-20.1 (Phase 20.1: Zero-Flicker Triple-Buffered SMP Compositor & IPI Balancing)!
-Try: cpu, ps, cat /proc/stat, abitest, play --chime, eagledm --demo, shutdown!
+Welcome to EagleOS v0.20.0 (Zero-Flicker SMP Desktop, Kernel CSPRNG, SNTP ntpdate, & HTTPS/TLS 1.3)!
+Try: dhcpc, ntpdate, fetch https://example.com, abitest, cpu, eagledm --demo, shutdown!

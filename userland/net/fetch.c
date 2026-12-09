@@ -1,8 +1,11 @@
 /*
- * EagleOS v0.10.0-10.3 HTTP/1.1 Client (/bin/fetch)
- * Supports Content-Length, Transfer-Encoding: chunked, Connection: close,
- * HTTP 301/302/303/307/308 redirects, and saving to disk (-o outfile).
+ * EagleOS v0.20.0 HTTP/1.1 & HTTPS/TLS Client (/bin/fetch)
+ * Supports HTTP and HTTPS (TLS 1.2 / 1.3 via mbedTLS 3.6.x + SNI + CA bundle),
+ * Content-Length, Transfer-Encoding: chunked, Connection: close,
+ * HTTP/HTTPS 301/302/303/307/308 redirects, -o outfile, -i, -k, --cacert, -v.
  */
+#include "tls_client.h"
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -17,8 +20,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define MAX_REDIRECTS 5
-#define HDR_BUF_CAP   16384U
+#define MAX_REDIRECTS 6
 
 static int ascii_strncasecmp(const char *a, const char *b, size_t n)
 {
@@ -30,19 +32,23 @@ static int ascii_strncasecmp(const char *a, const char *b, size_t n)
     return 0;
 }
 
-static bool parse_http_url(const char *url, char *host, size_t host_cap,
-                           char *port, size_t port_cap, char *path, size_t path_cap)
+static bool parse_url(const char *url, bool *is_https,
+                      char *host, size_t host_cap,
+                      char *port, size_t port_cap,
+                      char *path, size_t path_cap)
 {
+    const char *p = NULL;
     if (strncmp(url, "https://", 8) == 0) {
-        fprintf(stderr, "fetch: HTTPS/TLS is not supported yet (plain HTTP only in v0.10.0-10.3): %s\n", url);
-        return false;
-    }
-    if (strncmp(url, "http://", 7) != 0) {
-        fprintf(stderr, "fetch: URL must start with http:// : %s\n", url);
+        *is_https = true;
+        p = url + 8;
+    } else if (strncmp(url, "http://", 7) == 0) {
+        *is_https = false;
+        p = url + 7;
+    } else {
+        fprintf(stderr, "fetch: URL must start with http:// or https:// : %s\n", url);
         return false;
     }
 
-    const char *p = url + 7;
     const char *slash = strchr(p, '/');
     size_t auth_len = slash ? (size_t)(slash - p) : strlen(p);
     if (auth_len == 0U || auth_len >= host_cap) {
@@ -65,7 +71,7 @@ static bool parse_http_url(const char *url, char *host, size_t host_cap,
     } else {
         memcpy(host, p, auth_len);
         host[auth_len] = '\0';
-        snprintf(port, port_cap, "80");
+        snprintf(port, port_cap, "%s", *is_https ? "443" : "80");
     }
 
     if (slash != NULL) {
@@ -113,7 +119,7 @@ static int connect_host(const char *host, const char *port_str)
         return -1;
     }
 
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
@@ -124,20 +130,8 @@ static int connect_host(const char *host, const char *port_str)
     return fd;
 }
 
-static bool send_all(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t sent = 0U;
-    while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) { return false; }
-        sent += (size_t)n;
-    }
-    return true;
-}
-
 struct stream_reader {
-    int fd;
+    struct eagle_tls_conn *conn;
     uint8_t buf[4096];
     size_t pos;
     size_t len;
@@ -146,7 +140,7 @@ struct stream_reader {
 static int sr_getc(struct stream_reader *sr)
 {
     if (sr->pos >= sr->len) {
-        ssize_t n = recv(sr->fd, sr->buf, sizeof(sr->buf), 0);
+        ssize_t n = eagle_tls_recv(sr->conn, sr->buf, sizeof(sr->buf));
         if (n <= 0) { return -1; }
         sr->pos = 0U;
         sr->len = (size_t)n;
@@ -181,7 +175,7 @@ static size_t sr_read(struct stream_reader *sr, uint8_t *dst, size_t count)
         sr->pos += take;
         return take;
     }
-    ssize_t n = recv(sr->fd, dst, count, 0);
+    ssize_t n = eagle_tls_recv(sr->conn, dst, count);
     return (n > 0) ? (size_t)n : 0U;
 }
 
@@ -191,14 +185,12 @@ static bool decode_chunked(struct stream_reader *sr, FILE *out, uint64_t *bytes_
     uint8_t tmp[4096];
     for (;;) {
         if (!sr_readline(sr, line, sizeof(line))) { return false; }
-        /* Strip optional chunk extensions (;...) */
         char *semi = strchr(line, ';');
         if (semi != NULL) { *semi = '\0'; }
         char *endp = NULL;
         unsigned long chunk_size = strtoul(line, &endp, 16);
         if (endp == line) { return false; }
         if (chunk_size == 0UL) {
-            /* Consume trailing headers until blank line */
             while (sr_readline(sr, line, sizeof(line)) && line[0] != '\0') {}
             return true;
         }
@@ -211,39 +203,36 @@ static bool decode_chunked(struct stream_reader *sr, FILE *out, uint64_t *bytes_
             *bytes_out += (uint64_t)got;
             rem -= got;
         }
-        /* Consume CRLF after chunk */
         (void)sr_readline(sr, line, sizeof(line));
     }
 }
 
 static void usage(void)
 {
-    fprintf(stderr, "Usage: fetch [-o outfile] [-i] http://host[:port][/path]\n");
+    fprintf(stderr, "Usage: fetch [-o outfile] [-i] [-k|--insecure] [--cacert file] [-v] http(s)://host[:port][/path]\n");
+    fprintf(stderr, "       TLS support: %s\n", eagle_tls_available() ? "mbedTLS 3.6 (TLS 1.2/1.3)" : "disabled (build ports/mbedtls.sh)");
 }
 
 int main(int argc, char **argv)
 {
     const char *out_path = NULL;
     const char *start_url = NULL;
+    const char *ca_path = NULL;
     bool show_headers = false;
+    bool insecure = false;
+    bool verbose = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
         }
-        if (strcmp(argv[i], "-i") == 0) {
-            show_headers = true;
-            continue;
-        }
-        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
-            out_path = argv[++i];
-            continue;
-        }
-        if (argv[i][0] == '-') {
-            usage();
-            return 1;
-        }
+        if (strcmp(argv[i], "-i") == 0) { show_headers = true; continue; }
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) { verbose = true; continue; }
+        if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--insecure") == 0) { insecure = true; continue; }
+        if (strcmp(argv[i], "--cacert") == 0 && i + 1 < argc) { ca_path = argv[++i]; continue; }
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
+        if (argv[i][0] == '-') { usage(); return 1; }
         start_url = argv[i];
     }
 
@@ -261,21 +250,33 @@ int main(int argc, char **argv)
     memcpy(cur_url, start_url, ulen + 1U);
 
     for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        bool is_https = false;
         char host[256], port[16], path[768];
-        if (!parse_http_url(cur_url, host, sizeof(host), port, sizeof(port), path, sizeof(path))) {
+        if (!parse_url(cur_url, &is_https, host, sizeof(host), port, sizeof(port), path, sizeof(path))) {
             return 1;
         }
 
         int fd = connect_host(host, port);
         if (fd < 0) { return 1; }
 
+        struct eagle_tls_conn conn;
+        eagle_tls_init(&conn, fd);
+        if (is_https) {
+            if (!eagle_tls_handshake(&conn, host, ca_path, insecure, verbose, "fetch")) {
+                eagle_tls_close(&conn);
+                return 1;
+            }
+        }
+
         char req[1400];
+        bool default_port = (is_https && strcmp(port, "443") == 0) ||
+                            (!is_https && strcmp(port, "80") == 0);
         int req_len;
-        if (strcmp(port, "80") == 0) {
+        if (default_port) {
             req_len = snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s\r\n"
-                "User-Agent: EagleOS-fetch/0.10.0\r\n"
+                "User-Agent: EagleOS-fetch/0.20.0\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host);
@@ -283,31 +284,31 @@ int main(int argc, char **argv)
             req_len = snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s:%s\r\n"
-                "User-Agent: EagleOS-fetch/0.10.0\r\n"
+                "User-Agent: EagleOS-fetch/0.20.0\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host, port);
         }
         if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
             fprintf(stderr, "fetch: HTTP request too large\n");
-            close(fd);
+            eagle_tls_close(&conn);
             return 1;
         }
 
-        if (!send_all(fd, req, (size_t)req_len)) {
-            perror("fetch: send");
-            close(fd);
+        if (!eagle_tls_send_all(&conn, req, (size_t)req_len)) {
+            fprintf(stderr, "fetch: failed to send HTTP request\n");
+            eagle_tls_close(&conn);
             return 1;
         }
 
         struct stream_reader sr;
         memset(&sr, 0, sizeof(sr));
-        sr.fd = fd;
+        sr.conn = &conn;
 
         char status_line[256];
         if (!sr_readline(&sr, status_line, sizeof(status_line))) {
             fprintf(stderr, "fetch: empty HTTP response\n");
-            close(fd);
+            eagle_tls_close(&conn);
             return 1;
         }
 
@@ -315,9 +316,7 @@ int main(int argc, char **argv)
         const char *sp = strchr(status_line, ' ');
         if (sp != NULL) { status_code = atoi(sp + 1); }
 
-        if (show_headers) {
-            printf("%s\n", status_line);
-        }
+        if (show_headers) { printf("%s\n", status_line); }
 
         bool has_content_len = false;
         uint64_t content_len = 0ULL;
@@ -356,17 +355,18 @@ int main(int argc, char **argv)
 
         if ((status_code == 301 || status_code == 302 || status_code == 303 ||
              status_code == 307 || status_code == 308) && location[0] != '\0') {
-            close(fd);
+            eagle_tls_close(&conn);
             if (hop == MAX_REDIRECTS) {
                 fprintf(stderr, "fetch: too many redirects\n");
                 return 1;
             }
+            const char *scheme = is_https ? "https" : "http";
             if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0) {
                 snprintf(cur_url, sizeof(cur_url), "%.1023s", location);
             } else if (location[0] == '/') {
-                snprintf(cur_url, sizeof(cur_url), "http://%.255s:%.15s%.700s", host, port, location);
+                snprintf(cur_url, sizeof(cur_url), "%s://%.255s:%.15s%.700s", scheme, host, port, location);
             } else {
-                snprintf(cur_url, sizeof(cur_url), "http://%.255s:%.15s/%.700s", host, port, location);
+                snprintf(cur_url, sizeof(cur_url), "%s://%.255s:%.15s/%.700s", scheme, host, port, location);
             }
             fprintf(stderr, "fetch: redirect (%d) -> %s\n", status_code, cur_url);
             continue;
@@ -377,7 +377,7 @@ int main(int argc, char **argv)
             out = fopen(out_path, "wb");
             if (out == NULL) {
                 perror("fetch: fopen");
-                close(fd);
+                eagle_tls_close(&conn);
                 return 1;
             }
         }
@@ -408,7 +408,7 @@ int main(int argc, char **argv)
         }
 
         if (out_path != NULL) { fclose(out); }
-        close(fd);
+        eagle_tls_close(&conn);
 
         if (!body_ok) {
             fprintf(stderr, "fetch: truncated response body (%llu bytes read)\n",
@@ -416,7 +416,8 @@ int main(int argc, char **argv)
             return 1;
         }
         if (out_path != NULL) {
-            fprintf(stderr, "fetch: HTTP %d — saved %llu bytes -> %s\n",
+            fprintf(stderr, "fetch: %s %d — saved %llu bytes -> %s\n",
+                    is_https ? "HTTPS" : "HTTP",
                     status_code, (unsigned long long)total_bytes, out_path);
         }
         return (status_code >= 200 && status_code < 400) ? 0 : 1;
