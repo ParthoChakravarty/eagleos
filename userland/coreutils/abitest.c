@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.20.0 mlibc ABI self-tests...");
+    println("Running EagleOS v0.21.0 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -988,6 +988,97 @@ int main(int argc, char **argv, char **envp)
                       : "  [FAIL] Phase 20.2 Kernel CSPRNG & SYS_CLOCK_SETTIME");
     if (!crypto_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.20.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 24. v0.21.0 Demand-Paged Anonymous & File-Backed mmap + VMA fork/mprotect + /proc/self/maps */
+    bool vma_ok = false;
+    {
+        bool ok = true;
+
+        /* 24a. 4 MiB lazy anonymous mmap: touch only 2 pages + syscall read() into untouched page */
+        size_t big_sz = 4U * 1024U * 1024U;
+        uint8_t *anon = (uint8_t *)sys_mmap(NULL, big_sz,
+                                            EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                            EAGLEOS_MAP_PRIVATE | EAGLEOS_MAP_ANONYMOUS);
+        ok = ok && (anon != NULL);
+        if (ok) {
+            /* Touch first page and last page via demand #PF (must be zero-filled) */
+            ok = ok && (anon[0] == 0U) && (anon[big_sz - 1U] == 0U);
+            anon[0] = 0x5AU;
+            anon[big_sz - 4096U] = 0xA5U;
+
+            /* Pass untouched middle page (offset 2 MiB) directly to sys_read() -> kernel faults it in! */
+            int rfd = sys_open("/proc/version", EAGLEOS_O_RDONLY, 0U);
+            int64_t rn = (rfd >= 0) ? sys_read(rfd, anon + 2U * 1024U * 1024U, 64U) : -1;
+            if (rfd >= 0) { (void)sys_close(rfd); }
+            ok = ok && (rn > 7) && (memcmp(anon + 2U * 1024U * 1024U, "EagleOS", 7U) == 0);
+
+            /* mprotect on untouched + touched sub-range (tests VMA splitting) */
+            ok = ok && (sys_mprotect(anon + 4096U, 8192U, EAGLEOS_PROT_READ) == 0);
+            /* Reading untouched RO sub-range faults in a zero page cleanly */
+            ok = ok && (anon[4096U] == 0U) && (anon[8192U] == 0U);
+
+            /* Fork: parent & child share touched page CoW, and child faults untouched page independently */
+            int vpid = sys_fork();
+            if (vpid == 0) {
+                if (anon[0] != 0x5AU) { sys_exit(2); }
+                anon[0] = 0xEEU; /* CoW split */
+                anon[1024U * 1024U] = 0x77U; /* Demand fault in child only */
+                sys_exit(0);
+            } else if (vpid > 0) {
+                int vst = -1;
+                ok = ok && (sys_waitpid(vpid, &vst) == vpid) && (vst == 0);
+                ok = ok && (anon[0] == 0x5AU) && (anon[1024U * 1024U] == 0U);
+            } else {
+                ok = false;
+            }
+        }
+
+        /* 24b. Demand-paged file-backed MAP_PRIVATE mmap surviving close(fd) + tail zero-fill */
+        const char *df_path = "/tmp_vma_file.bin";
+        (void)sys_unlink(df_path);
+        int vma_dfd = sys_open(df_path, EAGLEOS_O_CREAT | EAGLEOS_O_RDWR | EAGLEOS_O_TRUNC, 0644U);
+        if (vma_dfd >= 0) {
+            char pattern[64];
+            for (int k = 0; k < 64; k++) { pattern[k] = (char)('A' + (k % 26)); }
+            ok = ok && (sys_write(vma_dfd, pattern, 64U) == 64);
+            uint8_t *fm = (uint8_t *)sys_mmap_file(NULL, 64U,
+                                                   EAGLEOS_PROT_READ | EAGLEOS_PROT_WRITE,
+                                                   EAGLEOS_MAP_PRIVATE, vma_dfd, 0);
+            /* Close FD immediately before touching any byte (POSIX demand-paging invariant!) */
+            (void)sys_close(vma_dfd);
+            ok = ok && (fm != NULL);
+            if (fm != NULL) {
+                ok = ok && (memcmp(fm, pattern, 64U) == 0) && (fm[64] == 0U) && (fm[4095] == 0U);
+                fm[0] = '!'; /* Private write must not fail */
+                ok = ok && (fm[0] == '!');
+
+                /* Verify /proc/self/maps lists both [anon] and [file] VMAs */
+                char mbuf[1024];
+                memset(mbuf, 0, sizeof(mbuf));
+                int mfd2 = sys_open("/proc/self/maps", EAGLEOS_O_RDONLY, 0U);
+                int64_t mr = (mfd2 >= 0) ? sys_read(mfd2, mbuf, sizeof(mbuf) - 1U) : -1;
+                if (mfd2 >= 0) { (void)sys_close(mfd2); }
+                bool saw_anon = false, saw_file = false;
+                for (int64_t k = 0; k + 6 <= mr; k++) {
+                    if (memcmp(mbuf + k, "[anon]", 6U) == 0) { saw_anon = true; }
+                    if (memcmp(mbuf + k, "[file]", 6U) == 0) { saw_file = true; }
+                }
+                ok = ok && saw_anon && saw_file;
+                ok = ok && (sys_munmap(fm, 4096U) == 0);
+            }
+            (void)sys_unlink(df_path);
+        } else {
+            ok = false;
+        }
+
+        if (anon != NULL) {
+            ok = ok && (sys_munmap(anon, big_sz) == 0);
+        }
+        vma_ok = ok;
+    }
+    println(vma_ok ? "  [PASS] v0.21.0 Demand-paged mmap (4MiB anon, file post-close, VMA split/fork, /proc/self/maps)"
+                   : "  [FAIL] v0.21.0 Demand-paged mmap & /proc/self/maps");
+    if (!vma_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.21.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.20.0 — /proc Virtual Filesystem
+ * EagleOS v0.21.0 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
@@ -16,6 +16,7 @@
 #include <eagleos/string.h>
 #include <eagleos/timer.h>
 #include <eagleos/vfs.h>
+#include <eagleos/vmm.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -36,7 +37,8 @@ enum proc_kind {
     PROC_PID_DIR,
     PROC_PID_STATUS,
     PROC_PID_CMDLINE,
-    PROC_PID_STAT
+    PROC_PID_STAT,
+    PROC_PID_MAPS
 };
 
 struct proc_node_data {
@@ -81,6 +83,14 @@ static void pb_put_u64(struct proc_buf *b, uint64_t val)
         val /= 10ULL;
     }
     while (n > 0U) { pb_putc(b, tmp[--n]); }
+}
+
+static void pb_put_hex64(struct proc_buf *b, uint64_t val, int digits)
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = digits - 1; i >= 0; i--) {
+        pb_putc(b, hx[(val >> (i * 4)) & 0xFU]);
+    }
 }
 
 static void pb_put_u64_pad2(struct proc_buf *b, uint64_t val)
@@ -157,7 +167,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.20.0 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.21.0 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {
@@ -328,6 +338,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
             pb_puts(b, "processes "); pb_put_u64(b, (uint64_t)n); pb_putc(b, '\n');
             pb_puts(b, "procs_running "); pb_put_u64(b, running); pb_putc(b, '\n');
             pb_puts(b, "ptys_active "); pb_put_u64(b, (uint64_t)pty_active_count()); pb_putc(b, '\n');
+            pb_puts(b, "demand_faults "); pb_put_u64(b, vmm_demand_fault_count()); pb_putc(b, '\n');
             break;
         }
 
@@ -367,6 +378,32 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
             pb_puts(b, " 0 0 0 0 0 0 0 0 ");
             pb_put_u64(b, ti.ticks);
             pb_puts(b, " 0\n");
+            break;
+        }
+
+        case PROC_PID_MAPS: {
+            struct vmm_vma_info *vmas = (struct vmm_vma_info *)kmalloc(VMM_MAX_VMAS * sizeof(*vmas));
+            if (vmas == NULL) { break; }
+            size_t cnt = sched_snapshot_vmas(pd->pid, vmas, VMM_MAX_VMAS);
+            for (size_t i = 0U; i < cnt; i++) {
+                pb_put_hex64(b, vmas[i].start, 16);
+                pb_putc(b, '-');
+                pb_put_hex64(b, vmas[i].end, 16);
+                pb_putc(b, ' ');
+                pb_putc(b, (vmas[i].prot & VMA_PROT_READ)  ? 'r' : '-');
+                pb_putc(b, (vmas[i].prot & VMA_PROT_WRITE) ? 'w' : '-');
+                pb_putc(b, (vmas[i].prot & VMA_PROT_EXEC)  ? 'x' : '-');
+                pb_putc(b, (vmas[i].flags & VMA_FLAG_SHARED) ? 's' : 'p');
+                pb_putc(b, ' ');
+                pb_put_hex64(b, vmas[i].file_offset, 8);
+                pb_putc(b, ' ');
+                if ((vmas[i].flags & VMA_FLAG_DEVICE) != 0U)      { pb_puts(b, "/dev/fb0"); }
+                else if ((vmas[i].flags & VMA_FLAG_SHM) != 0U)    { pb_puts(b, "/dev/shm"); }
+                else if ((vmas[i].flags & VMA_FLAG_FILE) != 0U)   { pb_puts(b, "[file]"); }
+                else                                              { pb_puts(b, "[anon]"); }
+                pb_putc(b, '\n');
+            }
+            kfree(vmas);
             break;
         }
 
@@ -446,6 +483,7 @@ static int proc_pid_lookup(struct vfs_node *dir, const char *name, struct vfs_no
     if (strcmp(name, "status") == 0)       { kind = PROC_PID_STATUS;  sub_ino = 1ULL; }
     else if (strcmp(name, "cmdline") == 0) { kind = PROC_PID_CMDLINE; sub_ino = 2ULL; }
     else if (strcmp(name, "stat") == 0)    { kind = PROC_PID_STAT;    sub_ino = 3ULL; }
+    else if (strcmp(name, "maps") == 0)    { kind = PROC_PID_MAPS;    sub_ino = 4ULL; }
     else { return -ENOENT; }
 
     struct vfs_node *fn = alloc_proc_node(kind, pd->pid, VFS_TYPE_FILE, 0444U,
@@ -481,6 +519,10 @@ static int proc_pid_readdir(struct vfs_node *dir, size_t index, struct vfs_diren
         case 4:
             out->ino = base + 3ULL; out->type = VFS_TYPE_FILE; out->mode = 0444U; out->size = 0;
             strlcpy(out->name, "stat", sizeof(out->name));
+            return 0;
+        case 5:
+            out->ino = base + 4ULL; out->type = VFS_TYPE_FILE; out->mode = 0444U; out->size = 0;
+            strlcpy(out->name, "maps", sizeof(out->name));
             return 0;
         default:
             return -ENOENT;

@@ -98,14 +98,17 @@ void exception_handler(struct exception_frame *frame)
         __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
     }
 
-    /* Ring 3 Copy-on-Write write fault: err bits Present(1) | Write(2) | User(4) == 7. */
+    /* Ring 3 Page Fault: handle Copy-on-Write and demand-paged anonymous/file VMAs. */
     if ((frame->cs & 3ULL) != 0ULL &&
         frame->vector == 14 &&
-        (frame->error_code & 0x7ULL) == 0x7ULL &&
+        (frame->error_code & 0x4ULL) != 0ULL &&
         sched_is_initialized()) {
+        bool is_present = (frame->error_code & 0x1ULL) != 0ULL;
+        bool is_write   = (frame->error_code & 0x2ULL) != 0ULL;
+        bool is_exec    = (frame->error_code & 0x10ULL) != 0ULL;
         __asm__ volatile ("sti" ::: "memory");
         struct vmm_address_space *space = sched_current_address_space();
-        bool resolved = vmm_handle_cow_fault(space, cr2);
+        bool resolved = vmm_handle_page_fault(space, cr2, is_present, is_write, is_exec);
         __asm__ volatile ("cli" ::: "memory");
         if (resolved) {
             return; /* Resume user instruction transparently! */

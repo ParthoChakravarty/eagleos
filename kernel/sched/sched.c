@@ -113,20 +113,7 @@ static inline struct kthread *cur_thread(void)
     return &threads[cur_slot()];
 }
 
-static void mm_lock(struct vmm_address_space *space)
-{
-    if (space == NULL) { return; }
-    while (__atomic_exchange_n(&space->mm_busy, 1U, __ATOMIC_ACQUIRE) != 0U) {
-        if (sched_ready) { sched_yield(); }
-        else { __asm__ volatile ("pause" ::: "memory"); }
-    }
-}
 
-static void mm_unlock(struct vmm_address_space *space)
-{
-    if (space == NULL) { return; }
-    __atomic_store_n(&space->mm_busy, 0U, __ATOMIC_RELEASE);
-}
 
 static void sched_kick_cpus(uint32_t cpu_mask)
 {
@@ -818,9 +805,9 @@ int process_fork(const struct syscall_frame *parent_frame)
         (struct vmm_address_space *)kcalloc(1U, sizeof(struct vmm_address_space));
     if (child_space == NULL) { return -ENOMEM; }
 
-    mm_lock(parent->addr_space);
+    vmm_mm_lock(parent->addr_space);
     bool cloned = vmm_clone_address_space_cow(child_space, parent->addr_space);
-    mm_unlock(parent->addr_space);
+    vmm_mm_unlock(parent->addr_space);
     if (!cloned) {
         kfree(child_space);
         return -ENOMEM;
@@ -1376,9 +1363,9 @@ int64_t process_brk(uint64_t new_brk)
         return -EINVAL;
     }
     struct kthread *cur = cur_thread();
-    mm_lock(cur->addr_space);
+    vmm_mm_lock(cur->addr_space);
     int64_t rc = process_brk_locked(cur, new_brk);
-    mm_unlock(cur->addr_space);
+    vmm_mm_unlock(cur->addr_space);
     return rc;
 }
 
@@ -1386,14 +1373,15 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
                                    uint32_t prot, uint32_t flags, int fd, int64_t offset)
 {
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
-    if (aligned_len == 0 || aligned_len > (64ULL * 1024ULL * 1024ULL)) {
+    if (aligned_len == 0 || aligned_len > (128ULL * 1024ULL * 1024ULL)) {
         return -ENOMEM;
     }
 
-    bool is_anon = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
+    bool is_anon   = (flags & EAGLEOS_MAP_ANONYMOUS) != 0U;
+    bool is_shared = (flags & EAGLEOS_MAP_SHARED) != 0U;
     bool is_fb = false;
     bool is_shm_shared = false;
-    struct vfs_node *shm_node = NULL;
+    struct vfs_node *file_node = NULL;
     uint64_t fb_phys_base = 0ULL;
 
     if (!is_anon) {
@@ -1403,12 +1391,11 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
         struct vfs_file *f = vfs_fd_get_file(cur->fd_table, fd);
         if (f == NULL) { return -EBADF; }
         bool fb_node = (f->node != NULL) && devfs_is_fb_node(f->node);
-        bool shm_f = (f->node != NULL) && shmfs_is_file_node(f->node) &&
-                     ((flags & EAGLEOS_MAP_SHARED) != 0U);
+        bool shm_f = (f->node != NULL) && shmfs_is_file_node(f->node) && is_shared;
         enum vfs_node_type ntype = (f->node != NULL) ? f->node->type : VFS_TYPE_FILE;
-        if (shm_f) {
+        if (f->node != NULL && (shm_f || (!fb_node && ntype == VFS_TYPE_FILE))) {
             vfs_node_ref(f->node);
-            shm_node = f->node;
+            file_node = f->node;
         }
         vfs_file_put(f);
 
@@ -1424,14 +1411,15 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
             }
             is_fb = true;
         } else if (shm_f) {
-            uint64_t shm_aligned = (shm_node->size + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
+            uint64_t shm_aligned = (file_node->size + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
             if (shm_aligned == 0ULL || (uint64_t)offset > shm_aligned ||
                 aligned_len > shm_aligned - (uint64_t)offset) {
-                vfs_node_unref(shm_node);
+                vfs_node_unref(file_node);
                 return -EINVAL;
             }
             is_shm_shared = true;
-        } else if (ntype != VFS_TYPE_FILE) {
+        } else if (ntype != VFS_TYPE_FILE || file_node == NULL) {
+            if (file_node != NULL) { vfs_node_unref(file_node); }
             return -ENODEV;
         }
     }
@@ -1440,10 +1428,11 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
     if ((flags & EAGLEOS_MAP_FIXED) != 0U) {
         if (addr == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
             addr >= 0x00007F0000000000ULL || aligned_len > 0x00007F0000000000ULL - addr) {
-            if (shm_node != NULL) { vfs_node_unref(shm_node); }
+            if (file_node != NULL) { vfs_node_unref(file_node); }
             return -EINVAL;
         }
         base = addr;
+        vmm_vma_remove_range_locked(cur->addr_space, base, base + aligned_len);
         for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
             uint64_t old_phys = 0;
             if (vmm_unmap_page_in(cur->addr_space, base + off, &old_phys) && old_phys != 0ULL) {
@@ -1452,22 +1441,26 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
             }
         }
     } else {
-        /* Always allocate non-FIXED mappings sequentially from mmap_next so hints never clobber live DSOs. */
         base = cur->addr_space->mmap_next;
     }
 
     if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > USER_MMAP_LIMIT) {
-        if (shm_node != NULL) { vfs_node_unref(shm_node); }
+        if (file_node != NULL) { vfs_node_unref(file_node); }
         return -ENOMEM;
     }
 
-    uint64_t vmm_flags = VMM_FLAG_USER;
+    uint32_t vma_prot = ((prot & EAGLEOS_PROT_READ)  != 0U ? VMA_PROT_READ  : 0U) |
+                        ((prot & EAGLEOS_PROT_WRITE) != 0U ? VMA_PROT_WRITE : 0U) |
+                        ((prot & EAGLEOS_PROT_EXEC)  != 0U ? VMA_PROT_EXEC  : 0U);
+
+    uint64_t vmm_flags = (vma_prot != 0U) ? VMM_FLAG_USER : 0ULL;
     if ((prot & EAGLEOS_PROT_WRITE) != 0U) { vmm_flags |= VMM_FLAG_WRITABLE; }
     if ((prot & EAGLEOS_PROT_EXEC) == 0U)  { vmm_flags |= VMM_FLAG_NO_EXECUTE; }
-    if ((flags & EAGLEOS_MAP_SHARED) != 0U) { vmm_flags |= VMM_FLAG_SHARED; }
+    if (is_shared)                         { vmm_flags |= VMM_FLAG_SHARED; }
 
+    /* 1. Direct VRAM device mapping (/dev/fb0) — eager */
     if (is_fb) {
-        uint64_t fb_flags = vmm_flags | VMM_FLAG_SHARED | VMM_FLAG_DEVICE | VMM_FLAG_WRITE_THROUGH;
+        uint64_t fb_flags = vmm_flags | VMM_FLAG_USER | VMM_FLAG_SHARED | VMM_FLAG_DEVICE | VMM_FLAG_WRITE_THROUGH;
         for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
             uint64_t phys = fb_phys_base + (uint64_t)offset + off;
             if (!vmm_map_page_in(cur->addr_space, base + off, phys, fb_flags)) {
@@ -1477,19 +1470,22 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
                 return -ENOMEM;
             }
         }
+        (void)vmm_vma_add_locked(cur->addr_space, base, base + aligned_len, vma_prot,
+                                 VMA_FLAG_DEVICE | VMA_FLAG_SHARED, NULL, (uint64_t)offset, aligned_len);
         if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
             cur->addr_space->mmap_next = base + aligned_len;
         }
         return (int64_t)base;
     }
 
+    /* 2. Cross-process zero-copy /dev/shm mapping — eager */
     if (is_shm_shared) {
-        uint64_t shm_flags = vmm_flags | VMM_FLAG_SHARED;
+        uint64_t shm_flags = vmm_flags | VMM_FLAG_USER | VMM_FLAG_SHARED;
         size_t base_pg = (size_t)((uint64_t)offset / VMM_PAGE_SIZE);
         for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
             uint64_t phys = 0ULL;
             size_t pg_idx = base_pg + (size_t)(off / VMM_PAGE_SIZE);
-            if (!shmfs_get_page_phys(shm_node, pg_idx, &phys) ||
+            if (!shmfs_get_page_phys(file_node, pg_idx, &phys) ||
                 !vmm_map_page_in(cur->addr_space, base + off, phys, shm_flags)) {
                 if (phys != 0ULL) {
                     void *pv = pmm_phys_to_virt(phys);
@@ -1502,17 +1498,35 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
                         if (pv != NULL) { (void)pmm_free_page(pv); }
                     }
                 }
-                vfs_node_unref(shm_node);
+                vfs_node_unref(file_node);
                 return -ENOMEM;
             }
         }
-        vfs_node_unref(shm_node);
+        (void)vmm_vma_add_locked(cur->addr_space, base, base + aligned_len, vma_prot,
+                                 VMA_FLAG_SHM | VMA_FLAG_SHARED, NULL, (uint64_t)offset, aligned_len);
+        vfs_node_unref(file_node);
         if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
             cur->addr_space->mmap_next = base + aligned_len;
         }
         return (int64_t)base;
     }
 
+    /* 3. Demand-paged MAP_PRIVATE anonymous & file-backed mappings (zero upfront PMM pages!) */
+    if (!is_shared) {
+        uint32_t vma_flags = is_anon ? VMA_FLAG_ANON : VMA_FLAG_FILE;
+        uint64_t flen = is_anon ? 0ULL : (uint64_t)len;
+        bool added = vmm_vma_add_locked(cur->addr_space, base, base + aligned_len, vma_prot,
+                                        vma_flags, is_anon ? NULL : file_node,
+                                        is_anon ? 0ULL : (uint64_t)offset, flen);
+        if (file_node != NULL) { vfs_node_unref(file_node); }
+        if (!added) { return -ENOMEM; }
+        if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
+            cur->addr_space->mmap_next = base + aligned_len;
+        }
+        return (int64_t)base;
+    }
+
+    /* 4. Eager MAP_SHARED (anonymous fork-shared or regular file) */
     for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
         void *page = pmm_alloc_page();
         if (page == NULL) {
@@ -1522,13 +1536,15 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
                     (void)pmm_free_page(pmm_phys_to_virt(phys));
                 }
             }
+            if (file_node != NULL) { vfs_node_unref(file_node); }
             return -ENOMEM;
         }
 
-        if (!is_anon && off < (uint64_t)len) {
+        if (!is_anon && off < (uint64_t)len && file_node != NULL &&
+            file_node->ops != NULL && file_node->ops->read != NULL) {
             size_t want = (size_t)VMM_PAGE_SIZE;
             if (off + want > (uint64_t)len) { want = (size_t)((uint64_t)len - off); }
-            (void)vfs_pread(cur->fd_table, fd, page, want, (uint64_t)offset + off);
+            (void)file_node->ops->read(file_node, (uint64_t)offset + off, page, want);
         }
 
         uint64_t phys = pmm_virt_to_phys(page);
@@ -1540,9 +1556,15 @@ static int64_t process_mmap_locked(struct kthread *cur, uint64_t addr, size_t le
                     (void)pmm_free_page(pmm_phys_to_virt(old_p));
                 }
             }
+            if (file_node != NULL) { vfs_node_unref(file_node); }
             return -ENOMEM;
         }
     }
+
+    (void)vmm_vma_add_locked(cur->addr_space, base, base + aligned_len, vma_prot,
+                             (is_anon ? VMA_FLAG_ANON : VMA_FLAG_FILE) | VMA_FLAG_SHARED,
+                             NULL, is_anon ? 0ULL : (uint64_t)offset, is_anon ? 0ULL : (uint64_t)len);
+    if (file_node != NULL) { vfs_node_unref(file_node); }
 
     if ((flags & EAGLEOS_MAP_FIXED) == 0U && base + aligned_len > cur->addr_space->mmap_next) {
         cur->addr_space->mmap_next = base + aligned_len;
@@ -1556,9 +1578,9 @@ int64_t process_mmap(uint64_t addr, size_t len, uint32_t prot, uint32_t flags, i
         return -EINVAL;
     }
     struct kthread *cur = cur_thread();
-    mm_lock(cur->addr_space);
+    vmm_mm_lock(cur->addr_space);
     int64_t rc = process_mmap_locked(cur, addr, len, prot, flags, fd, offset);
-    mm_unlock(cur->addr_space);
+    vmm_mm_unlock(cur->addr_space);
     return rc;
 }
 
@@ -1569,11 +1591,12 @@ int process_mprotect(uint64_t addr, size_t len, uint32_t prot)
         return -EINVAL;
     }
     struct kthread *cur = cur_thread();
-    bool writable = (prot & EAGLEOS_PROT_WRITE) != 0U;
-    bool executable = (prot & EAGLEOS_PROT_EXEC) != 0U;
-    mm_lock(cur->addr_space);
-    bool ok = vmm_protect_range(cur->addr_space, addr, len, writable, executable);
-    mm_unlock(cur->addr_space);
+    bool readable   = (prot & EAGLEOS_PROT_READ)  != 0U;
+    bool writable   = (prot & EAGLEOS_PROT_WRITE) != 0U;
+    bool executable = (prot & EAGLEOS_PROT_EXEC)  != 0U;
+    vmm_mm_lock(cur->addr_space);
+    bool ok = vmm_protect_range(cur->addr_space, addr, len, readable, writable, executable);
+    vmm_mm_unlock(cur->addr_space);
     return ok ? 0 : -ENOMEM;
 }
 
@@ -1598,15 +1621,16 @@ int process_munmap(uint64_t addr, size_t len)
 {
     if (!sched_ready || !cur_thread()->is_user || cur_thread()->addr_space == NULL ||
         len == 0 || (addr & (VMM_PAGE_SIZE - 1ULL)) != 0 ||
-        addr < USER_MMAP_BASE || addr >= USER_MMAP_LIMIT) {
+        addr < VMM_PAGE_SIZE || addr >= 0x00007F0000000000ULL) {
         return -EINVAL;
     }
 
     struct kthread *cur = cur_thread();
     uint64_t aligned_len = ((uint64_t)len + VMM_PAGE_SIZE - 1ULL) & ~(VMM_PAGE_SIZE - 1ULL);
-    if (aligned_len > USER_MMAP_LIMIT - addr) { return -EINVAL; }
+    if (aligned_len > 0x00007F0000000000ULL - addr) { return -EINVAL; }
 
-    mm_lock(cur->addr_space);
+    vmm_mm_lock(cur->addr_space);
+    vmm_vma_remove_range_locked(cur->addr_space, addr, addr + aligned_len);
     for (uint64_t off = 0; off < aligned_len; off += VMM_PAGE_SIZE) {
         uint64_t phys = 0;
         if (vmm_unmap_page_in(cur->addr_space, addr + off, &phys) && phys != 0ULL) {
@@ -1614,7 +1638,7 @@ int process_munmap(uint64_t addr, size_t len)
             if (pv != NULL) { (void)pmm_free_page(pv); }
         }
     }
-    mm_unlock(cur->addr_space);
+    vmm_mm_unlock(cur->addr_space);
     return 0;
 }
 
@@ -2136,4 +2160,28 @@ const char *kthread_state_name(enum kthread_state state)
         case KTHREAD_ZOMBIE:   return "ZOMBIE";
         default:               return "UNUSED";
     }
+}
+
+size_t sched_snapshot_vmas(uint32_t pid, struct vmm_vma_info *out, size_t max_entries)
+{
+    if (!sched_ready || out == NULL || max_entries == 0U) { return 0U; }
+    struct vmm_address_space *space = NULL;
+    uint64_t flags = spinlock_irq_save(&sched_lock);
+    for (size_t i = 0U; i < SCHED_MAX_THREADS; i++) {
+        if (threads[i].state != KTHREAD_UNUSED &&
+            threads[i].state != KTHREAD_ZOMBIE &&
+            threads[i].is_user &&
+            threads[i].pid == pid &&
+            threads[i].addr_space != NULL) {
+            space = threads[i].addr_space;
+            addr_space_ref(space);
+            break;
+        }
+    }
+    spinlock_irq_restore(&sched_lock, flags);
+
+    if (space == NULL) { return 0U; }
+    size_t count = vmm_vma_snapshot(space, out, max_entries);
+    addr_space_unref(space);
+    return count;
 }

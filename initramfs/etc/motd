@@ -1,2 +1,2 @@
-Welcome to EagleOS v0.20.0 (Zero-Flicker SMP Desktop, Kernel CSPRNG, SNTP ntpdate, & HTTPS/TLS 1.3)!
-Try: dhcpc, ntpdate, fetch https://example.com, abitest, cpu, eagledm --demo, shutdown!
+Welcome to EagleOS v0.21.0 (Kernel VMA Subsystem, Demand-Paged mmap, & /proc/<pid>/maps)!
+Try: abitest, cat /proc/self/maps, mem, dhcpc, ntpdate, fetch https://example.com, eagledm --demo!

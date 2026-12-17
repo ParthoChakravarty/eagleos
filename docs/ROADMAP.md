@@ -215,11 +215,16 @@ open-source software compiles cleanly for EagleOS.
   - Decoupled `/proc` telemetry sampling from UI rendering in **`SysMon.app`** (`userland/wm/sysmon.c`: steady 1 Hz `CLOCK_MONOTONIC` cadence + button-only hover zone diffing), eliminating 100% CPU hover spikes; added clamped scroll-wheel & hover-zone filtering to **`Notes.app`** and **`FontView.app`**.
   - Added a round-robin idle-CPU wakeup cursor (`rr_idle_cursor`) to `enqueue_thread_locked()` in `kernel/sched/sched.c` so periodic kernel daemon wakeups and reschedule IPIs balance evenly across all online APs.
 
-- **v0.20.0 (Current — Phase 20.2: Kernel CSPRNG `/dev/urandom`, SNTP `/bin/ntpdate`, & Real-World HTTPS/TLS 1.2/1.3 via mbedTLS 3.6.6)**:
+- **v0.20.0 (Kernel CSPRNG `/dev/urandom`, SNTP `/bin/ntpdate`, & Real-World HTTPS/TLS 1.2/1.3 via mbedTLS 3.6.6)**:
   - Implemented a pure-integer SMP-safe **ChaCha20 kernel CSPRNG** (`include/eagleos/random.h`, `kernel/core/random.c`) seeded from hardware `RDSEED`/`RDRAND`, `RDTSC`, CMOS RTC, and LAPIC ticks, exposing `/dev/urandom`, `/dev/random`, **`SYS_GETRANDOM` (`79`)**, and `mlibc`'s `sys_getentropy()`.
   - Added spinlock-protected `rtc_set_realtime()` and **`SYS_CLOCK_SETTIME` (`80`)**, powering **`/bin/ntpdate`** (`userland/net/ntpdate.c`: RFC 4330 SNTPv4 UDP client with `-q` query mode and UTC clock sync) so X.509 certificate validity dates stay accurate.
   - Added **`ports/mbedtls.sh`** (`mbedTLS 3.6.6 LTS` static cross-port + Mozilla CA trust bundle staged to `/etc/ssl/certs/ca-certificates.crt`) and **`userland/net/tls_client.h`**, upgrading both **`/bin/fetch`** (`https://`, SNI, CA verification, HTTP→HTTPS redirects, `-k`, `--cacert`, `-v`) and **`/bin/pkg`** (HTTPS package repositories + redirects) with automatic detection in `toolchain/build-toolchain.sh`.
   - Expanded `/bin/abitest` to **23 suites** (Suite #23: `/dev/urandom`, `SYS_GETRANDOM`, and `SYS_CLOCK_SETTIME` round-trip).
+
+- **v0.21.0 (Current — Kernel VMA Subsystem, Demand-Paged Anonymous & File-Backed `mmap`, & `/proc/<pid>/maps`)**:
+  - Implemented a per-address-space **VMA table** (`VMM_MAX_VMAS = 64`, `struct vmm_vma` in `include/eagleos/vmm.h` & `kernel/mm/vmm.c`) supporting interval punching/splitting (`vmm_vma_remove_range_locked`, `vmm_vma_protect_range_locked`), refcounted `file_node` cloning across `fork()`, and clean teardown in `vmm_destroy_address_space()`.
+  - Implemented lock-safe **demand paging** (`vmm_handle_page_fault()`): `MAP_PRIVATE` anonymous and file-backed `mmap()` regions allocate zero PMM pages up front and fault pages in lazily on `#PF` (or transparently inside `vmm_check_user_range()` for `read`/`write`/`futex`) with POSIX tail zero-fill, `PROT_NONE` guard support, and `file_node` persistence after `close(fd)`.
+  - Added **`/proc/<pid>/maps`** (`/proc/self/maps`) in `kernel/fs/procfs.c`, `demand_faults` counters in `/proc/stat` and `mem`, **Suite #24** in `/bin/abitest`, and baked the `library static` target fix into `ports/mbedtls.sh`.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

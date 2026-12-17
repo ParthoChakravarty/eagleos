@@ -105,6 +105,7 @@ void sched_on_tick(void);
 void sched_reap_zombies(void);
 
 size_t sched_snapshot(struct kthread_info *out, size_t max_entries);
+size_t sched_snapshot_vmas(uint32_t pid, struct vmm_vma_info *out, size_t max_entries);
 const char *kthread_state_name(enum kthread_state state);
 
 #endif

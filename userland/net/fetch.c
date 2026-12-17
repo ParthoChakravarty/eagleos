@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.20.0 HTTP/1.1 & HTTPS/TLS Client (/bin/fetch)
+ * EagleOS v0.21.0 HTTP/1.1 & HTTPS/TLS Client (/bin/fetch)
  * Supports HTTP and HTTPS (TLS 1.2 / 1.3 via mbedTLS 3.6.x + SNI + CA bundle),
  * Content-Length, Transfer-Encoding: chunked, Connection: close,
  * HTTP/HTTPS 301/302/303/307/308 redirects, -o outfile, -i, -k, --cacert, -v.
@@ -276,7 +276,7 @@ int main(int argc, char **argv)
             req_len = snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s\r\n"
-                "User-Agent: EagleOS-fetch/0.20.0\r\n"
+                "User-Agent: EagleOS-fetch/0.21.0\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host);
@@ -284,7 +284,7 @@ int main(int argc, char **argv)
             req_len = snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s:%s\r\n"
-                "User-Agent: EagleOS-fetch/0.20.0\r\n"
+                "User-Agent: EagleOS-fetch/0.21.0\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host, port);

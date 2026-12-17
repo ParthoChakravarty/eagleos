@@ -34,7 +34,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.20.0"
+#define VERSION_STRING "0.21.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -199,7 +199,8 @@ static void diag_memory(void)
     out_write("\nCurrently free: "); write_mib_pages(free);
     out_write("\nAllocated now:  "); write_u64(used);
     out_write(" pages ("); write_u64((used * PMM_PAGE_SIZE) / 1024ULL);
-    out_write(" KiB)\n");
+    out_write(" KiB)\nDemand faults:  "); write_u64(vmm_demand_fault_count());
+    out_write(" pages faulted lazily\n");
 
     struct pmm_memmap_summary map;
     if (pmm_get_memmap_summary(&map)) {

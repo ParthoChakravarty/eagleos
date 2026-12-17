@@ -18,6 +18,39 @@
 #define VMM_FLAG_DEVICE        (1ULL << 11)
 #define VMM_FLAG_NO_EXECUTE    (1ULL << 63)
 
+#define VMM_MAX_VMAS           64U
+
+#define VMA_PROT_READ          0x1U
+#define VMA_PROT_WRITE         0x2U
+#define VMA_PROT_EXEC          0x4U
+
+#define VMA_FLAG_ANON          (1U << 0)
+#define VMA_FLAG_SHARED        (1U << 1)
+#define VMA_FLAG_FILE          (1U << 2)
+#define VMA_FLAG_DEVICE        (1U << 3)
+#define VMA_FLAG_SHM           (1U << 4)
+
+struct vfs_node;
+
+struct vmm_vma {
+    bool             used;
+    uint64_t         start;       /* Page-aligned inclusive start VA */
+    uint64_t         end;         /* Page-aligned exclusive end VA */
+    uint32_t         prot;        /* VMA_PROT_* */
+    uint32_t         flags;       /* VMA_FLAG_* */
+    struct vfs_node *file_node;   /* Refcounted vnode for file-backed demand paging */
+    uint64_t         file_offset; /* File byte offset at `start` */
+    uint64_t         file_len;    /* Valid file bytes from `start` (remainder zero-filled) */
+};
+
+struct vmm_vma_info {
+    uint64_t start;
+    uint64_t end;
+    uint64_t file_offset;
+    uint32_t prot;
+    uint32_t flags;
+};
+
 struct vmm_address_space {
     uint64_t pml4_phys;
     spinlock_t lock;
@@ -26,6 +59,7 @@ struct vmm_address_space {
     uint64_t brk_base;
     uint64_t brk_end;
     uint64_t mmap_next;
+    struct vmm_vma *vmas;
 };
 
 bool vmm_init(uint64_t hhdm_offset);
@@ -33,14 +67,40 @@ void vmm_init_ap_pat(void);
 bool vmm_is_initialized(void);
 
 struct vmm_address_space *vmm_kernel_space(void);
+void vmm_mm_lock(struct vmm_address_space *space);
+void vmm_mm_unlock(struct vmm_address_space *space);
+
 bool vmm_create_address_space(struct vmm_address_space *out_space);
 bool vmm_clone_address_space_cow(
     struct vmm_address_space *dst_space,
     struct vmm_address_space *src_space
 );
 bool vmm_handle_cow_fault(struct vmm_address_space *space, uint64_t fault_va);
+bool vmm_handle_page_fault(
+    struct vmm_address_space *space,
+    uint64_t fault_va,
+    bool is_present,
+    bool is_write,
+    bool is_exec
+);
 bool vmm_destroy_address_space(struct vmm_address_space *space, bool free_user_pages);
 void vmm_switch_address_space(const struct vmm_address_space *space);
+
+/* VMA management (caller holds vmm_mm_lock(space) except vmm_vma_snapshot) */
+bool vmm_vma_add_locked(
+    struct vmm_address_space *space,
+    uint64_t start,
+    uint64_t end,
+    uint32_t prot,
+    uint32_t flags,
+    struct vfs_node *file_node,
+    uint64_t file_offset,
+    uint64_t file_len
+);
+void vmm_vma_remove_range_locked(struct vmm_address_space *space, uint64_t start, uint64_t end);
+bool vmm_vma_protect_range_locked(struct vmm_address_space *space, uint64_t start, uint64_t end, uint32_t new_prot);
+size_t vmm_vma_snapshot(struct vmm_address_space *space, struct vmm_vma_info *out, size_t max_entries);
+uint64_t vmm_demand_fault_count(void);
 
 bool vmm_map_page_in(
     struct vmm_address_space *space,
@@ -70,6 +130,7 @@ bool vmm_protect_range(
     struct vmm_address_space *space,
     uint64_t virt,
     size_t len,
+    bool readable,
     bool writable,
     bool executable
 );
