@@ -167,6 +167,24 @@ bool tarfs_unpack(
                 (void)vfs_close(fds, fd);
                 files++;
             }
+        } else if (typeflag == '1') {
+            /* USTAR hard link: linkname lives at header offset 157 (100 bytes max). */
+            const char *link_raw = (const char *)(hdr + 157);
+            size_t link_len = bounded_strlen(link_raw, 100U);
+            if (link_len > 0U && link_len < VFS_PATH_MAX) {
+                char link_copy[VFS_PATH_MAX];
+                memcpy(link_copy, link_raw, link_len);
+                link_copy[link_len] = '\0';
+
+                char target_path[VFS_PATH_MAX];
+                if (vfs_normalize_path("/", link_copy, target_path, sizeof(target_path)) == 0) {
+                    ensure_parent_dirs(full_path);
+                    (void)vfs_unlink("/", full_path);
+                    if (vfs_link("/", target_path, full_path) == 0) {
+                        files++;
+                    }
+                }
+            }
         }
     }
 

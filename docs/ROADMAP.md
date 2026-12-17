@@ -221,10 +221,17 @@ open-source software compiles cleanly for EagleOS.
   - Added **`ports/mbedtls.sh`** (`mbedTLS 3.6.6 LTS` static cross-port + Mozilla CA trust bundle staged to `/etc/ssl/certs/ca-certificates.crt`) and **`userland/net/tls_client.h`**, upgrading both **`/bin/fetch`** (`https://`, SNI, CA verification, HTTP→HTTPS redirects, `-k`, `--cacert`, `-v`) and **`/bin/pkg`** (HTTPS package repositories + redirects) with automatic detection in `toolchain/build-toolchain.sh`.
   - Expanded `/bin/abitest` to **23 suites** (Suite #23: `/dev/urandom`, `SYS_GETRANDOM`, and `SYS_CLOCK_SETTIME` round-trip).
 
-- **v0.21.0 (Current — Kernel VMA Subsystem, Demand-Paged Anonymous & File-Backed `mmap`, & `/proc/<pid>/maps`)**:
+- **v0.21.0 (Kernel VMA Subsystem, Demand-Paged Anonymous & File-Backed `mmap`, & `/proc/<pid>/maps`)**:
   - Implemented a per-address-space **VMA table** (`VMM_MAX_VMAS = 64`, `struct vmm_vma` in `include/eagleos/vmm.h` & `kernel/mm/vmm.c`) supporting interval punching/splitting (`vmm_vma_remove_range_locked`, `vmm_vma_protect_range_locked`), refcounted `file_node` cloning across `fork()`, and clean teardown in `vmm_destroy_address_space()`.
   - Implemented lock-safe **demand paging** (`vmm_handle_page_fault()`): `MAP_PRIVATE` anonymous and file-backed `mmap()` regions allocate zero PMM pages up front and fault pages in lazily on `#PF` (or transparently inside `vmm_check_user_range()` for `read`/`write`/`futex`) with POSIX tail zero-fill, `PROT_NONE` guard support, and `file_node` persistence after `close(fd)`.
   - Added **`/proc/<pid>/maps`** (`/proc/self/maps`) in `kernel/fs/procfs.c`, `demand_faults` counters in `/proc/stat` and `mem`, **Suite #24** in `/bin/abitest`, and baked the `library static` target fix into `ports/mbedtls.sh`.
+
+- **v0.21.1 (Current — Complete `[elf]`/`[stack]` VMAs, Toybox `/bin/` Hard Links + `/rescue/`, C++20 `libstdc++`, `dlopen`/`dlsym`, & QuickJS `2026-06-04`)**:
+  - Raised `VMM_MAX_VMAS` to `128`, added `VMA_FLAG_ELF` & `VMA_FLAG_STACK` registration in `kernel/core/elf.c`, and labeled `[elf]` & `[stack]` in `/proc/<pid>/maps` so even static freestanding binaries report complete memory maps.
+  - Added USTAR type `'1'` hard-link unpacking in `kernel/fs/tarfs.c`; switched `/bin/` POSIX utilities (`cat`, `ls`, `grep`, `wc`, `sed`, `sort`, `head`, `tail`, `date`, `sleep`, `uname`, etc.) to zero-overhead Toybox hard links while preserving static freestanding fallbacks in `/rescue/`.
+  - Added **`dlopen`/`dlsym`/`dladdr`/`dlclose` verification** (`userland/examples/dlplug.c` -> `/mnt/lib/libdlplug.so`, `userland/examples/dltest.c` -> `/mnt/bin/dltest`).
+  - Added **C++17/20 `libstdc++` support** (`toolchain/scripts/patch_gcc.py` `*-eagleos*` `libstdc++-v3` cross-config + POSIX threads, standalone Step 6 `--from=6` in `toolchain/build-toolchain.sh`, and `userland/examples/cxxtest.cpp` -> `/mnt/bin/cxxtest`).
+  - Added **`ports/quickjs.sh`** cross-compiling Fabrice Bellard's **QuickJS `2026-06-04`** ES2025 JavaScript runtime into `/mnt/bin/qjs`, and expanded `/bin/abitest` to **25 suites**.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

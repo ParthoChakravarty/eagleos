@@ -589,8 +589,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.21.0", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.21.0 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.21.1", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.21.1 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();

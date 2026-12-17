@@ -1011,14 +1011,14 @@ static bool http_download(const char *start_url, const char *dest_path)
             ? snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s\r\n"
-                "User-Agent: EagleOS-pkg/0.21.0\r\n"
+                "User-Agent: EagleOS-pkg/0.21.1\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host)
             : snprintf(req, sizeof(req),
                 "GET %s HTTP/1.1\r\n"
                 "Host: %s:%s\r\n"
-                "User-Agent: EagleOS-pkg/0.21.0\r\n"
+                "User-Agent: EagleOS-pkg/0.21.1\r\n"
                 "Accept: */*\r\n"
                 "Connection: close\r\n\r\n",
                 path, host, port_str);

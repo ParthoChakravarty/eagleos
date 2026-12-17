@@ -179,6 +179,7 @@ build_gcc() {
         --with-sysroot="${SYSROOT}" \
         --enable-languages=c,c++ \
         --enable-initfini-array \
+        --enable-threads=posix \
         --disable-nls \
         --disable-shared \
         --disable-multilib
@@ -234,6 +235,19 @@ build_mlibc_and_verify() {
         -Wl,-rpath,'$ORIGIN' \
         -o "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
     "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/mlibc_dyn"
+
+    echo "Compiling runtime plugin diskfs/lib/libdlplug.so & /mnt/bin/dltest (dlopen/dlsym)..."
+    mkdir -p "${REPO_ROOT}/diskfs/lib"
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,-z,noexecstack \
+        -Wl,-soname,libdlplug.so \
+        "${REPO_ROOT}/userland/examples/dlplug.c" \
+        -o "${REPO_ROOT}/diskfs/lib/libdlplug.so"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/diskfs/lib/libdlplug.so"
+
+    "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/examples/dltest.c" -ldl \
+        -o "${REPO_ROOT}/diskfs/bin/dltest"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/dltest"
 
     echo "Compiling dynamic pthread_test & ipc_test -> diskfs/bin/..."
     "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -fPIE -pie -Wl,-z,noexecstack \
@@ -329,7 +343,7 @@ build_mlibc_and_verify() {
     cp -f "${SYSROOT}/usr/lib/libeagleui.so" "${REPO_ROOT}/initramfs/lib/libeagleui.so"
     "${PREFIX}/bin/${TARGET}-strip" --strip-unneeded "${REPO_ROOT}/initramfs/lib/libeagleui.so"
 
-    echo "Compiling EagleOS v0.21.0 compositor & native desktop apps against -leagleui..."
+    echo "Compiling EagleOS v0.21.1 compositor & native desktop apps against -leagleui..."
     for wm_app in eagledm terminal files notes settings sysmon guihello fontview; do
         "${PREFIX}/bin/${TARGET}-gcc" --sysroot="${SYSROOT}" -O2 -Wall -Wextra -Werror -fPIE -pie -Wl,-z,noexecstack \
             -I"${REPO_ROOT}/include" \
@@ -349,7 +363,7 @@ build_mlibc_and_verify() {
 format = "eagleos-pkg-v1"
 [package]
 name = "${name}"
-version = "0.21.0"
+version = "0.21.1"
 type = "app"
 bundle = "${bundle}"
 description = "${desc}"
@@ -391,9 +405,96 @@ EOF
     echo "  eagle:/$ mlibc_dyn"
 }
 
+build_libstdcxx() {
+    echo "=== [Step 6/6] Building C++17/20 libstdc++ (GCC ${GCC_VER}) & /mnt/bin/cxxtest ==="
+    if [ ! -x "${PREFIX}/bin/${TARGET}-g++" ]; then
+        echo "Error: ${PREFIX}/bin/${TARGET}-g++ not found. Build or link the toolchain first." >&2
+        exit 1
+    fi
+
+    mkdir -p "${SRC_DIR}" "${BUILD_DIR}"
+    cd "${SRC_DIR}"
+    if [ ! -d "gcc-${GCC_VER}" ]; then
+        if [ ! -f "gcc-${GCC_VER}.tar.xz" ]; then
+            echo "[fetch] Downloading gcc-${GCC_VER}.tar.xz for libstdc++-v3..."
+            curl -fLO "https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VER}/gcc-${GCC_VER}.tar.xz"
+        fi
+        tar -xf "gcc-${GCC_VER}.tar.xz"
+    fi
+    python3 "${SCRIPT_DIR}/scripts/patch_gcc.py" "${SRC_DIR}/gcc-${GCC_VER}"
+
+    local GXX_INC="${PREFIX}/${TARGET}/include/c++/${GCC_VER}"
+    local BUILD_HOST
+    BUILD_HOST="$(gcc -dumpmachine)"
+
+    mkdir -p "${BUILD_DIR}/libgcc"
+    ln -sf "${SRC_DIR}/gcc-${GCC_VER}/libgcc/gthr-posix.h" "${BUILD_DIR}/libgcc/gthr-default.h"
+    rm -rf "${BUILD_DIR}/libstdcxx"
+    mkdir -p "${BUILD_DIR}/libstdcxx"
+    cd "${BUILD_DIR}/libstdcxx"
+
+    CC="${PREFIX}/bin/${TARGET}-gcc --sysroot=${SYSROOT}" \
+    CXX="${PREFIX}/bin/${TARGET}-g++ --sysroot=${SYSROOT}" \
+    CPP="${PREFIX}/bin/${TARGET}-gcc --sysroot=${SYSROOT} -E" \
+    AR="${PREFIX}/bin/${TARGET}-ar" \
+    RANLIB="${PREFIX}/bin/${TARGET}-ranlib" \
+    CFLAGS="-O2 -fPIC" \
+    CXXFLAGS="-O2 -fPIC" \
+    "${SRC_DIR}/gcc-${GCC_VER}/libstdc++-v3/configure" \
+        --host="${TARGET}" \
+        --build="${BUILD_HOST}" \
+        --prefix="${PREFIX}" \
+        --with-sysroot="${SYSROOT}" \
+        --with-gxx-include-dir="${GXX_INC}" \
+        --disable-shared \
+        --with-pic \
+        --disable-nls \
+        --disable-multilib \
+        --disable-libstdcxx-pch \
+        --disable-libstdcxx-verbose \
+        --enable-threads=posix \
+        --with-newlib=no
+
+    make -j"${JOBS}"
+    make install
+
+    for alib in libstdc++.a libsupc++.a libstdc++exp.a libstdc++fs.a; do
+        if [ -f "${PREFIX}/${TARGET}/lib/${alib}" ]; then
+            cp -f "${PREFIX}/${TARGET}/lib/${alib}" "${SYSROOT}/usr/lib/${alib}"
+        elif [ -f "${PREFIX}/lib/${alib}" ]; then
+            mkdir -p "${PREFIX}/${TARGET}/lib"
+            cp -f "${PREFIX}/lib/${alib}" "${PREFIX}/${TARGET}/lib/${alib}"
+            cp -f "${PREFIX}/lib/${alib}" "${SYSROOT}/usr/lib/${alib}"
+        fi
+    done
+
+    echo "Compiling C++20 verification app userland/examples/cxxtest.cpp -> diskfs/bin/cxxtest..."
+    mkdir -p "${REPO_ROOT}/diskfs/bin"
+    "${PREFIX}/bin/${TARGET}-g++" --sysroot="${SYSROOT}" -std=c++20 -O2 -Wall -Wextra -Werror \
+        -fPIE -pie -Wl,-z,noexecstack \
+        "${REPO_ROOT}/userland/examples/cxxtest.cpp" -lpthread \
+        -o "${REPO_ROOT}/diskfs/bin/cxxtest"
+    "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/cxxtest"
+    echo "[ok] C++17/20 libstdc++ installed and /mnt/bin/cxxtest ready!"
+}
+
 check_deps
 [ "${FROM_STEP}" -le 1 ] && fetch_sources
 [ "${FROM_STEP}" -le 2 ] && build_binutils
 [ "${FROM_STEP}" -le 3 ] && install_mlibc_headers
 [ "${FROM_STEP}" -le 4 ] && build_gcc
 [ "${FROM_STEP}" -le 5 ] && build_mlibc_and_verify
+[ "${FROM_STEP}" -le 6 ] && {
+    if [ "${FROM_STEP}" -eq 6 ]; then
+        build_libstdcxx
+    elif [ -f "${PREFIX}/${TARGET}/lib/libstdc++.a" ] || [ -f "${SYSROOT}/usr/lib/libstdc++.a" ]; then
+        if [ -f "${REPO_ROOT}/userland/examples/cxxtest.cpp" ]; then
+            echo "Detected existing libstdc++.a — compiling /mnt/bin/cxxtest..."
+            "${PREFIX}/bin/${TARGET}-g++" --sysroot="${SYSROOT}" -std=c++20 -O2 -Wall -Wextra -Werror \
+                -fPIE -pie -Wl,-z,noexecstack \
+                "${REPO_ROOT}/userland/examples/cxxtest.cpp" -lpthread \
+                -o "${REPO_ROOT}/diskfs/bin/cxxtest"
+            "${PREFIX}/bin/${TARGET}-strip" --strip-all "${REPO_ROOT}/diskfs/bin/cxxtest"
+        fi
+    fi
+}

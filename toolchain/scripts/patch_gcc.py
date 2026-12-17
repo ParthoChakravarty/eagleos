@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Idempotently patch GNU GCC (14.x-15.x) for target x86_64-eagleos (static + dynamic/PIE)."""
+"""Idempotently patch GNU GCC (14.x-15.x) for target x86_64-eagleos (C, C++, PIC libgcc, libstdc++-v3)."""
 import os
 import re
 import sys
 
-def insert_regex_once(path, pattern, snippet, after=False):
+def insert_regex_once(path, pattern, snippet, after=False, marker='eagleos'):
     with open(path, 'r', encoding='utf-8') as f:
         data = f.read()
-    if 'eagleos' in data:
-        print(f"  [skip] {path} already patched")
+    if marker in data:
+        print(f"  [skip] {path} already patched ({marker})")
         return
     m = re.search(pattern, data, re.MULTILINE)
     if not m:
@@ -37,7 +37,7 @@ def main():
             '#undef TARGET_EAGLEOS\n'
             '#define TARGET_EAGLEOS 1\n\n'
             '#undef LIB_SPEC\n'
-            '#define LIB_SPEC "-lc"\n\n'
+            '#define LIB_SPEC "%{pthread:-lpthread} -lc"\n\n'
             '#undef STARTFILE_SPEC\n'
             '#define STARTFILE_SPEC "%{!shared: %{pie:Scrt0.o%s;:crt0.o%s}} crti.o%s %{static:crtbeginT.o%s;shared|pie:crtbeginS.o%s;:crtbegin.o%s}"\n\n'
             '#undef ENDFILE_SPEC\n'
@@ -69,6 +69,9 @@ def main():
             '  gnu_ld=yes\n'
             '  default_use_cxa_atexit=yes\n'
             '  use_gcc_stdint=provide\n'
+            '  case ${enable_threads} in\n'
+            '    "" | yes | posix) thread_file=\'posix\' ;;\n'
+            '  esac\n'
             '  ;;\n'
         )
         data = data[:m1.start()] + s1 + data[m1.start():]
@@ -89,7 +92,6 @@ def main():
     else:
         print(f"  [skip] {cfg_gcc} already patched")
 
-    # libgcc builds crtbegin/crtend (regular, shared/PIE S, and static T); mlibc provides crt0/Scrt0/crti/crtn.
     libgcc_host = os.path.join(src, 'libgcc/config.host')
     with open(libgcc_host, 'r', encoding='utf-8') as f:
         lg = f.read()
@@ -123,6 +125,87 @@ def main():
         '    *-*-eagleos* | \\\n',
         after=True
     )
+
+    # Patch libstdc++-v3/crossconfig.m4 and generated libstdc++-v3/configure for *-eagleos*
+    # (Avoids requiring exact GNU autoconf 2.69 on modern Fedora hosts!)
+    libstdcxx_cfg = os.path.join(src, 'libstdc++-v3/configure')
+    if os.path.isfile(libstdcxx_cfg):
+        with open(libstdcxx_cfg, 'r', encoding='utf-8') as f:
+            lsc = f.read()
+        changed = False
+        if '*-eagleos*)' not in lsc:
+            # Add *-eagleos* cross-config branch right before *-fuchsia*)
+            m = re.search(r'^[ \t]*\*-\*-fuchsia\*\)', lsc, re.MULTILINE)
+            if not m:
+                m = re.search(r'^[ \t]*\*-freebsd\*\)', lsc, re.MULTILINE)
+            if not m:
+                raise RuntimeError("Cross-config host anchor not found in libstdc++-v3/configure")
+            eagle_cross = (
+                '  *-eagleos*)\n'
+                '    $as_echo "#define HAVE_ACOSF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ASINF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ATAN2F 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ATANF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_CEILF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_COSF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_COSHF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_EXPF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_FABSF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_FLOORF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_FMODF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_FREXPF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_HYPOT 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_HYPOTF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_LDEXPF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_LOG10F 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_LOGF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_MODFF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_POWF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_SINF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_SINHF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_SQRTF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_TANF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_TANHF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_STRTOF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_STRTOLD 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ISNAN 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ISINF 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_FINITE 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_ISATTY 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_POLL 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_SYS_IOCTL_H 1" >>confdefs.h\n'
+                '    $as_echo "#define HAVE_TLS 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_CLOCK_MONOTONIC 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_CLOCK_REALTIME 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_NANOSLEEP 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_SCHED_YIELD 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_GETTIMEOFDAY 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_DEV_RANDOM 1" >>confdefs.h\n'
+                '    $as_echo "#define _GLIBCXX_USE_RANDOM_TR1 1" >>confdefs.h\n'
+                '    ;;\n'
+            )
+            lsc = lsc[:m.start()] + eagle_cross + lsc[m.start():]
+            changed = True
+
+        # Force POSIX thread model in libstdc++-v3 on *-eagleos* even if the existing
+        # cross-GCC was originally built without --enable-threads=posix.
+        if 'eagleos_force_posix_threads' not in lsc:
+            m_thr = re.search(r'^[ \t]*case\s+["\']?\$target_thread_file["\']?\s+in\b', lsc, re.MULTILINE)
+            if not m_thr:
+                raise RuntimeError("target_thread_file case block not found in libstdc++-v3/configure")
+            inject = (
+                '  # eagleos_force_posix_threads\n'
+                '  case "${host}" in *-eagleos*) target_thread_file=posix ;; esac\n'
+            )
+            lsc = lsc[:m_thr.start()] + inject + lsc[m_thr.start():]
+            changed = True
+
+        if changed:
+            with open(libstdcxx_cfg, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(lsc)
+            print(f"  [ok]   {libstdcxx_cfg} (EagleOS C++20 cross-config + POSIX threads)")
+        else:
+            print(f"  [skip] {libstdcxx_cfg} already patched")
 
 if __name__ == '__main__':
     main()

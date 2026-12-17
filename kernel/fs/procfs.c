@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.0 — /proc Virtual Filesystem
+ * EagleOS v0.21.1 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
@@ -167,7 +167,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.21.0 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.21.1 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {
@@ -399,6 +399,8 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
                 pb_putc(b, ' ');
                 if ((vmas[i].flags & VMA_FLAG_DEVICE) != 0U)      { pb_puts(b, "/dev/fb0"); }
                 else if ((vmas[i].flags & VMA_FLAG_SHM) != 0U)    { pb_puts(b, "/dev/shm"); }
+                else if ((vmas[i].flags & VMA_FLAG_STACK) != 0U)  { pb_puts(b, "[stack]"); }
+                else if ((vmas[i].flags & VMA_FLAG_ELF) != 0U)    { pb_puts(b, "[elf]"); }
                 else if ((vmas[i].flags & VMA_FLAG_FILE) != 0U)   { pb_puts(b, "[file]"); }
                 else                                              { pb_puts(b, "[anon]"); }
                 pb_putc(b, '\n');

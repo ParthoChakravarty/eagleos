@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.21.0 mlibc ABI self-tests...");
+    println("Running EagleOS v0.21.1 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -1079,6 +1079,32 @@ int main(int argc, char **argv, char **envp)
                    : "  [FAIL] v0.21.0 Demand-paged mmap & /proc/self/maps");
     if (!vma_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.21.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 25. v0.21.1 Complete /proc/self/maps ([elf] + [stack] VMAs) & /rescue/ static layout */
+    bool elfvma_ok = false;
+    {
+        bool ok = true;
+        char ebuf[1024];
+        memset(ebuf, 0, sizeof(ebuf));
+        int efd = sys_open("/proc/self/maps", EAGLEOS_O_RDONLY, 0U);
+        int64_t er = (efd >= 0) ? sys_read(efd, ebuf, sizeof(ebuf) - 1U) : -1;
+        if (efd >= 0) { (void)sys_close(efd); }
+
+        bool saw_elf = false, saw_stack = false;
+        for (int64_t k = 0; k + 7 <= er; k++) {
+            if (memcmp(ebuf + k, "[elf]", 5U) == 0) { saw_elf = true; }
+            if (memcmp(ebuf + k, "[stack]", 7U) == 0) { saw_stack = true; }
+        }
+        ok = ok && saw_elf && saw_stack;
+
+        ok = ok && (sys_access("/rescue/sh", EAGLEOS_F_OK) == 0) &&
+             (sys_access("/rescue/cat", EAGLEOS_F_OK) == 0) &&
+             (sys_access("/bin/cat", EAGLEOS_F_OK) == 0);
+        elfvma_ok = ok;
+    }
+    println(elfvma_ok ? "  [PASS] v0.21.1 Complete /proc/self/maps ([elf] + [stack] VMAs) & /rescue/ layout"
+                      : "  [FAIL] v0.21.1 /proc/self/maps ([elf]/[stack]) & /rescue/ layout");
+    if (!elfvma_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.21.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

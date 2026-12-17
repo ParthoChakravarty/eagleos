@@ -113,24 +113,34 @@ LIBC_OBJECTS := \
     $(LIBC_C_SOURCES:%.c=$(USER_BUILD)/%.o) \
     $(LIBC_S_SOURCES:%.S=$(USER_BUILD)/%.o)
 
-USER_BINS := \
+# Core freestanding EagleOS binaries always staged directly in /bin/
+CORE_BIN_PROGS := \
     $(USER_BUILD)/bin/init \
     $(USER_BUILD)/bin/sh \
     $(USER_BUILD)/bin/hello \
-    $(USER_BUILD)/bin/ls \
-    $(USER_BUILD)/bin/cat \
-    $(USER_BUILD)/bin/uname \
-    $(USER_BUILD)/bin/grep \
-    $(USER_BUILD)/bin/wc \
     $(USER_BUILD)/bin/ln \
-    $(USER_BUILD)/bin/date \
-    $(USER_BUILD)/bin/sleep \
     $(USER_BUILD)/bin/forktest \
     $(USER_BUILD)/bin/ifconfig \
     $(USER_BUILD)/bin/ping \
     $(USER_BUILD)/bin/abitest \
     $(USER_BUILD)/bin/faulttest \
     $(USER_BUILD)/bin/fbdemo
+
+# Freestanding POSIX fallback binaries staged in /rescue/ (and /bin/ if toybox is absent)
+RESCUE_PROGS := \
+    $(USER_BUILD)/bin/ls \
+    $(USER_BUILD)/bin/cat \
+    $(USER_BUILD)/bin/uname \
+    $(USER_BUILD)/bin/grep \
+    $(USER_BUILD)/bin/wc \
+    $(USER_BUILD)/bin/date \
+    $(USER_BUILD)/bin/sleep
+
+USER_BINS := $(CORE_BIN_PROGS) $(RESCUE_PROGS)
+
+TOYBOX_APPLETS := basename cat cmp cut date dirname echo env false grep head \
+    ls mkdir mv od printf pwd rm rmdir sed seq sleep sort strings tail tee \
+    test tr true uname uniq wc xargs yes
 
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
 
@@ -269,19 +279,28 @@ $(USER_BUILD)/bin/%: $(USER_BUILD)/userland/coreutils/%.o $(USER_LIB) userland/u
 
 $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt $(INITRAMFS_ROOT)/run
+	mkdir -p $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/rescue $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/dev $(INITRAMFS_ROOT)/mnt $(INITRAMFS_ROOT)/run
 	cp -a initramfs/. $(INITRAMFS_ROOT)/
-	cp $(USER_BINS) $(INITRAMFS_ROOT)/bin/
-	chmod 0755 $(INITRAMFS_ROOT)/bin/*
+	cp $(CORE_BIN_PROGS) $(INITRAMFS_ROOT)/bin/
+	cp $(USER_BUILD)/bin/sh $(USER_BUILD)/bin/ln $(USER_BUILD)/bin/hello $(RESCUE_PROGS) $(INITRAMFS_ROOT)/rescue/
+	@if [ -s "$(INITRAMFS_ROOT)/bin/toybox" ]; then \
+	    for cmd in $(TOYBOX_APPLETS); do \
+	        ln -f "$(INITRAMFS_ROOT)/bin/toybox" "$(INITRAMFS_ROOT)/bin/$$cmd"; \
+	    done; \
+	    echo "Linked $$(echo $(TOYBOX_APPLETS) | wc -w) Toybox POSIX applets into /bin/ (static fallbacks in /rescue/)."; \
+	else \
+	    cp $(RESCUE_PROGS) $(INITRAMFS_ROOT)/bin/; \
+	fi
+	chmod 0755 $(INITRAMFS_ROOT)/bin/* $(INITRAMFS_ROOT)/rescue/*
 	@find $(INITRAMFS_ROOT)/Applications -type f ! -name PKGINFO -exec chmod 0755 {} + 2>/dev/null || true
-	@if ls $(INITRAMFS_ROOT)/lib/*.so >/dev/null 2>&1; then chmod 0755 $(INITRAMFS_ROOT)/lib/*.so; fi
+	@find $(INITRAMFS_ROOT)/lib -maxdepth 1 -type f -name '*.so*' -exec chmod 0755 {} + 2>/dev/null || true
 	$(TAR) --format=ustar -cf $@ -C $(INITRAMFS_ROOT) .
 	@echo "USTAR initramfs ready: $@"
 
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.21.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.21.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed

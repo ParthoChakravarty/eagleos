@@ -1,2 +1,2 @@
-Welcome to EagleOS v0.21.0 (Kernel VMA Subsystem, Demand-Paged mmap, & /proc/<pid>/maps)!
-Try: abitest, cat /proc/self/maps, mem, dhcpc, ntpdate, fetch https://example.com, eagledm --demo!
+Welcome to EagleOS v0.21.1 ([elf]/[stack] VMAs, Toybox /bin + /rescue, C++20 libstdc++, dlopen, & QuickJS)!
+Try: abitest, cat /proc/self/maps, /mnt/bin/dltest, /mnt/bin/cxxtest, /mnt/bin/qjs, eagledm --demo!

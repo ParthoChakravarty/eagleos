@@ -249,6 +249,12 @@ static int load_elf_segments(
             }
         }
 
+        uint32_t vma_prot = VMA_PROT_READ;
+        if ((ph->p_flags & PF_W) != 0U) { vma_prot |= VMA_PROT_WRITE; }
+        if ((ph->p_flags & PF_X) != 0U) { vma_prot |= VMA_PROT_EXEC; }
+        (void)vmm_vma_add_locked(space, page_start, page_end, vma_prot, VMA_FLAG_ELF,
+                                 NULL, ph->p_offset & ~(VMM_PAGE_SIZE - 1ULL), ph->p_filesz);
+
         if (page_end > highest_va_end) { highest_va_end = page_end; }
         loaded_segments++;
     }
@@ -290,6 +296,9 @@ static int build_initial_user_stack(
             return -ENOMEM;
         }
     }
+    (void)vmm_vma_add_locked(space, stack_bottom, ELF_USER_STACK_TOP,
+                             VMA_PROT_READ | VMA_PROT_WRITE, VMA_FLAG_STACK,
+                             NULL, 0ULL, 0ULL);
 
     if (argv == NULL) { argc = 0U; }
     if (envp == NULL) { envc = 0U; }

@@ -18,7 +18,7 @@
 #define VMM_FLAG_DEVICE        (1ULL << 11)
 #define VMM_FLAG_NO_EXECUTE    (1ULL << 63)
 
-#define VMM_MAX_VMAS           64U
+#define VMM_MAX_VMAS           128U
 
 #define VMA_PROT_READ          0x1U
 #define VMA_PROT_WRITE         0x2U
@@ -29,6 +29,8 @@
 #define VMA_FLAG_FILE          (1U << 2)
 #define VMA_FLAG_DEVICE        (1U << 3)
 #define VMA_FLAG_SHM           (1U << 4)
+#define VMA_FLAG_ELF           (1U << 5)
+#define VMA_FLAG_STACK         (1U << 6)
 
 struct vfs_node;
 
