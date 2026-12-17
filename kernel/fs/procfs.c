@@ -1,11 +1,12 @@
 /*
- * EagleOS v0.21.1 — /proc Virtual Filesystem
+ * EagleOS v0.22.0 — /proc Virtual Filesystem
  * Exposes live kernel & process telemetry in Linux-compatible text files:
  *   /proc/version, /proc/uptime, /proc/meminfo, /proc/cpuinfo, /proc/mounts,
  *   /proc/filesystems, /proc/devices, /proc/stat, /proc/self, and
  *   /proc/<pid>/{status,cmdline,stat}.
  */
 #include <eagleos/procfs.h>
+#include <eagleos/acpi.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/errno.h>
 #include <eagleos/heap.h>
@@ -34,6 +35,7 @@ enum proc_kind {
     PROC_FILESYSTEMS,
     PROC_DEVICES,
     PROC_STAT,
+    PROC_POWER,
     PROC_PID_DIR,
     PROC_PID_STATUS,
     PROC_PID_CMDLINE,
@@ -167,7 +169,7 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
 
     switch (pd->kind) {
         case PROC_VERSION:
-            pb_puts(b, "EagleOS version 0.21.1 (x86_64) #1 PREEMPT\n");
+            pb_puts(b, "EagleOS version 0.22.0 (x86_64) #1 PREEMPT\n");
             break;
 
         case PROC_UPTIME: {
@@ -339,6 +341,40 @@ static void format_proc_content(const struct proc_node_data *pd, struct proc_buf
             pb_puts(b, "procs_running "); pb_put_u64(b, running); pb_putc(b, '\n');
             pb_puts(b, "ptys_active "); pb_put_u64(b, (uint64_t)pty_active_count()); pb_putc(b, '\n');
             pb_puts(b, "demand_faults "); pb_put_u64(b, vmm_demand_fault_count()); pb_putc(b, '\n');
+            break;
+        }
+
+        case PROC_POWER: {
+            struct acpi_power_info pi;
+            acpi_get_power_info(&pi);
+            pb_puts(b, "profile: ");
+            pb_puts(b, acpi_pm_profile_name(pi.pm_profile));
+            pb_puts(b, " ("); pb_put_u64(b, pi.pm_profile); pb_puts(b, ")\n");
+            pb_puts(b, "ac_online: "); pb_put_u64(b, pi.ac_online ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "battery_found: "); pb_put_u64(b, pi.battery_present ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "battery_pct: ");
+            if (pi.battery_pct < 0) { pb_puts(b, "-1\n"); }
+            else { pb_put_u64(b, (uint64_t)pi.battery_pct); pb_putc(b, '\n'); }
+            pb_puts(b, "battery_state: ");
+            if (!pi.battery_present) { pb_puts(b, "ac_only\n"); }
+            else if (pi.battery_pct < 0) { pb_puts(b, "unknown_aml\n"); }
+            else if (pi.battery_critical) { pb_puts(b, "critical\n"); }
+            else if (pi.battery_charging) { pb_puts(b, "charging\n"); }
+            else if (pi.battery_discharging) { pb_puts(b, "discharging\n"); }
+            else { pb_puts(b, pi.ac_online ? "full\n" : "discharging\n"); }
+            if (pi.battery_full_mwh > 0U) {
+                pb_puts(b, "remaining_mwh: "); pb_put_u64(b, pi.battery_rem_mwh); pb_putc(b, '\n');
+                pb_puts(b, "full_mwh: "); pb_put_u64(b, pi.battery_full_mwh); pb_putc(b, '\n');
+                pb_puts(b, "rate_mw: "); pb_put_u64(b, pi.battery_rate_mw); pb_putc(b, '\n');
+                pb_puts(b, "voltage_mv: "); pb_put_u64(b, pi.battery_voltage_mv); pb_putc(b, '\n');
+            }
+            pb_puts(b, "lid_open: "); pb_put_u64(b, pi.lid_open ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "aml_eval: "); pb_put_u64(b, pi.aml_ready ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "ac_adapter_aml: "); pb_put_u64(b, pi.ac_adapter_present ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "ec_present: "); pb_put_u64(b, pi.ec_present ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "ecdt_present: "); pb_put_u64(b, pi.ecdt_present ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "lid_present: "); pb_put_u64(b, pi.lid_present ? 1ULL : 0ULL); pb_putc(b, '\n');
+            pb_puts(b, "s5_poweroff: "); pb_put_u64(b, pi.s5_poweroff ? 1ULL : 0ULL); pb_putc(b, '\n');
             break;
         }
 
@@ -551,7 +587,8 @@ static const struct proc_static_entry proc_static_files[] = {
     { "mounts",      PROC_MOUNTS,      0xFFFFE005ULL },
     { "filesystems", PROC_FILESYSTEMS, 0xFFFFE006ULL },
     { "devices",     PROC_DEVICES,     0xFFFFE007ULL },
-    { "stat",        PROC_STAT,        0xFFFFE008ULL }
+    { "stat",        PROC_STAT,        0xFFFFE008ULL },
+    { "power",       PROC_POWER,       0xFFFFE009ULL }
 };
 
 #define PROC_STATIC_COUNT (sizeof(proc_static_files) / sizeof(proc_static_files[0]))

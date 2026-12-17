@@ -69,6 +69,7 @@ def main():
             '  gnu_ld=yes\n'
             '  default_use_cxa_atexit=yes\n'
             '  use_gcc_stdint=provide\n'
+            '  extra_options="${extra_options} gnu-user.opt"\n'
             '  case ${enable_threads} in\n'
             '    "" | yes | posix) thread_file=\'posix\' ;;\n'
             '  esac\n'

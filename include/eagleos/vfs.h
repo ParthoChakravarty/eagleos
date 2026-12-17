@@ -65,6 +65,7 @@ struct vfs_stat {
     enum vfs_node_type st_type;
     uint64_t st_size;
     uint32_t st_nlink;
+    uint32_t st_mtime;
 };
 
 struct vfs_dirent {
@@ -105,6 +106,7 @@ struct vfs_node {
     uint32_t mode;
     uint64_t size;
     uint32_t nlink;
+    uint32_t mtime;
     uint32_t refcount;
     const struct vfs_ops *ops;
     struct vfs_node *parent;
@@ -175,6 +177,7 @@ void vfs_file_put(struct vfs_file *file);
 int64_t vfs_pread(struct vfs_fd_table *table, int fd, void *buf, size_t count, uint64_t offset);
 
 int vfs_stat(const char *cwd, const char *path, struct vfs_stat *out);
+int vfs_set_mtime(const char *cwd, const char *path, uint32_t mtime);
 int vfs_mkdir(const char *cwd, const char *path, uint32_t mode);
 int vfs_link(const char *cwd, const char *oldpath, const char *newpath);
 int vfs_unlink(const char *cwd, const char *path);

@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.1 C++17/20 & libstdc++ Verification (/mnt/bin/cxxtest)
+ * EagleOS v0.22.0 C++17/20 & libstdc++ Verification (/mnt/bin/cxxtest)
  * Tests STL containers (std::vector, std::string, std::map), algorithms,
  * C++ exceptions (try/catch + stack unwinding), RTTI (dynamic_cast/typeid),
  * and multi-core SMP std::thread + std::mutex when libstdc++ POSIX threads are active.
@@ -43,7 +43,7 @@ static int risky_divide(int a, int b)
 
 int main()
 {
-    std::cout << "=== EagleOS v0.21.1 C++20 / libstdc++ Verification ===\n";
+    std::cout << "=== EagleOS v0.22.0 C++20 / libstdc++ Verification ===\n";
 
     /* 1. STL containers + algorithms + std::string */
     std::vector<int> v = { 42, 7, 19, 1, 99, 13 };
@@ -114,6 +114,6 @@ int main()
     std::cout << "  [INFO] libstdc++ built with single-thread model (std::thread skipped)\n";
 #endif
 
-    std::cout << "All v0.21.1 C++20 / libstdc++ tests PASSED!\n";
+    std::cout << "All v0.22.0 C++20 / libstdc++ tests PASSED!\n";
     return 0;
 }

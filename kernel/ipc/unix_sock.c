@@ -178,6 +178,7 @@ static int64_t unix_sock_write(struct vfs_node *node, uint64_t offset, const voi
             r->count += chunk;
             written += chunk;
             spinlock_irq_restore(&r->lock, irq);
+            sched_wake_console();
             if (nb) { break; }
             continue;
         }
@@ -255,6 +256,7 @@ static void unix_sock_release(struct vfs_node *node)
         }
         ring_drop(s->rx_ring, false);
         ring_drop(s->tx_ring, true);
+        sched_wake_console();
         kfree(s);
     }
     kfree(node);
@@ -559,6 +561,7 @@ int unix_socket_connect(struct vfs_fd_table *table, const char *cwd, int fd, con
     client->tx_ring = c2s;
     client->rx_ring = s2c;
     spinlock_irq_restore(&client->lock, cirq);
+    sched_wake_console();
 
     vfs_node_unref(listener_node);
     vfs_file_put(f);

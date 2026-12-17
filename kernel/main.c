@@ -5,6 +5,8 @@
 
 #include <eagleos/acpi.h>
 #include <eagleos/ahci.h>
+#include <eagleos/fat32.h>
+#include <eagleos/nvme.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/console.h>
 #include <eagleos/devfs.h>
@@ -20,6 +22,7 @@
 #include <eagleos/mouse.h>
 #include <eagleos/i2c.h>
 #include <eagleos/i2c_hid.h>
+#include <eagleos/uacpi_glue.h>
 #include <eagleos/part.h>
 #include <eagleos/hda.h>
 #include <eagleos/procfs.h>
@@ -48,7 +51,7 @@
 #include <eagleos/virtio_net.h>
 #include <eagleos/vmm.h>
 
-#define EAGLEOS_VERSION "0.21.1"
+#define EAGLEOS_VERSION "0.22.0"
 
 __attribute__((used, section(".limine_requests")))
 static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
@@ -102,6 +105,7 @@ static bool boot_disable_i2chid = false;
 static bool boot_disable_xhci = false;
 static bool boot_disable_audio = false;
 static bool boot_disable_smp = false;
+static bool boot_disable_nvme = false;
 
 static bool cmdline_has_token(const char *cmd, const char *tok)
 {
@@ -142,6 +146,8 @@ static bool try_mount_ext2_range(size_t start_idx, const char *mountpoint)
     for (size_t i = start_idx; i < blkdev_count(); i++) {
         struct blkdev *bdev = blkdev_get(i);
         if (bdev == NULL) { continue; }
+        /* Bare-metal safety: never auto-mount host laptop NVMe partitions as /mnt */
+        if (memcmp(bdev->name, "nvme", 4U) == 0) { continue; }
         struct vfs_node *ext2_root = ext2_mount(bdev);
         if (ext2_root != NULL) {
             char devpath[32];
@@ -163,6 +169,35 @@ static bool try_mount_ext2_range(size_t start_idx, const char *mountpoint)
 }
 
 
+
+/* Bare-metal safe NVMe mount: ONLY mounts an NVMe FAT32 partition explicitly labeled EAGLE_NVME. */
+static void try_mount_nvme_test(void)
+{
+    for (size_t i = 0U; i < blkdev_count(); i++) {
+        struct blkdev *bdev = blkdev_get(i);
+        if (bdev == NULL || !bdev->is_partition) { continue; }
+        if (memcmp(bdev->name, "nvme", 4U) != 0) { continue; }
+        char lbl[16];
+        if (!fat32_probe_label(bdev, lbl, sizeof(lbl)) || strcmp(lbl, "EAGLE_NVME") != 0) {
+            continue;
+        }
+        struct vfs_node *fat_root = fat32_mount(bdev);
+        if (fat_root != NULL) {
+            (void)vfs_mkdir("/", "/nvme", 0755U);
+            char devpath[32];
+            strlcpy(devpath, "/dev/", sizeof(devpath));
+            strlcpy(devpath + 5, bdev->name, sizeof(devpath) - 5U);
+            if (vfs_mount("/nvme", fat_root, "fat32", devpath) == 0) {
+                boot_log("[OK] Mounted EAGLE_NVME test volume at /nvme (");
+                boot_log(devpath);
+                boot_log(").\n");
+                vfs_node_unref(fat_root);
+                return;
+            }
+            vfs_node_unref(fat_root);
+        }
+    }
+}
 
 void kmain(void)
 {
@@ -213,6 +248,7 @@ void kmain(void)
         boot_disable_xhci = cmdline_has_token(cl, "noxhci");
         boot_disable_audio = cmdline_has_token(cl, "noaudio");
         boot_disable_smp = cmdline_has_token(cl, "nosmp");
+        boot_disable_nvme = cmdline_has_token(cl, "nonvme");
     }
     if (boot_verbose) {
         boot_log("[OK] Verbose boot enabled (-v).\n");
@@ -310,9 +346,23 @@ void kmain(void)
             boot_log("[OK] SATA AHCI storage online (/dev/sda).\n");
         }
 
+        size_t nvme_ns = 0U;
+        if (boot_disable_nvme) {
+            boot_log("[INFO] PCIe NVMe probe skipped (nonvme).\n");
+        } else {
+            boot_log("[..] Probing PCIe NVMe storage...\n");
+            nvme_ns = nvme_init(boot_verbose);
+            if (nvme_ns > 0U) {
+                boot_log("[OK] PCIe NVMe storage online (/dev/nvme0n1; host partitions protected).\n");
+            }
+        }
+
         (void)part_scan_all(boot_verbose);
         if (vfs_ready) {
             mounted_mnt_ext2 = try_mount_ext2_range(0U, "/mnt");
+            if (nvme_ns > 0U) {
+                try_mount_nvme_test();
+            }
         }
     }
 
@@ -454,6 +504,7 @@ void kmain(void)
             }
             net_start_rx_thread();
             if (i2c_hid_ready) { (void)i2c_hid_start_thread(); }
+            (void)uacpi_subsystem_init(boot_verbose);
             if (xhci_ready) { (void)usb_hotplug_start_thread(boot_verbose); }
             if (hda_ready)  { (void)hda_start_thread(); }
             boot_log("[OK] Launched Ring 3 ");

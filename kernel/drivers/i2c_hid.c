@@ -352,7 +352,22 @@ static void i2c_hid_irq_thread(void *arg)
 
     for (;;) {
         while (__atomic_load_n(&hid_irq_pending, __ATOMIC_ACQUIRE) == 0U) {
-            sched_wait_i2c_hid();
+            uint64_t tmo_ms = touchpad_next_timeout_ms();
+            if (tmo_ms != 0ULL) {
+                uint64_t now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+                if (now_ms >= tmo_ms) {
+                    touchpad_handle_timeout(now_ms);
+                    continue;
+                }
+                uint64_t dl_tick = (tmo_ms + (1000ULL / TIMER_HZ) - 1ULL) / (1000ULL / TIMER_HZ);
+                sched_wait_i2c_hid_timeout(&hid_irq_pending, dl_tick, true);
+                now_ms = timer_get_ticks() * (1000ULL / TIMER_HZ);
+                if (__atomic_load_n(&hid_irq_pending, __ATOMIC_ACQUIRE) == 0U && now_ms >= tmo_ms) {
+                    touchpad_handle_timeout(now_ms);
+                }
+            } else {
+                sched_wait_i2c_hid(&hid_irq_pending);
+            }
         }
 
         /* Service the asserted interrupt (GSI is currently masked by top-half) */

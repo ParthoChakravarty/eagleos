@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-EagleOS v0.21.1 Rootless USB Image Builder
+EagleOS v0.22.0 Rootless USB Image Builder
   --boot-usb <mkfs.ext2> <esp_dir> <diskfs_dir> <out.img>
       Builds an 80 MiB GPT UEFI bootable single-stick USB image:
         Partition 1 (40 MiB, GPT EFI System Partition): FAT32 (EAGLE_ESP) from <esp_dir>
@@ -263,7 +263,7 @@ def build_gpt_boot_usb(mkfs_ext2: str, esp_dir: str, diskfs_dir: str, out_img: s
             shutil.copytree(diskfs_dir, seed, dirs_exist_ok=True)
         with open(os.path.join(seed, "welcome_ext2.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "Hello from EagleOS v0.21.1 single-stick persistent USB storage!\n"
+                "Hello from EagleOS v0.22.0 single-stick persistent USB storage!\n"
                 "Partition 2 (GPT ext2) auto-mounts at /mnt and survives reboots.\n"
             )
 
@@ -353,7 +353,7 @@ def build_fat32_test_stick(out_img: str):
         os.makedirs(os.path.join(tmp, "docs"), exist_ok=True)
         with open(os.path.join(tmp, "welcome_fat32.txt"), "w", encoding="utf-8") as f:
             f.write(
-                "Hello from EagleOS v0.21.1 read/write FAT32 driver!\n"
+                "Hello from EagleOS v0.22.0 read/write FAT32 driver!\n"
                 "Both 8.3 short names and VFAT Long File Names work here.\n"
             )
         with open(os.path.join(tmp, "Long Filename Example.txt"), "w", encoding="utf-8") as f:
@@ -384,10 +384,69 @@ def build_fat32_test_stick(out_img: str):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+def build_nvme_test_disk(out_img: str):
+    """Build a 40 MiB GPT PCIe NVMe test disk with a FAT32 partition labeled EAGLE_NVME."""
+    total_sectors = 40 * 1024 * 1024 // SECTOR
+    p1_start = 2048
+    p1_end = total_sectors - 34
+    p1_sectors = p1_end - p1_start + 1
+
+    tmp = tempfile.mkdtemp(prefix="eagleos_nvme_")
+    try:
+        with open(os.path.join(tmp, "welcome_nvme.txt"), "w", encoding="utf-8") as f:
+            f.write("Hello from PCIe NVMe storage on EagleOS v0.22.0!\n"
+                    "This GPT + FAT32 test volume (/dev/nvme0n1p1, EAGLE_NVME) supports full read/write.\n")
+        os.makedirs(os.path.join(tmp, "Benchmarks"), exist_ok=True)
+        with open(os.path.join(tmp, "Benchmarks", "nvme_info.txt"), "w", encoding="utf-8") as f:
+            f.write("PCIe NVMe 1.4 Admin + I/O SQ/CQ driver verified.\n")
+        fat_img = build_fat32_partition(p1_sectors, "EAGLE_NVME", tmp)
+    finally:
+        shutil.rmtree(tmp)
+
+    img = bytearray(total_sectors * SECTOR)
+    mbr_part = struct.pack("<BBBBBBBBII", 0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF,
+                           1, total_sectors - 1)
+    img[446:462] = mbr_part
+    img[510:512] = b"\x55\xAA"
+
+    entries = bytearray(128 * 128)
+    type_guid = guid_le("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
+    uniq_guid = guid_le("E461E050-0220-4E56-4D45-000000000001")
+    pname = "EAGLE_NVME".encode("utf-16le")[:72].ljust(72, b"\x00")
+    entries[0:128] = type_guid + uniq_guid + struct.pack("<QQQ", p1_start, p1_end, 0) + pname
+    ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
+    disk_guid = guid_le("E461E050-0220-4E56-4D45-4449534B0000")
+
+    def make_gpt_hdr(my_lba: int, alt_lba: int, ent_lba: int) -> bytearray:
+        h = bytearray(92)
+        struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0,
+                         b"EFI PART", 0x00010000, 92, 0, 0,
+                         my_lba, alt_lba, 34, total_sectors - 34,
+                         disk_guid, ent_lba, 128, 128, ent_crc)
+        hcrc = zlib.crc32(h) & 0xFFFFFFFF
+        struct.pack_into("<I", h, 16, hcrc)
+        return h
+
+    img[1 * SECTOR:1 * SECTOR + 92] = make_gpt_hdr(1, total_sectors - 1, 2)
+    img[2 * SECTOR:2 * SECTOR + len(entries)] = entries
+    img[p1_start * SECTOR:p1_start * SECTOR + len(fat_img)] = fat_img
+    img[(total_sectors - 33) * SECTOR:(total_sectors - 33) * SECTOR + len(entries)] = entries
+    img[(total_sectors - 1) * SECTOR:(total_sectors - 1) * SECTOR + 92] = make_gpt_hdr(
+        total_sectors - 1, 1, total_sectors - 33
+    )
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_img)), exist_ok=True)
+    with open(out_img, "wb") as f:
+        f.write(img)
+    print(f"[ok] Created 40 MiB GPT NVMe test disk (EAGLE_NVME): {out_img}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--boot-usb", nargs=4, metavar=("MKFS_EXT2", "ESP_DIR", "DISKFS_DIR", "OUT_IMG"))
     ap.add_argument("--fat32-stick", metavar="OUT_IMG")
+    ap.add_argument("--nvme-test", metavar="OUT_IMG")
     args = ap.parse_args()
 
     if args.boot_usb:
@@ -395,6 +454,8 @@ def main() -> int:
         return 0
     if args.fat32_stick:
         build_fat32_test_stick(args.fat32_stick)
+    if args.nvme_test:
+        build_nvme_test_disk(args.nvme_test)
         return 0
     ap.print_help()
     return 1

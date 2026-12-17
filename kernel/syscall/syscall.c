@@ -202,6 +202,7 @@ static int64_t sys_stat(uint64_t user_path, uint64_t user_out)
     est.st_type = (uint32_t)vst.st_type;
     est.st_size = vst.st_size;
     est.st_nlink = vst.st_nlink;
+    est.st_mtime_sec = vst.st_mtime;
 
     rc = copy_to_user(user_out, &est, sizeof(est));
     return (rc < 0) ? rc : 0;
@@ -499,6 +500,7 @@ static int64_t sys_fstat(int fd, uint64_t user_out)
     est.st_type = (uint32_t)vst.st_type;
     est.st_size = vst.st_size;
     est.st_nlink = vst.st_nlink;
+    est.st_mtime_sec = vst.st_mtime;
 
     rc = copy_to_user(user_out, &est, sizeof(est));
     return (rc < 0) ? rc : 0;
@@ -589,8 +591,8 @@ static int64_t sys_uname(uint64_t user_out)
     memset(&u, 0, sizeof(u));
     strlcpy(u.sysname, "EagleOS", sizeof(u.sysname));
     strlcpy(u.nodename, "eagleos", sizeof(u.nodename));
-    strlcpy(u.release, "0.21.1", sizeof(u.release));
-    strlcpy(u.version, "EagleOS v0.21.1 x86_64", sizeof(u.version));
+    strlcpy(u.release, "0.22.0", sizeof(u.release));
+    strlcpy(u.version, "EagleOS v0.22.0 x86_64", sizeof(u.version));
     strlcpy(u.machine, "x86_64", sizeof(u.machine));
 
     struct vfs_fd_table *kfds = vfs_kernel_fd_table();
@@ -653,6 +655,7 @@ static int64_t sys_fstatat(int dirfd, uint64_t user_path, uint64_t user_out, uin
     est.st_type = (uint32_t)vst.st_type;
     est.st_size = vst.st_size;
     est.st_nlink = vst.st_nlink;
+    est.st_mtime_sec = vst.st_mtime;
 
     rc = copy_to_user(user_out, &est, sizeof(est));
     return (rc < 0) ? rc : 0;

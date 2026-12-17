@@ -511,11 +511,14 @@ int main(int argc, char **argv)
             } else if (w.input.mx >= w.surf.width - 22) {
                 zone = 200;
             }
+            bool over_ed = (w.input.mx >= 8 + GUTTER_W + 2 && w.input.mx < w.surf.width - 22 &&
+                            w.input.my >= 42 && w.input.my < w.surf.height - 30);
+            (void)ui_win_set_cursor(&w, over_ed ? WM_CURSOR_IBEAM : WM_CURSOR_ARROW);
             bool wheel_moves = false;
             if (w.input.wheel_dz != 0) {
                 int max_s = (app->sb.content_h > app->sb.view_h)
                                 ? (app->sb.content_h - app->sb.view_h) : 0;
-                int next_s = app->sb.scroll_y - (int)w.input.wheel_dz * 24;
+                int next_s = app->sb.scroll_y - (int)w.input.wheel_dz * 16;
                 if (next_s < 0) { next_s = 0; }
                 if (next_s > max_s) { next_s = max_s; }
                 wheel_moves = (next_s != app->sb.scroll_y);

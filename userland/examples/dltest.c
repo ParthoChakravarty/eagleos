@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.1 Dynamic Loader Verification (/mnt/bin/dltest)
+ * EagleOS v0.22.0 Dynamic Loader Verification (/mnt/bin/dltest)
  * Tests dlopen(RTLD_NOW), dlsym(), dlerror(), dladdr(), and dlclose() on
  * demand-paged VMAs via mlibc's ld.so (__dlapi_*).
  */
@@ -18,7 +18,7 @@ int main(int argc, char **argv)
                            ? argv[1]
                            : "/mnt/lib/libdlplug.so";
 
-    printf("=== EagleOS v0.21.1 dlopen/dlsym/dladdr Verification ===\n");
+    printf("=== EagleOS v0.22.0 dlopen/dlsym/dladdr Verification ===\n");
     printf("Opening plugin: %s\n", path);
 
     void *handle = dlopen(path, RTLD_NOW);
@@ -73,6 +73,6 @@ int main(int argc, char **argv)
     }
 
     printf("  [PASS] dlclose() succeeded cleanly.\n");
-    printf("All v0.21.1 dlopen/dlsym tests PASSED!\n");
+    printf("All v0.22.0 dlopen/dlsym tests PASSED!\n");
     return 0;
 }

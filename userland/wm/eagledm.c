@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.1 macOS-Style Compositor (/bin/eagledm)
+ * EagleOS v0.22.0 macOS-Style Compositor (/bin/eagledm)
  * Features:
  *   - Multi-rect dirty compositing + pre-rendered mesh-gradient wallpaper
  *   - 8-way live window resizing (all 4 edges + all 4 corners) with dedicated resize cursors
@@ -60,7 +60,8 @@ enum cursor_kind {
     CURSOR_RESIZE_H,
     CURSOR_RESIZE_V,
     CURSOR_RESIZE_NWSE,
-    CURSOR_RESIZE_NESW
+    CURSOR_RESIZE_NESW,
+    CURSOR_IBEAM
 };
 
 /* 16x16 cursor sprites (0 = transparent, 1 = white fill, 2 = dark border) */
@@ -163,6 +164,25 @@ static const uint8_t spr_resize_nesw[16][16] = {
     {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
 };
 
+static const uint8_t spr_ibeam[16][16] = {
+    {0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0},
+    {0,0,0,0,2,1,1,1,1,1,1,2,0,0,0,0},
+    {0,0,0,0,2,2,2,1,1,2,2,2,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,0,0,2,1,1,2,0,0,0,0,0,0},
+    {0,0,0,0,2,2,2,1,1,2,2,2,0,0,0,0},
+    {0,0,0,0,2,1,1,1,1,1,1,2,0,0,0,0},
+    {0,0,0,0,2,2,2,2,2,2,2,2,0,0,0,0},
+};
+
 struct comp_window {
     bool active;
     bool minimized;
@@ -183,6 +203,7 @@ struct comp_window {
     char title[64];
     char menu_items[MAX_MENU_ITEMS][20];
     int menu_count;
+    enum cursor_kind client_cursor;
 
     uint8_t rx_buf[sizeof(struct eagle_wm_msg)];
     size_t rx_have;
@@ -256,6 +277,11 @@ struct compositor {
     int last_dock_hover;
 
     time_t last_sec;
+    time_t last_power_poll;
+    bool   pwr_ac_online;
+    bool   pwr_bat_found;
+    int    pwr_bat_pct;
+    char   pwr_label[24];
     bool running;
 };
 
@@ -266,6 +292,8 @@ static inline bool rects_intersect(int ax0, int ay0, int ax1, int ay1,
 {
     return (ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0);
 }
+
+static enum cursor_kind compute_hover_cursor(int mx, int my);
 
 static void cursor_hotspot(enum cursor_kind ck, int *hx, int *hy)
 {
@@ -720,9 +748,18 @@ static void toggle_maximize_window(int slot)
     mark_dock_dirty();
 }
 
+#define DM_DRAG_THRESHOLD_PX 8
+static int g_drag_pending_slot = -1;
+static int g_drag_start_mx = 0;
+static int g_drag_start_my = 0;
+static int g_tl_pressed_slot = -1;
+static int g_tl_pressed_btn = 0; /* 1=close, 2=minimize, 3=maximize */
+
 static void destroy_window_slot(int slot)
 {
     if (slot < 0 || slot >= MAX_WINDOWS || !g_dm.wins[slot].active) { return; }
+    if (g_drag_pending_slot == slot) { g_drag_pending_slot = -1; }
+    if (g_tl_pressed_slot == slot)   { g_tl_pressed_slot = -1; g_tl_pressed_btn = 0; }
     int old_focus = focused_window_slot();
     struct comp_window *w = &g_dm.wins[slot];
     mark_window_dirty(w);
@@ -913,6 +950,23 @@ static void handle_client_msg(int slot, const struct eagle_wm_msg *msg)
                 mark_dock_dirty();
             }
             break;
+        case WM_MSG_SET_CURSOR: {
+            enum cursor_kind next_c = (msg->a == (int32_t)WM_CURSOR_IBEAM)
+                                          ? CURSOR_IBEAM : CURSOR_ARROW;
+            if (w->client_cursor != next_c) {
+                enum cursor_kind old_c = g_dm.cursor;
+                w->client_cursor = next_c;
+                g_dm.cursor = compute_hover_cursor(g_dm.mx, g_dm.my);
+                if (g_dm.cursor != old_c) {
+                    int ohx, ohy, nhx, nhy;
+                    cursor_hotspot(old_c, &ohx, &ohy);
+                    cursor_hotspot(g_dm.cursor, &nhx, &nhy);
+                    mark_dirty(g_dm.mx - ohx, g_dm.my - ohy, 16, 16);
+                    mark_dirty(g_dm.mx - nhx, g_dm.my - nhy, 16, 16);
+                }
+            }
+            break;
+        }
         case WM_MSG_DESTROY:
             destroy_window_slot(slot);
             break;
@@ -1196,6 +1250,38 @@ static void blit_window(int slot, bool is_focused)
                             0xFFFFFFU, is_focused ? 44U : 22U);
 }
 
+static void refresh_power_telemetry(void)
+{
+    g_dm.pwr_ac_online = true;
+    g_dm.pwr_bat_found = false;
+    g_dm.pwr_bat_pct   = -1;
+
+    FILE *fp = fopen("/proc/power", "r");
+    if (fp != NULL) {
+        char line[96];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strncmp(line, "ac_online:", 10) == 0) {
+                g_dm.pwr_ac_online = (atoi(line + 10) != 0);
+            } else if (strncmp(line, "battery_found:", 14) == 0) {
+                g_dm.pwr_bat_found = (atoi(line + 14) != 0);
+            } else if (strncmp(line, "battery_pct:", 12) == 0) {
+                g_dm.pwr_bat_pct = atoi(line + 12);
+            }
+        }
+        fclose(fp);
+    }
+
+    if (g_dm.pwr_bat_pct >= 0) {
+        snprintf(g_dm.pwr_label, sizeof(g_dm.pwr_label), "%s %d%%",
+                 g_dm.pwr_ac_online ? "CHG" : "BAT", g_dm.pwr_bat_pct);
+    } else if (g_dm.pwr_bat_found) {
+        snprintf(g_dm.pwr_label, sizeof(g_dm.pwr_label), "%s",
+                 g_dm.pwr_ac_online ? "AC/BAT" : "BAT ?");
+    } else {
+        snprintf(g_dm.pwr_label, sizeof(g_dm.pwr_label), "AC");
+    }
+}
+
 static void draw_topbar(void)
 {
     int fb_w = (int)g_dm.fb_info.width;
@@ -1236,7 +1322,27 @@ static void draw_topbar(void)
                  (int)(day_sec / 3600), (int)((day_sec % 3600) / 60), (int)(day_sec % 60));
     }
     int cw = ui_text_width(g_dm.ui_font, clk);
-    ui_draw_text(s, g_dm.ui_font, fb_w - cw - 12, ty, clk, UI_COL_TEXT);
+    int clk_x = fb_w - cw - 12;
+    ui_draw_text(s, g_dm.ui_font, clk_x, ty, clk, UI_COL_TEXT);
+
+    /* Power / Battery pill badge left of the UTC clock */
+    const char *plbl = g_dm.pwr_label[0] ? g_dm.pwr_label : "AC";
+    int pw = ui_text_width(g_dm.ui_font, plbl);
+    int pill_w = 24 + pw + 10;
+    int pill_x = clk_x - pill_w - 14;
+    int pill_y = 4;
+    int pill_h = TOPBAR_H - 8;
+    ui_fill_rounded_rect_alpha(s, pill_x, pill_y, pill_w, pill_h, 5, 0xFFFFFFU, 20U);
+    int bx = pill_x + 6, by = pill_y + (pill_h - 10) / 2;
+    ui_draw_outline(s, bx, by, 14, 10, UI_COL_TEXT_DIM);
+    ui_fill_rect(s, bx + 14, by + 3, 2, 4, UI_COL_TEXT_DIM);
+    uint32_t bcol = (g_dm.pwr_bat_pct >= 0 && g_dm.pwr_bat_pct <= 20 && !g_dm.pwr_ac_online)
+                        ? 0xEF4444U : (g_dm.pwr_ac_online ? 0x34D399U : 0x60A5FAU);
+    int fill_w = (g_dm.pwr_bat_pct >= 0) ? (10 * g_dm.pwr_bat_pct) / 100 : 10;
+    if (fill_w < 2) { fill_w = 2; }
+    if (fill_w > 10) { fill_w = 10; }
+    ui_fill_rect(s, bx + 2, by + 2, fill_w, 6, bcol);
+    ui_draw_text(s, g_dm.ui_font, bx + 20, ty, plbl, UI_COL_TEXT);
 }
 
 static void draw_sys_menu_dropdown(void)
@@ -1444,6 +1550,7 @@ static void draw_cursor(void)
     else if (g_dm.cursor == CURSOR_RESIZE_V)    { spr = spr_resize_v; }
     else if (g_dm.cursor == CURSOR_RESIZE_NWSE) { spr = spr_resize_nwse; }
     else if (g_dm.cursor == CURSOR_RESIZE_NESW) { spr = spr_resize_nesw; }
+    else if (g_dm.cursor == CURSOR_IBEAM)       { spr = spr_ibeam; }
 
     struct ui_surface *s = &g_dm.back_surf;
     for (int r = 0; r < 16; r++) {
@@ -1622,7 +1729,12 @@ static enum cursor_kind compute_hover_cursor(int mx, int my)
         if (mx >= w->x - 2 && mx <= w->x + total_w + 3 &&
             my >= w->y - 2 && my <= w->y + total_h + 3) {
             int edge = hit_test_resize_edge(w, mx, my);
-            return edge_to_cursor(edge);
+            if (edge != 0) { return edge_to_cursor(edge); }
+            if (mx >= w->x + 1 && mx < w->x + 1 + w->cw &&
+                my >= w->y + TITLEBAR_H && my < w->y + TITLEBAR_H + w->ch) {
+                return w->client_cursor;
+            }
+            return CURSOR_ARROW;
         }
     }
     return CURSOR_ARROW;
@@ -1684,10 +1796,16 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
 
     bool left_down = (g_dm.buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U;
     bool left_press = left_down && ((prev_btn & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
+    bool left_release = !left_down && ((prev_btn & EAGLEOS_MOUSE_BTN_LEFT) != 0U);
+    int rel_tl_slot = left_release ? g_tl_pressed_slot : -1;
+    int rel_tl_btn  = left_release ? g_tl_pressed_btn  : 0;
 
     if (!left_down) {
         g_dm.drag_slot = -1;
         g_dm.resize_slot = -1;
+        g_drag_pending_slot = -1;
+        g_tl_pressed_slot = -1;
+        g_tl_pressed_btn = 0;
     }
 
     /* Update cursor shape & mark old/new 16x16 cursor boxes dirty */
@@ -1697,6 +1815,54 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
     cursor_hotspot(g_dm.cursor, &nhx, &nhy);
     mark_dirty(old_mx - ohx, old_my - ohy, 16, 16);
     mark_dirty(g_dm.mx - nhx, g_dm.my - nhy, 16, 16);
+
+    /* Click-on-release for titlebar traffic-light buttons */
+    if (rel_tl_slot >= 0 && rel_tl_slot < MAX_WINDOWS) {
+        struct comp_window *tw = &g_dm.wins[rel_tl_slot];
+        if (tw->active && !tw->minimized &&
+            g_dm.my >= tw->y + 4 && g_dm.my <= tw->y + TITLEBAR_H - 2) {
+            if (rel_tl_btn == 1 && g_dm.mx >= tw->x + 8 && g_dm.mx <= tw->x + 27) {
+                struct eagle_wm_msg cr;
+                memset(&cr, 0, sizeof(cr));
+                cr.magic = EAGLE_WM_MAGIC;
+                cr.type = WM_MSG_CLOSE_REQ;
+                cr.win_id = tw->id;
+                (void)send_msg_to_client(tw->client_fd, &cr);
+            } else if (rel_tl_btn == 2 && g_dm.mx >= tw->x + 28 && g_dm.mx <= tw->x + 47) {
+                int old_focus = focused_window_slot();
+                mark_window_dirty(tw);
+                tw->minimized = true;
+                notify_focus_change(old_focus, focused_window_slot());
+                sync_dock_visibility();
+                mark_dock_dirty();
+            } else if (rel_tl_btn == 3 && g_dm.mx >= tw->x + 48 && g_dm.mx <= tw->x + 68) {
+                toggle_maximize_window(rel_tl_slot);
+            }
+        }
+        return;
+    }
+
+    /* Suppress drags & client events while holding on a traffic-light button */
+    if (left_down && g_tl_pressed_slot >= 0) {
+        return;
+    }
+
+    /* 8 px titlebar drag threshold before promoting pending drag to active drag */
+    if (left_down && g_drag_pending_slot >= 0 && g_dm.drag_slot < 0) {
+        int pdx = g_dm.mx - g_drag_start_mx;
+        int pdy = g_dm.my - g_drag_start_my;
+        if (pdx * pdx + pdy * pdy >= DM_DRAG_THRESHOLD_PX * DM_DRAG_THRESHOLD_PX) {
+            int ps = g_drag_pending_slot;
+            g_drag_pending_slot = -1;
+            if (ps >= 0 && ps < MAX_WINDOWS && g_dm.wins[ps].active && !g_dm.wins[ps].minimized) {
+                g_dm.drag_slot = ps;
+                g_dm.drag_ox = g_drag_start_mx - g_dm.wins[ps].x;
+                g_dm.drag_oy = g_drag_start_my - g_dm.wins[ps].y;
+            }
+        } else {
+            return;
+        }
+    }
 
     /* Active 8-way resize drag */
     if (g_dm.resize_slot >= 0) {
@@ -1793,36 +1959,22 @@ static void handle_mouse_event(const struct eagleos_mouse_event *ev)
                     return;
                 }
 
-                /* 2. Titlebar controls & window drag */
+                /* 2. Titlebar controls (arm on press, fire on release) & 8 px pending drag */
                 if (g_dm.my < w->y + TITLEBAR_H) {
-                    if (g_dm.mx >= w->x + 10 && g_dm.mx <= w->x + 26 &&
-                        g_dm.my >= w->y + 7 && g_dm.my <= w->y + 23) {
-                        struct eagle_wm_msg cr;
-                        memset(&cr, 0, sizeof(cr));
-                        cr.magic = EAGLE_WM_MAGIC;
-                        cr.type = WM_MSG_CLOSE_REQ;
-                        cr.win_id = w->id;
-                        (void)send_msg_to_client(w->client_fd, &cr);
-                        return;
+                    if (g_dm.my >= w->y + 4 && g_dm.my <= w->y + TITLEBAR_H - 2) {
+                        if (g_dm.mx >= w->x + 8 && g_dm.mx <= w->x + 27) {
+                            g_tl_pressed_slot = s; g_tl_pressed_btn = 1; return;
+                        }
+                        if (g_dm.mx >= w->x + 28 && g_dm.mx <= w->x + 47) {
+                            g_tl_pressed_slot = s; g_tl_pressed_btn = 2; return;
+                        }
+                        if (g_dm.mx >= w->x + 48 && g_dm.mx <= w->x + 68) {
+                            g_tl_pressed_slot = s; g_tl_pressed_btn = 3; return;
+                        }
                     }
-                    if (g_dm.mx >= w->x + 30 && g_dm.mx <= w->x + 46 &&
-                        g_dm.my >= w->y + 7 && g_dm.my <= w->y + 23) {
-                        int old_focus = focused_window_slot();
-                        mark_window_dirty(w);
-                        w->minimized = true;
-                        notify_focus_change(old_focus, focused_window_slot());
-                        sync_dock_visibility();
-                        mark_dock_dirty();
-                        return;
-                    }
-                    if (g_dm.mx >= w->x + 50 && g_dm.mx <= w->x + 66 &&
-                        g_dm.my >= w->y + 7 && g_dm.my <= w->y + 23) {
-                        toggle_maximize_window(s);
-                        return;
-                    }
-                    g_dm.drag_slot = s;
-                    g_dm.drag_ox = g_dm.mx - w->x;
-                    g_dm.drag_oy = g_dm.my - w->y;
+                    g_drag_pending_slot = s;
+                    g_drag_start_mx = g_dm.mx;
+                    g_drag_start_my = g_dm.my;
                     return;
                 }
                 break;
@@ -2001,6 +2153,7 @@ int main(int argc, char **argv)
     g_dm.mx = (int)g_dm.fb_info.width / 2;
     g_dm.my = (int)g_dm.fb_info.height / 2;
     g_dm.running = true;
+    refresh_power_telemetry();
     load_desktop_config();
     scan_dock_apps();
     prerender_wallpaper();
@@ -2017,7 +2170,11 @@ int main(int argc, char **argv)
         struct timespec now_ts;
         if (clock_gettime(CLOCK_REALTIME, &now_ts) == 0 && now_ts.tv_sec != g_dm.last_sec) {
             g_dm.last_sec = now_ts.tv_sec;
-            mark_dirty((int)g_dm.fb_info.width - 140, 0, 140, TOPBAR_H);
+            if (g_dm.last_power_poll == 0 || (now_ts.tv_sec - g_dm.last_power_poll) >= 5) {
+                g_dm.last_power_poll = now_ts.tv_sec;
+                refresh_power_telemetry();
+            }
+            mark_dirty((int)g_dm.fb_info.width - 260, 0, 260, TOPBAR_H);
         }
 
         if (g_dm.dirty_count > 0) {
@@ -2108,18 +2265,23 @@ int main(int argc, char **argv)
                     flush_client_tx(tag);
                 }
                 if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) { continue; }
-                ssize_t n = read(w->client_fd, w->rx_buf + w->rx_have,
-                                 sizeof(struct eagle_wm_msg) - w->rx_have);
-                if (n > 0) {
-                    w->rx_have += (size_t)n;
-                    if (w->rx_have == sizeof(struct eagle_wm_msg)) {
-                        struct eagle_wm_msg msg;
-                        memcpy(&msg, w->rx_buf, sizeof(msg));
-                        w->rx_have = 0U;
-                        handle_client_msg(tag, &msg);
+                for (int rx_burst = 0; rx_burst < 32 && w->active && w->client_fd >= 0; rx_burst++) {
+                    ssize_t n = read(w->client_fd, w->rx_buf + w->rx_have,
+                                     sizeof(struct eagle_wm_msg) - w->rx_have);
+                    if (n > 0) {
+                        w->rx_have += (size_t)n;
+                        if (w->rx_have == sizeof(struct eagle_wm_msg)) {
+                            struct eagle_wm_msg msg;
+                            memcpy(&msg, w->rx_buf, sizeof(msg));
+                            w->rx_have = 0U;
+                            handle_client_msg(tag, &msg);
+                        }
+                    } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        destroy_window_slot(tag);
+                        break;
+                    } else {
+                        break;
                     }
-                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    destroy_window_slot(tag);
                 }
             }
         }

@@ -15,6 +15,10 @@ struct hid_bitfield {
     bool is_signed;
     int32_t logical_min;
     int32_t logical_max;
+    int32_t physical_min;
+    int32_t physical_max;
+    int8_t  unit_exp;
+    uint32_t unit;
 };
 
 struct hid_contact_layout {
@@ -91,8 +95,24 @@ typedef void (*tp_emit_fn_t)(int16_t dx, int16_t dy, int8_t dz, uint8_t buttons)
 
 void touchpad_init(const struct hid_touchpad_layout *layout, tp_emit_fn_t emit_cb);
 void touchpad_process_report(const uint8_t *report, size_t len, uint64_t now_ms);
+uint64_t touchpad_next_timeout_ms(void);
+void touchpad_handle_timeout(uint64_t now_ms);
 void touchpad_get_config(struct eagleos_touchpad_cfg *out);
 void touchpad_set_config(const struct eagleos_touchpad_cfg *cfg);
+
+struct touchpad_diag {
+    uint32_t frames_rx;
+    uint32_t taps_fired;
+    uint32_t taps_rejected_move;
+    uint32_t taps_rejected_time;
+    uint32_t drags_started;
+    uint32_t last_dur_ms;
+    int32_t  last_max_dmm;
+    uint8_t  last_outcome;
+    int32_t  phys_w_dmm;
+    int32_t  phys_h_dmm;
+};
+void touchpad_get_diag(struct touchpad_diag *out);
 
 bool i2c_hid_init(bool verbose);
 bool i2c_hid_start_thread(void);

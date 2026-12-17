@@ -2009,22 +2009,31 @@ void sched_wait_console(void)
     sched_wait_console_timeout(0ULL, false);
 }
 
-void sched_wait_i2c_hid(void)
+void sched_wait_i2c_hid_timeout(const volatile uint32_t *pending_flag, uint64_t deadline_tick, bool has_deadline)
 {
     if (!sched_ready) { __asm__ volatile ("sti\n\thlt" ::: "memory"); return; }
-    uint32_t seq_before = __atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = spinlock_irq_save(&sched_lock);
     uint32_t kick = 0U;
-    if (__atomic_load_n(&i2c_hid_wake_seq, __ATOMIC_ACQUIRE) == seq_before &&
-        !sched_has_pending_fatal_signal()) {
+    bool still_idle = (pending_flag == NULL) ||
+                      (__atomic_load_n(pending_flag, __ATOMIC_ACQUIRE) == 0U);
+    if (still_idle &&
+        !sched_has_pending_fatal_signal() &&
+        (!has_deadline || timer_get_ticks() < deadline_tick)) {
         struct kthread *cur = cur_thread();
         cur->waiting_i2c_hid = true;
+        cur->wake_tick = has_deadline ? deadline_tick : 0ULL;
         cur->state = KTHREAD_BLOCKED;
         kick = schedule_locked();
         cur->waiting_i2c_hid = false;
+        cur->wake_tick = 0ULL;
     }
     spinlock_irq_restore(&sched_lock, flags);
     sched_kick_cpus(kick);
+}
+
+void sched_wait_i2c_hid(const volatile uint32_t *pending_flag)
+{
+    sched_wait_i2c_hid_timeout(pending_flag, 0ULL, false);
 }
 
 void sched_wake_i2c_hid(void)
@@ -2036,6 +2045,7 @@ void sched_wake_i2c_hid(void)
     for (size_t i = 0; i < SCHED_MAX_THREADS; i++) {
         if (threads[i].state == KTHREAD_BLOCKED && threads[i].waiting_i2c_hid) {
             threads[i].waiting_i2c_hid = false;
+            threads[i].wake_tick = 0ULL;
             kick |= make_ready_locked(i);
         }
     }
@@ -2094,6 +2104,14 @@ void sched_on_tick(void)
                        threads[i].wake_tick != 0ULL &&
                        now >= threads[i].wake_tick) {
                 threads[i].waiting_console = false;
+                threads[i].wake_tick = 0ULL;
+                kick |= make_ready_locked(i);
+                woke_any = true;
+            } else if (threads[i].state == KTHREAD_BLOCKED &&
+                       threads[i].waiting_i2c_hid &&
+                       threads[i].wake_tick != 0ULL &&
+                       now >= threads[i].wake_tick) {
+                threads[i].waiting_i2c_hid = false;
                 threads[i].wake_tick = 0ULL;
                 kick |= make_ready_locked(i);
                 woke_any = true;

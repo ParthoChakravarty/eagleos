@@ -1,5 +1,6 @@
 #include <eagleos/shell.h>
 #include <eagleos/acpi.h>
+#include <eagleos/nvme.h>
 #include <eagleos/blkdev.h>
 #include <eagleos/framebuffer.h>
 #include <eagleos/net.h>
@@ -34,7 +35,7 @@
 #include <stddef.h>
 
 #define INPUT_CAPACITY 192
-#define VERSION_STRING "0.21.1"
+#define VERSION_STRING "0.22.0"
 
 static void out_write_n(const char *s, size_t len)
 {
@@ -857,6 +858,21 @@ static void diag_i2c(void)
         out_write("  irqs_rx="); write_u64(st.irqs_rx);
         out_write("  xfer_errors="); write_u64(st.xfer_errors);
         out_putc('\n');
+        struct touchpad_diag td;
+        touchpad_get_diag(&td);
+        static const char *const out_names[] = { "none", "click", "rclick", "move", "timeout", "drag", "scroll" };
+        const char *oname = (td.last_outcome < 7U) ? out_names[td.last_outcome] : "?";
+        out_write("  tp_fsm: phys="); write_u64((uint64_t)td.phys_w_dmm);
+        out_putc('x'); write_u64((uint64_t)td.phys_h_dmm);
+        out_write("dmm  frames="); write_u64(td.frames_rx);
+        out_write("  taps="); write_u64(td.taps_fired);
+        out_write("  rej(move="); write_u64(td.taps_rejected_move);
+        out_write(",time="); write_u64(td.taps_rejected_time);
+        out_write(")  drags="); write_u64(td.drags_started);
+        out_write("\n  last_touch: outcome="); out_write(oname);
+        out_write("  dur="); write_u64(td.last_dur_ms);
+        out_write("ms  max_disp="); write_u64((uint64_t)(td.last_max_dmm < 0 ? 0 : td.last_max_dmm));
+        out_write("dmm\n");
         for (uint8_t r = 0U; r < st.ring_count && r < 4U; r++) {
             out_write("  pkt["); write_u64(r); out_write("]:");
             size_t show = (st.ring_lens[r] < 14U) ? st.ring_lens[r] : 14U;
@@ -1074,6 +1090,78 @@ static void diag_audio(void)
     out_write(" B\n");
 }
 
+static void diag_power(void)
+{
+    struct acpi_power_info pi;
+    acpi_get_power_info(&pi);
+    out_write("ACPI Power Telemetry:\n");
+    out_write("  PM Profile:     "); out_write(acpi_pm_profile_name(pi.pm_profile));
+    out_write(" ("); write_u64(pi.pm_profile); out_write(")\n");
+    out_write("  AC Online:      "); out_write(pi.ac_online ? "yes\n" : "no\n");
+    out_write("  Battery AML:    "); out_write(pi.battery_present ? "detected (PNP0C0A)\n" : "none (AC-only)\n");
+    out_write("  Battery Charge: ");
+    if (pi.battery_pct < 0) {
+        out_write(pi.battery_present ? "unknown (AML unavailable)\n" : "N/A\n");
+    } else {
+        write_u64((uint64_t)pi.battery_pct); out_write("% (");
+        if (pi.battery_critical) { out_write("critical"); }
+        else if (pi.battery_charging) { out_write("charging"); }
+        else if (pi.battery_discharging) { out_write("discharging"); }
+        else { out_write(pi.ac_online ? "full" : "discharging"); }
+        out_putc(')');
+        if (pi.battery_full_mwh > 0U) {
+            out_write("  "); write_u64(pi.battery_rem_mwh);
+            out_putc('/'); write_u64(pi.battery_full_mwh);
+            out_write(" mWh  "); write_u64(pi.battery_rate_mw);
+            out_write(" mW  "); write_u64(pi.battery_voltage_mv);
+            out_write(" mV");
+        }
+        out_putc('\n');
+    }
+    out_write("  EC / Lid / S5:  EC="); out_write(pi.ec_present ? "yes" : "no");
+    if (pi.ec_cmd_port != 0U) {
+        static const char hx[] = "0123456789abcdef";
+        uint16_t ports[2] = { pi.ec_data_port, pi.ec_cmd_port };
+        out_putc('(');
+        for (size_t k = 0U; k < 2U; k++) {
+            if (k == 1U) { out_putc('/'); }
+            out_write("0x");
+            if (ports[k] > 0xFFU) {
+                out_putc(hx[(ports[k] >> 12) & 0xFU]);
+                out_putc(hx[(ports[k] >> 8) & 0xFU]);
+            }
+            out_putc(hx[(ports[k] >> 4) & 0xFU]);
+            out_putc(hx[ports[k] & 0xFU]);
+        }
+        out_putc(')');
+    }
+    out_write("  Lid="); out_write(pi.lid_present ? (pi.lid_open ? "open" : "closed") : "no");
+    out_write("  S5="); out_write(pi.s5_poweroff ? "ready" : "fallback");
+    out_write("  uACPI="); out_write(pi.aml_ready ? "ready\n" : "off\n");
+}
+
+static void diag_nvme(void)
+{
+    size_t cnt = nvme_controller_count();
+    if (cnt == 0U) {
+        out_write("No PCIe NVMe controllers detected.\n");
+        return;
+    }
+    out_write("PCIe NVMe Controllers ("); write_u64(cnt); out_write("):\n");
+    for (size_t i = 0U; i < cnt; i++) {
+        struct nvme_ctrl_info ci;
+        if (!nvme_get_controller_info(i, &ci)) { continue; }
+        out_write("  nvme"); write_u64(i);
+        out_write(": PCI "); write_u64(ci.bus); out_write(":"); write_u64(ci.slot); out_write("."); write_u64(ci.func);
+        out_write("  v"); write_u64((ci.version >> 16) & 0xFFFFU);
+        out_write("."); write_u64((ci.version >> 8) & 0xFFU);
+        out_write("  qdepth="); write_u64(ci.io_qdepth);
+        out_write("  ns="); write_u64(ci.ns_count);
+        out_write("  model='"); out_write(ci.model[0] ? ci.model : "NVMe SSD");
+        out_write("'\n");
+    }
+}
+
 int64_t kernel_sysctl(uint32_t cmd)
 {
     switch (cmd) {
@@ -1095,6 +1183,8 @@ int64_t kernel_sysctl(uint32_t cmd)
         case SYSCTL_USBINFO:  diag_usb(); return 0;
         case SYSCTL_LSBLK:    diag_lsblk(); return 0;
         case SYSCTL_AUDIOINFO: diag_audio(); return 0;
+        case SYSCTL_POWERINFO: diag_power(); return 0;
+        case SYSCTL_NVMEINFO:  diag_nvme(); return 0;
         default:              return -EINVAL;
     }
 }

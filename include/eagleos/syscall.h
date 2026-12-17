@@ -107,6 +107,8 @@
 #define SYSCTL_USBINFO  16U
 #define SYSCTL_LSBLK    17U
 #define SYSCTL_AUDIOINFO 18U
+#define SYSCTL_POWERINFO 19U
+#define SYSCTL_NVMEINFO  20U
 
 /* Standard POSIX signals */
 #define SIGHUP   1
@@ -308,7 +310,7 @@ struct eagleos_stat {
     uint32_t st_type;
     uint64_t st_size;
     uint32_t st_nlink;
-    uint32_t reserved;
+    uint32_t st_mtime_sec;
 };
 
 struct eagleos_dirent {

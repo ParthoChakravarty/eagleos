@@ -14,6 +14,10 @@
 #define WM_MSG_SET_MENU    4U  /* win_id, text="Item1|Item2|Item3" (Global Menu bar) */
 #define WM_MSG_DESTROY     5U  /* win_id */
 #define WM_MSG_SET_CONFIG  6U  /* a=wallpaper_theme (0..3, -1 keep), b=dock_intellihide (0/1, -1 keep) */
+#define WM_MSG_SET_CURSOR  7U  /* win_id, a=WM_CURSOR_* (0=arrow, 1=ibeam) */
+
+#define WM_CURSOR_ARROW    0U
+#define WM_CURSOR_IBEAM    1U
 
 /* Compositor -> Client message types */
 #define WM_MSG_CREATED     101U /* win_id, a=w, b=h, flags=WM_FLAG_*, text=shm_path */

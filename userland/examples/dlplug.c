@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.1 Runtime Shared Plugin (/mnt/lib/libdlplug.so)
+ * EagleOS v0.22.0 Runtime Shared Plugin (/mnt/lib/libdlplug.so)
  * Loaded dynamically at runtime by /mnt/bin/dltest via dlopen() / dlsym().
  */
 #include <stdint.h>
@@ -24,5 +24,5 @@ int dlplug_ctor_count(void)
 
 const char *dlplug_version(void)
 {
-    return "EagleOS libdlplug.so v0.21.1";
+    return "EagleOS libdlplug.so v0.22.0";
 }

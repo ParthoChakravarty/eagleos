@@ -73,6 +73,9 @@ void translate_stat(const eagleos_stat &src, struct stat *dst) {
     dst->st_ino = src.st_ino;
     dst->st_nlink = src.st_nlink;
     dst->st_size = static_cast<off_t>(src.st_size);
+    dst->st_mtim.tv_sec = static_cast<time_t>(src.st_mtime_sec);
+    dst->st_atim.tv_sec = static_cast<time_t>(src.st_mtime_sec);
+    dst->st_ctim.tv_sec = static_cast<time_t>(src.st_mtime_sec);
     dst->st_blksize = 4096;
     dst->st_blocks = (dst->st_size + 511) / 512;
 

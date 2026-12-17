@@ -89,6 +89,7 @@ bool tarfs_unpack(
         }
 
         uint64_t file_size = parse_octal(hdr + 124, 12U);
+        uint32_t file_mtime = (uint32_t)parse_octal(hdr + 136, 12U);
         uint32_t mode = (uint32_t)parse_octal(hdr + 100, 8U);
         uint8_t typeflag = hdr[156];
 
@@ -148,6 +149,7 @@ bool tarfs_unpack(
             ensure_parent_dirs(full_path);
             int rc = vfs_mkdir("/", full_path, mode == 0 ? 0755U : mode);
             if (rc == 0) {
+                if (file_mtime != 0U) { (void)vfs_set_mtime("/", full_path, file_mtime); }
                 dirs++;
             }
         } else if (typeflag == '0' || typeflag == '\0') {
@@ -165,6 +167,7 @@ bool tarfs_unpack(
                     (void)vfs_write(fds, fd, payload, (size_t)file_size);
                 }
                 (void)vfs_close(fds, fd);
+                if (file_mtime != 0U) { (void)vfs_set_mtime("/", full_path, file_mtime); }
                 files++;
             }
         } else if (typeflag == '1') {

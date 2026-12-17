@@ -1,5 +1,5 @@
 /*
- * EagleOS v0.21.1 Terminal.app (/Applications/Terminal.app/terminal, /bin/terminal)
+ * EagleOS v0.22.0 Terminal.app (/Applications/Terminal.app/terminal, /bin/terminal)
  * Full Unix98 PTY GUI Terminal Emulator:
  *   - Opens /dev/ptmx + /dev/pts/<N> so isatty(), tcgetattr/tcsetattr, kilo, dash,
  *     lua, and sh foreground job control (Ctrl+C SIGINT) work natively inside GUI
@@ -609,6 +609,7 @@ int main(void)
         return 1;
     }
     (void)ui_win_set_menu(&w, "Clear|Restart|Quit");
+    (void)ui_win_set_cursor(&w, WM_CURSOR_IBEAM);
 
     ui_font_t *mono = ui_font_load(UI_FONT_MONO_PATH, 13);
     struct terminal *term = (struct terminal *)calloc(1U, sizeof(*term));
@@ -688,7 +689,7 @@ int main(void)
                 } else if (ev.type == WM_MSG_MOUSE) {
                     bool need_redraw = false;
                     if (w.input.wheel_dz != 0) {
-                        term->scroll_back += (int)w.input.wheel_dz * 3;
+                        term->scroll_back += (int)w.input.wheel_dz * 2;
                         need_redraw = true;
                     }
                     if (w.input.buttons != w.input.prev_buttons || term->sb_dragging ||

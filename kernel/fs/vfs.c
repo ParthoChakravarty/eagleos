@@ -1060,6 +1060,7 @@ int vfs_fstatat(
     out->st_type = node->type;
     out->st_size = node->size;
     out->st_nlink = node->nlink;
+    out->st_mtime = node->mtime;
 
     vfs_node_unref(node);
     return 0;
@@ -1465,6 +1466,7 @@ int vfs_stat(const char *cwd, const char *path, struct vfs_stat *out)
     out->st_type = node->type;
     out->st_size = node->size;
     out->st_nlink = node->nlink;
+    out->st_mtime = node->mtime;
 
     vfs_node_unref(node);
     return 0;
@@ -1682,6 +1684,7 @@ int vfs_fstat(struct vfs_fd_table *table, int fd, struct vfs_stat *out)
     out->st_type = node->type;
     out->st_size = node->size;
     out->st_nlink = node->nlink;
+    out->st_mtime = node->mtime;
 
     vfs_file_unref(file);
     return 0;
@@ -1838,4 +1841,19 @@ int vfs_poll_fd(struct vfs_fd_table *table, int fd, uint32_t events)
     }
     vfs_file_unref(file);
     return revents;
+}
+
+int vfs_set_mtime(const char *cwd, const char *path, uint32_t mtime)
+{
+    if (!vfs_ready || path == NULL) { return -EINVAL; }
+    char normalized[VFS_PATH_MAX];
+    int rc = vfs_normalize_path(cwd, path, normalized, sizeof(normalized));
+    if (rc < 0) { return rc; }
+
+    struct vfs_node *node = NULL;
+    rc = resolve_node(normalized, &node);
+    if (rc < 0) { return rc; }
+    node->mtime = mtime;
+    vfs_node_unref(node);
+    return 0;
 }

@@ -148,7 +148,7 @@ int main(int argc, char **argv, char **envp)
         return (rc == -EBADF && env_ok) ? 0 : 1;
     }
 
-    println("Running EagleOS v0.21.1 mlibc ABI self-tests...");
+    println("Running EagleOS v0.22.0 mlibc ABI self-tests...");
     int failures = 0;
 
     struct fake_tcb tcb;
@@ -1105,6 +1105,32 @@ int main(int argc, char **argv, char **envp)
                       : "  [FAIL] v0.21.1 /proc/self/maps ([elf]/[stack]) & /rescue/ layout");
     if (!elfvma_ok) { failures++; }
 
-    println(failures == 0 ? "All v0.21.1 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
+    /* 26. v0.22.0 ACPI /proc/power telemetry & USTAR initramfs st_mtime */
+    bool pwr_ok = false;
+    {
+        bool ok = true;
+        char pbuf[512];
+        memset(pbuf, 0, sizeof(pbuf));
+        int pfd = sys_open("/proc/power", EAGLEOS_O_RDONLY, 0U);
+        int64_t pr = (pfd >= 0) ? sys_read(pfd, pbuf, sizeof(pbuf) - 1U) : -1;
+        if (pfd >= 0) { (void)sys_close(pfd); }
+
+        bool saw_prof = false, saw_s5 = false;
+        for (int64_t k = 0; k + 12 <= pr; k++) {
+            if (memcmp(pbuf + k, "profile:", 8U) == 0)     { saw_prof = true; }
+            if (memcmp(pbuf + k, "s5_poweroff:", 12U) == 0) { saw_s5 = true; }
+        }
+        ok = ok && saw_prof && saw_s5;
+
+        struct eagleos_stat st_mt;
+        memset(&st_mt, 0, sizeof(st_mt));
+        ok = ok && (sys_stat("/bin/cat", &st_mt) == 0) && (st_mt.st_mtime_sec > 1700000000U);
+        pwr_ok = ok;
+    }
+    println(pwr_ok ? "  [PASS] v0.22.0 ACPI /proc/power telemetry & USTAR st_mtime timestamps"
+                   : "  [FAIL] v0.22.0 ACPI /proc/power telemetry & USTAR st_mtime");
+    if (!pwr_ok) { failures++; }
+
+    println(failures == 0 ? "All v0.22.0 mlibc ABI tests PASSED!" : "ABI TESTS FAILED!");
     return (failures == 0) ? 0 : 1;
 }

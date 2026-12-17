@@ -33,6 +33,7 @@ struct acpi_apic_info {
 
 bool acpi_init(const void *rsdp_address, uint64_t hhdm_offset);
 bool acpi_is_initialized(void);
+uint64_t acpi_get_rsdp_phys(void);
 const struct acpi_apic_info *acpi_get_apic_info(void);
 void acpi_resolve_isa_irq(
     uint8_t isa_irq,
@@ -56,5 +57,33 @@ struct acpi_i2c_hint {
 size_t acpi_get_i2c_hid_hints(struct acpi_i2c_hint *out, size_t max_entries);
 bool acpi_has_poweroff(void);
 bool acpi_poweroff(void);
+
+struct acpi_power_info {
+    uint8_t  pm_profile;      /* FADT Preferred_PM_Profile (1=Desktop, 2=Mobile) */
+    uint32_t fadt_flags;
+    bool     fadt_present;
+    bool     s5_poweroff;
+    bool     ecdt_present;
+    bool     ec_present;      /* ECDT or PNP0C09 in AML */
+    bool     battery_present; /* PNP0C0A Control Method Battery in AML */
+    bool     ac_adapter_present; /* ACPI0003 AC Adapter in AML */
+    bool     lid_present;     /* PNP0C0D Lid Switch in AML */
+    bool     ac_online;       /* Conservative true until AML _PSR/_BST evaluator */
+    int32_t  battery_pct;     /* -1 when unknown (pending uACPI AML eval) */
+    uint16_t ec_cmd_port;
+    uint16_t ec_data_port;
+    bool     aml_ready;
+    bool     lid_open;
+    bool     battery_charging;
+    bool     battery_discharging;
+    bool     battery_critical;
+    uint32_t battery_rem_mwh;
+    uint32_t battery_full_mwh;
+    uint32_t battery_rate_mw;
+    uint32_t battery_voltage_mv;
+};
+
+void acpi_get_power_info(struct acpi_power_info *out);
+const char *acpi_pm_profile_name(uint8_t profile);
 
 #endif

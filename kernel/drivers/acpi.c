@@ -1,4 +1,5 @@
 #include <eagleos/acpi.h>
+#include <eagleos/uacpi_glue.h>
 #include <eagleos/vmm.h>
 
 #include <stddef.h>
@@ -22,6 +23,8 @@ static uint16_t s5_slp_typb;
 static bool s5_ready;
 static struct acpi_i2c_hint i2c_hints[ACPI_MAX_I2C_HINTS];
 static size_t i2c_hint_count;
+static struct acpi_power_info power_info;
+static uint64_t saved_rsdp_phys = 0ULL;
 
 static inline void outw(uint16_t port, uint16_t value)
 {
@@ -325,10 +328,62 @@ static void scan_aml_for_i2c_hid(const uint8_t *aml, uint32_t length)
     }
 }
 
+
+/* EISA compressed 32-bit PNP IDs in AML (DWordConst little-endian):
+ *   PNP0C0A (Control Method Battery) -> bytes 41 D0 0C 0A
+ *   PNP0C09 (Embedded Controller)    -> bytes 41 D0 0C 09
+ *   PNP0C0D (ACPI Lid Device)        -> bytes 41 D0 0C 0D
+ * Plus ASCII string HIDs "ACPI0003" (AC Adapter), "PNP0C0A", "PNP0C09", "PNP0C0D".
+ */
+static void scan_aml_for_power_devices(const uint8_t *aml, uint32_t length)
+{
+    if (aml == NULL || length <= ACPI_SDT_HDR_LEN + 8U) { return; }
+    for (uint32_t i = ACPI_SDT_HDR_LEN; i + 4U <= length; i++) {
+        if (aml[i] == 0x41U && aml[i + 1U] == 0xD0U && aml[i + 2U] == 0x0CU) {
+            if (aml[i + 3U] == 0x0AU) { power_info.battery_present = true; }
+            else if (aml[i + 3U] == 0x09U) { power_info.ec_present = true; }
+            else if (aml[i + 3U] == 0x0DU) { power_info.lid_present = true; }
+        }
+        if (i + 8U <= length) {
+            if (bytes_equal(aml + i, "ACPI0003", 8U)) {
+                power_info.ac_adapter_present = true;
+            } else if (bytes_equal(aml + i, "PNP0C0A", 7U)) {
+                power_info.battery_present = true;
+            } else if (bytes_equal(aml + i, "PNP0C09", 7U)) {
+                power_info.ec_present = true;
+            } else if (bytes_equal(aml + i, "PNP0C0D", 7U)) {
+                power_info.lid_present = true;
+            }
+        }
+    }
+}
+
+static void parse_ecdt(const uint8_t *ecdt, uint32_t length)
+{
+    if (length < 62U) { return; }
+    power_info.ecdt_present = true;
+    power_info.ec_present   = true;
+    /* GAS for EC_CONTROL at offset 36 (12 bytes), EC_DATA at offset 48 (12 bytes) */
+    if (ecdt[36] == 1U) { /* System I/O space */
+        uint64_t cmd_p = read_u64(ecdt + 40U);
+        if (cmd_p > 0ULL && cmd_p <= 0xFFFFULL) { power_info.ec_cmd_port = (uint16_t)cmd_p; }
+    }
+    if (ecdt[48] == 1U) {
+        uint64_t dat_p = read_u64(ecdt + 52U);
+        if (dat_p > 0ULL && dat_p <= 0xFFFFULL) { power_info.ec_data_port = (uint16_t)dat_p; }
+    }
+}
+
 static void parse_fadt(const uint8_t *fadt, uint32_t length)
 {
     if (length < ACPI_FADT_MIN_LEN) {
         return;
+    }
+
+    power_info.fadt_present = true;
+    power_info.pm_profile   = fadt[45];
+    if (length >= 116U) {
+        power_info.fadt_flags = read_u32(fadt + 112);
     }
 
     uint32_t p1a = read_u32(fadt + 64);
@@ -342,13 +397,17 @@ static void parse_fadt(const uint8_t *fadt, uint32_t length)
         if (x_dsdt != 0ULL) { dsdt_phys = x_dsdt; }
     }
 
-    if (dsdt_phys != 0ULL && pm1a_cnt_blk != 0U) {
+    if (dsdt_phys != 0ULL) {
         uint32_t dsdt_len = 0U;
         const uint8_t *dsdt = map_sdt(dsdt_phys, &dsdt_len);
         if (dsdt != NULL) {
-            parse_dsdt_s5(dsdt, dsdt_len);
+            if (pm1a_cnt_blk != 0U) {
+                parse_dsdt_s5(dsdt, dsdt_len);
+            }
+            scan_aml_for_power_devices(dsdt, dsdt_len);
         }
     }
+    power_info.s5_poweroff = (s5_ready && pm1a_cnt_blk != 0U);
 }
 
 static bool search_root_table(uint64_t root_phys, bool is_xsdt)
@@ -385,6 +444,9 @@ static bool search_root_table(uint64_t root_phys, bool is_xsdt)
             parse_fadt(table, table_len);
         } else if (bytes_equal(table, "SSDT", 4)) {
             scan_aml_for_i2c_hid(table, table_len);
+            scan_aml_for_power_devices(table, table_len);
+        } else if (bytes_equal(table, "ECDT", 4)) {
+            parse_ecdt(table, table_len);
         }
     }
 
@@ -400,6 +462,9 @@ bool acpi_init(const void *rsdp_address, uint64_t hhdm_offset)
     s5_slp_typb = 0U;
     s5_ready = false;
     i2c_hint_count = 0U;
+    for (size_t i = 0U; i < sizeof(power_info); i++) { ((uint8_t *)&power_info)[i] = 0U; }
+    power_info.ac_online = true;
+    power_info.battery_pct = -1;
 
     if (rsdp_address == NULL || !vmm_is_initialized()) {
         return false;
@@ -410,6 +475,7 @@ bool acpi_init(const void *rsdp_address, uint64_t hhdm_offset)
                              ? (raw - hhdm_offset)
                              : raw;
 
+    saved_rsdp_phys = rsdp_phys;
     const uint8_t *rsdp = (const uint8_t *)vmm_map_ro(rsdp_phys, ACPI_RSDP_V2_LEN);
     if (rsdp == NULL) {
         return false;
@@ -530,4 +596,32 @@ size_t acpi_get_i2c_hid_hints(struct acpi_i2c_hint *out, size_t max_entries)
         for (size_t i = 0U; i < n; i++) { out[i] = i2c_hints[i]; }
     }
     return i2c_hint_count;
+}
+
+const char *acpi_pm_profile_name(uint8_t profile)
+{
+    switch (profile) {
+        case 1U: return "Desktop";
+        case 2U: return "Mobile";
+        case 3U: return "Workstation";
+        case 4U: return "Enterprise Server";
+        case 5U: return "SOHO Server";
+        case 6U: return "Appliance PC";
+        case 7U: return "Performance Server";
+        case 8U: return "Tablet";
+        default: return "Unspecified";
+    }
+}
+
+void acpi_get_power_info(struct acpi_power_info *out)
+{
+    if (out == NULL) { return; }
+    *out = power_info;
+    uacpi_power_populate(out);
+    out->s5_poweroff = acpi_has_poweroff();
+}
+
+uint64_t acpi_get_rsdp_phys(void)
+{
+    return saved_rsdp_phys;
 }

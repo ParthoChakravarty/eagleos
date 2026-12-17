@@ -1,2 +1,2 @@
-Welcome to EagleOS v0.21.1 ([elf]/[stack] VMAs, Toybox /bin + /rescue, C++20 libstdc++, dlopen, & QuickJS)!
-Try: abitest, cat /proc/self/maps, /mnt/bin/dltest, /mnt/bin/cxxtest, /mnt/bin/qjs, eagledm --demo!
+Welcome to EagleOS v0.22.0 (PCIe NVMe Storage, ACPI Power Telemetry, & Polished C++20/QuickJS Toolchain)!
+Try: nvme, lsblk, ls /nvme, power, cat /proc/power, abitest, eagledm --demo!

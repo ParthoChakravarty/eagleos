@@ -20,12 +20,15 @@ ISO_ROOT       := $(BUILD)/iso-root
 ISO            := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c).iso
 USB_BOOT_IMG   := $(BUILD)/eagleos-$(shell sed -n 's/^#define EAGLEOS_VERSION "\([^"]*\)"/\1/p' kernel/main.c)-usb.img
 USB_FAT32_IMG  := $(BUILD)/usb_fat32.img
+NVME_TEST_IMG  := $(BUILD)/nvme_test.img
 
 OVMF_CODE ?= $(shell for p in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do test -f "$$p" && { echo "$$p"; break; }; done)
 
 SOURCES := \
     kernel/main.c \
     kernel/drivers/acpi.c \
+    kernel/drivers/uacpi_shim.c \
+    kernel/drivers/uacpi_power.c \
     kernel/drivers/ahci.c \
     kernel/drivers/blkdev.c \
     kernel/drivers/e1000e.c \
@@ -38,6 +41,7 @@ SOURCES := \
     kernel/drivers/keyboard.c \
     kernel/drivers/lapic.c \
     kernel/drivers/mouse.c \
+    kernel/drivers/nvme.c \
     kernel/drivers/part.c \
     kernel/drivers/pci.c \
     kernel/drivers/pic.c \
@@ -96,7 +100,11 @@ ASM_SOURCES := \
     kernel/arch/x86_64/irqs.S \
     kernel/arch/x86_64/syscall_entry.S
 
+UACPI_SOURCES := $(wildcard third_party/uacpi/source/*.c)
+UACPI_OBJECTS := $(UACPI_SOURCES:%.c=$(BUILD)/%.o)
+
 OBJECTS := \
+    $(UACPI_OBJECTS) \
     $(SOURCES:%.c=$(BUILD)/%.o) \
     $(ASM_SOURCES:%.S=$(BUILD)/%.o)
 
@@ -144,7 +152,14 @@ TOYBOX_APPLETS := basename cat cmp cut date dirname echo env false grep head \
 
 INITRAMFS_FILES := $(shell find initramfs -type f 2>/dev/null)
 
-CPPFLAGS := -DEAGLEOS_KERNEL -Iinclude -Ithird_party/limine-protocol/include
+CPPFLAGS := -DEAGLEOS_KERNEL -Iinclude -Ithird_party/limine-protocol/include -Ithird_party/uacpi/include
+UACPI_CFLAGS := -std=gnu11 $(OPT_FLAGS) -Wall -Wextra -Wno-unused-parameter \
+    -ffreestanding -fno-builtin -fno-stack-protector -fno-stack-check \
+    -fno-PIC -fno-PIE -fno-common \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables \
+    -ffunction-sections -fdata-sections -fcf-protection=none \
+    -m64 -march=x86-64 -mno-mmx -mno-sse -mno-80387 \
+    -mno-red-zone -mcmodel=kernel
 
 ifeq ($(BUILD_TYPE),release)
 OPT_FLAGS := -O2 -DNDEBUG
@@ -198,7 +213,7 @@ QEMU_NET_ARGS   := -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disab
 QEMU_E1000E_ARGS := -netdev user,id=net0 -device e1000e,netdev=net0
 QEMU_XHCI_ARGS   := -device qemu-xhci,id=xhci,p2=8,p3=8 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 -drive if=none,id=usbdisk0,file=$(abspath $(BUILD)/usb_test.img),format=raw -device usb-storage,bus=xhci.0,drive=usbdisk0 -drive if=none,id=usbfat0,file=$(abspath $(USB_FAT32_IMG)),format=raw -device usb-storage,bus=xhci.0,drive=usbfat0
 
-.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-hub run-audio run-smp run-iso run-bios font toolchain ports check clean help
+.PHONY: all kernel userland initramfs disk image iso usb-img repo run run-ahci run-e1000e run-xhci run-usb run-hub run-audio run-smp run-nvme run-iso run-bios font toolchain ports check clean help
 
 all: image
 
@@ -241,6 +256,10 @@ disk: $(DISK_IMG)
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+$(BUILD)/third_party/uacpi/%.o: third_party/uacpi/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(UACPI_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c | $(BUILD)
 	mkdir -p $(dir $@)
@@ -300,7 +319,7 @@ $(INITRAMFS): $(INITRAMFS_FILES) $(USER_BINS) | $(BUILD)
 $(DISK_IMG): | $(BUILD)
 	@mkdir -p $(BUILD)/disk-seed/Applications $(BUILD)/disk-seed/var/lib/pkg/installed $(BUILD)/disk-seed/var/lib/pkg/cache
 	@if [ -d diskfs ]; then cp -a diskfs/. $(BUILD)/disk-seed/; fi
-	@printf "Hello from persistent ext2 storage on EagleOS v0.21.1!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
+	@printf "Hello from persistent ext2 storage on EagleOS v0.22.0!\nFiles created in /mnt survive reboots.\n" > $(BUILD)/disk-seed/welcome_ext2.txt
 	truncate -s 32M $@
 	$(MKFS_EXT2) -q -F -b 4096 -L EAGLE_DISK -d $(BUILD)/disk-seed $@
 	@rm -rf $(BUILD)/disk-seed
@@ -422,10 +441,13 @@ run-audio: usb-img
 run-smp: usb-img
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }
 	@if [ ! -f "$(USB_FAT32_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --fat32-stick "$(USB_FAT32_IMG)"; fi
+	@if [ ! -f "$(NVME_TEST_IMG)" ]; then $(PYTHON3) scripts/mkbootusb.py --nvme-test "$(NVME_TEST_IMG)"; fi
 	$(QEMU) -machine q35 -smp $(QEMU_SMP) -m 512M -cpu qemu64 -bios "$(OVMF_CODE)" \
 	    $(QEMU_VIDEO_ARGS) \
 	    $(QEMU_E1000E_ARGS) \
 	    -audiodev $(QEMU_AUDIO_DRIVER),id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
+	    -drive if=none,id=nvme0,file=$(abspath $(NVME_TEST_IMG)),format=raw \
+	    -device nvme,drive=nvme0,serial=EAGLEOSNVME0 \
 	    -device qemu-xhci,id=xhci,p2=8,p3=8 \
 	    -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
 	    -drive if=none,id=bootusb,file=$(abspath $(USB_BOOT_IMG)),format=raw \
@@ -433,6 +455,8 @@ run-smp: usb-img
 	    -blockdev driver=raw,node-name=extfat,file.driver=file,file.filename=$(abspath $(USB_FAT32_IMG)) \
 	    -device usb-storage,id=usbstick1,bus=xhci.0,drive=extfat \
 	    -serial stdio -monitor vc
+
+run-nvme: run-smp
 
 run-iso: iso $(DISK_IMG)
 	@test -n "$(OVMF_CODE)" || { echo "OVMF firmware not found. Install edk2-ovmf/ovmf or set OVMF_CODE=/path/to/OVMF_CODE.fd."; exit 1; }

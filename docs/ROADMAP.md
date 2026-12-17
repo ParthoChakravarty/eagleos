@@ -226,12 +226,17 @@ open-source software compiles cleanly for EagleOS.
   - Implemented lock-safe **demand paging** (`vmm_handle_page_fault()`): `MAP_PRIVATE` anonymous and file-backed `mmap()` regions allocate zero PMM pages up front and fault pages in lazily on `#PF` (or transparently inside `vmm_check_user_range()` for `read`/`write`/`futex`) with POSIX tail zero-fill, `PROT_NONE` guard support, and `file_node` persistence after `close(fd)`.
   - Added **`/proc/<pid>/maps`** (`/proc/self/maps`) in `kernel/fs/procfs.c`, `demand_faults` counters in `/proc/stat` and `mem`, **Suite #24** in `/bin/abitest`, and baked the `library static` target fix into `ports/mbedtls.sh`.
 
-- **v0.21.1 (Current — Complete `[elf]`/`[stack]` VMAs, Toybox `/bin/` Hard Links + `/rescue/`, C++20 `libstdc++`, `dlopen`/`dlsym`, & QuickJS `2026-06-04`)**:
+- **v0.21.1 (Complete `[elf]`/`[stack]` VMAs, Toybox `/bin/` Hard Links + `/rescue/`, C++20 `libstdc++`, `dlopen`/`dlsym`, & QuickJS `2026-06-04`)**:
   - Raised `VMM_MAX_VMAS` to `128`, added `VMA_FLAG_ELF` & `VMA_FLAG_STACK` registration in `kernel/core/elf.c`, and labeled `[elf]` & `[stack]` in `/proc/<pid>/maps` so even static freestanding binaries report complete memory maps.
   - Added USTAR type `'1'` hard-link unpacking in `kernel/fs/tarfs.c`; switched `/bin/` POSIX utilities (`cat`, `ls`, `grep`, `wc`, `sed`, `sort`, `head`, `tail`, `date`, `sleep`, `uname`, etc.) to zero-overhead Toybox hard links while preserving static freestanding fallbacks in `/rescue/`.
   - Added **`dlopen`/`dlsym`/`dladdr`/`dlclose` verification** (`userland/examples/dlplug.c` -> `/mnt/lib/libdlplug.so`, `userland/examples/dltest.c` -> `/mnt/bin/dltest`).
   - Added **C++17/20 `libstdc++` support** (`toolchain/scripts/patch_gcc.py` `*-eagleos*` `libstdc++-v3` cross-config + POSIX threads, standalone Step 6 `--from=6` in `toolchain/build-toolchain.sh`, and `userland/examples/cxxtest.cpp` -> `/mnt/bin/cxxtest`).
   - Added **`ports/quickjs.sh`** cross-compiling Fabrice Bellard's **QuickJS `2026-06-04`** ES2025 JavaScript runtime into `/mnt/bin/qjs`, and expanded `/bin/abitest` to **25 suites**.
+
+- **v0.22.0 (Current — PCIe NVMe 1.x/2.0 Storage Driver, ACPI Power Telemetry `/proc/power`, & `eagledm` Power Indicator)**:
+  - Implemented a native **PCIe NVMe 1.x/2.0 driver** (`include/eagleos/nvme.h`, `kernel/drivers/nvme.c`) supporting Admin & I/O SQ/CQ pairs, `Identify Controller`/`Namespace`, 512 B & 4096 B native LBAs, `blkdev` + GPT/MBR partition scanning (`/dev/nvme0n1p*`), bare-metal host-SSD protection (never auto-mounts non-EagleOS NVMe partitions), and safe `EAGLE_NVME` test volume mounting at `/nvme`.
+  - Added **ACPI power & battery telemetry** (`include/eagleos/acpi.h`, `kernel/drivers/acpi.c`): extracts FADT `Preferred_PM_Profile`, `ECDT`, and read-only DSDT/SSDT `PNP0C0A`/`ACPI0003`/`PNP0C09`/`PNP0C0D` hardware presence, exposing **`/proc/power`**, **`power`** / **`nvme`** shell commands, and a live power/battery pill indicator in `eagledm`'s top panel.
+  - Added **USTAR `st_mtime` timestamps** (`tarfs.c`, `vfs.h`, `syscall.h`, `mlibc` `generic.cpp`), expanded `/bin/abitest` to **26 suites**, and baked all `v0.21.1` toolchain/port fixes (`gnu-user.opt`, `patch_gcc.py` POSIX threads, `mlibc` `_POSIX_TIMEOUTS`, `build-toolchain.sh` `gthr-default.h`, `ports/quickjs.sh`, and `Makefile` Toybox `-s` check) cleanly into the tree.
 
 ## Upcoming Milestones
 - **v0.11.0+ (Graphical Desktop, Hybrid `.app` Bundles, & JVM Target)** — User-space EagleOS Compositor, FreeType + HarfBuzz (Fira Code ligatures), native GUI toolkit with Global Menu IPC, Top Panel, Dock, drag-and-drop `/Applications` + Trash hygiene, and long-term Java/OpenJDK (Zero -> HotSpot) port.

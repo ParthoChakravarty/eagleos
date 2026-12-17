@@ -1,8 +1,8 @@
-# EagleOS v0.21.1
+# EagleOS v0.22.0
 
 EagleOS is an independent, freestanding **x86-64 Unix-like multi-core operating system** written from scratch in C and assembly, targeting POSIX.1-2024 source compatibility (`mlibc` + dynamic `ld.so`) with a zero-flicker triple-buffered graphical desktop (`eagledm`), real-world HTTPS/TLS 1.3 networking, and bare-metal laptop hardware support.
 
-## Key Capabilities (`v0.21.1`)
+## Key Capabilities (`v0.22.0`)
 
 - **Real-World HTTPS/TLS 1.2 & 1.3, Kernel CSPRNG, & SNTP:** ChaCha20 + `RDSEED`/`RDRAND` kernel CSPRNG (`/dev/urandom`, `SYS_GETRANDOM`, `getentropy()`), RFC 4330 SNTPv4 `/bin/ntpdate` (`SYS_CLOCK_SETTIME`), `ports/mbedtls.sh` (`mbedTLS 3.6.6 LTS` + Mozilla CA bundle at `/etc/ssl/certs/ca-certificates.crt`), and HTTPS-capable `/bin/fetch` & `/bin/pkg`.
 - **Full Parallel SMP Multi-Core Kernel:** Per-CPU `struct cpu_local`, per-CPU GDT/TSS/IST1 stacks, Limine MP AP bring-up, 100 Hz AP LAPIC timers, IRQ-safe IPI TLB shootdowns, lock-audited `ext2`/`fat32`/`xhci`/`mm` subsystems, and per-CPU FIFO scheduler runqueues with work-stealing and round-robin idle-CPU IPI balancing.

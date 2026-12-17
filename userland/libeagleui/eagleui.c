@@ -607,16 +607,24 @@ void ui_card(struct ui_surface *s, ui_font_t *font, int x, int y, int w, int h, 
     }
 }
 
+static bool g_btn_press_active = false;
+static int  g_btn_press_mx = -1;
+static int  g_btn_press_my = -1;
+
 bool ui_button(struct ui_surface *s, ui_font_t *font, const struct ui_input_state *in,
                int x, int y, int w, int h, const char *label, uint32_t accent_rgb)
 {
     bool hover = in && (in->mx >= x && in->mx < x + w && in->my >= y && in->my < y + h);
     bool ldown = in && ((in->buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U);
-    bool lprev = in && ((in->prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U);
-    bool clicked = hover && ldown && lprev;
+    bool was_down = in && ((in->prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) != 0U);
+    bool pressed_in = g_btn_press_active &&
+                      (g_btn_press_mx >= x && g_btn_press_mx < x + w &&
+                       g_btn_press_my >= y && g_btn_press_my < y + h);
+    bool active_press = hover && ldown && pressed_in;
+    bool clicked = hover && !ldown && was_down && pressed_in;
 
-    uint32_t bg = (hover && ldown) ? accent_rgb : (hover ? 0x2B3547U : UI_COL_SURFACE);
-    uint32_t txt_col = (hover && ldown) ? 0x0B1120U : UI_COL_TEXT;
+    uint32_t bg = active_press ? accent_rgb : (hover ? 0x2B3547U : UI_COL_SURFACE);
+    uint32_t txt_col = active_press ? 0x0B1120U : UI_COL_TEXT;
 
     ui_fill_rounded_rect(s, x, y, w, h, 6, bg);
     ui_draw_rounded_outline(s, x, y, w, h, 6, hover ? accent_rgb : 0xFFFFFFU, hover ? 170U : 30U);
@@ -771,7 +779,7 @@ void ui_scrollbox_begin(struct ui_surface *s, const struct ui_input_state *in,
 
             if (in->wheel_dz != 0 &&
                 in->mx >= x && in->mx < x + w && in->my >= y && in->my < y + h) {
-                sb->scroll_y -= (int)in->wheel_dz * 24;
+                sb->scroll_y -= (int)in->wheel_dz * 16;
             }
 
             if (in->focused && in->key_pressed) {
@@ -1009,6 +1017,20 @@ bool ui_win_set_desktop_config(struct ui_window *w, int wallpaper_theme, int doc
     return send_all(w->sock_fd, &msg, sizeof(msg));
 }
 
+bool ui_win_set_cursor(struct ui_window *w, uint32_t cursor)
+{
+    if (!w || w->sock_fd < 0) { return false; }
+    if (w->last_cursor == cursor) { return true; }
+    w->last_cursor = cursor;
+    struct eagle_wm_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.magic = EAGLE_WM_MAGIC;
+    msg.type = WM_MSG_SET_CURSOR;
+    msg.win_id = w->id;
+    msg.a = (int32_t)cursor;
+    return send_all(w->sock_fd, &msg, sizeof(msg));
+}
+
 bool ui_win_damage(struct ui_window *w, int x, int y, int cw, int ch)
 {
     if (!w || w->sock_fd < 0) { return false; }
@@ -1072,6 +1094,9 @@ void ui_win_end_frame(struct ui_window *w)
         __atomic_store_n(&hdr->latest_buf, w->back_buf, __ATOMIC_RELEASE);
         __atomic_fetch_add(&hdr->frame_seq, 1U, __ATOMIC_RELEASE);
     }
+    if ((w->input.buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U) {
+        g_btn_press_active = false;
+    }
     w->input.prev_buttons = w->input.buttons;
     w->input.wheel_dz = 0;
     w->input.key_pressed = false;
@@ -1125,6 +1150,12 @@ int ui_win_poll(struct ui_window *w, struct eagle_wm_msg *out, int timeout_ms)
         w->input.my = out->b;
         uint8_t new_btn = (uint8_t)out->c;
         bool btn_changed = (new_btn != w->input.prev_buttons);
+        if ((new_btn & EAGLEOS_MOUSE_BTN_LEFT) != 0U &&
+            (w->input.prev_buttons & EAGLEOS_MOUSE_BTN_LEFT) == 0U) {
+            g_btn_press_active = true;
+            g_btn_press_mx = out->a;
+            g_btn_press_my = out->b;
+        }
         w->input.buttons = new_btn;
         int32_t dz_sum = out->d;
 

@@ -22,6 +22,10 @@ struct hid_global {
     uint16_t usage_page;
     int32_t logical_min;
     int32_t logical_max;
+    int32_t physical_min;
+    int32_t physical_max;
+    int8_t  unit_exp;
+    uint32_t unit;
     uint16_t report_size;
     uint16_t report_count;
     uint8_t report_id;
@@ -73,15 +77,19 @@ static uint16_t lookup_total_bytes(const struct rep_bit_cursor *cursors, size_t 
 }
 
 static void set_bf(struct hid_bitfield *f, uint16_t bit_off, uint8_t bit_sz,
-                   int32_t lmin, int32_t lmax)
+                   const struct hid_global *g)
 {
     if (f->present) { return; }
     f->present = true;
     f->bit_offset = bit_off;
     f->bit_size = bit_sz;
-    f->is_signed = (lmin < 0);
-    f->logical_min = lmin;
-    f->logical_max = lmax;
+    f->is_signed = (g->logical_min < 0);
+    f->logical_min = g->logical_min;
+    f->logical_max = g->logical_max;
+    f->physical_min = g->physical_min;
+    f->physical_max = g->physical_max;
+    f->unit_exp = g->unit_exp;
+    f->unit = g->unit;
 }
 
 bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_touchpad_layout *out)
@@ -137,6 +145,14 @@ bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_tou
                 case 0U: g.usage_page = (uint16_t)u; break;
                 case 1U: g.logical_min = s; break;
                 case 2U: g.logical_max = (g.logical_min < 0) ? s : (int32_t)u; break;
+                case 3U: g.physical_min = s; break;
+                case 4U: g.physical_max = (g.physical_min < 0) ? s : (int32_t)u; break;
+                case 5U: {
+                    uint8_t n4 = (uint8_t)(u & 0x0FU);
+                    g.unit_exp = (n4 >= 8U) ? (int8_t)(n4 - 16) : (int8_t)n4;
+                    break;
+                }
+                case 6U: g.unit = u; break;
                 case 7U: g.report_size = (uint16_t)u; break;
                 case 8U: g.report_id = (uint8_t)u; break;
                 case 9U: g.report_count = (uint16_t)u; break;
@@ -209,13 +225,13 @@ bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_tou
                             out->has_mouse = true;
                             out->mouse_report_id = g.report_id;
                             if (up == 0x09U && ui >= 1U && ui <= 3U) {
-                                set_bf(&out->mouse_btn[ui - 1U], b_off, b_sz, g.logical_min, g.logical_max);
+                                set_bf(&out->mouse_btn[ui - 1U], b_off, b_sz, &g);
                             } else if (up == 0x01U && ui == 0x30U) {
-                                set_bf(&out->mouse_x, b_off, b_sz, g.logical_min, g.logical_max);
+                                set_bf(&out->mouse_x, b_off, b_sz, &g);
                             } else if (up == 0x01U && ui == 0x31U) {
-                                set_bf(&out->mouse_y, b_off, b_sz, g.logical_min, g.logical_max);
+                                set_bf(&out->mouse_y, b_off, b_sz, &g);
                             } else if (up == 0x01U && ui == 0x38U) {
-                                set_bf(&out->mouse_wheel, b_off, b_sz, g.logical_min, g.logical_max);
+                                set_bf(&out->mouse_wheel, b_off, b_sz, &g);
                             }
                         } else if (kind == 0U && in_ptp_app) {
                             out->has_ptp = true;
@@ -223,23 +239,23 @@ bool hid_parse_report_descriptor(const uint8_t *desc, size_t len, struct hid_tou
                             if (in_finger && cur_slot >= 0 && cur_slot < (int)HID_MAX_SLOTS) {
                                 struct hid_contact_layout *sl = &out->slots[cur_slot];
                                 if (up == 0x0DU && ui == 0x47U) {
-                                    set_bf(&sl->confidence, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&sl->confidence, b_off, b_sz, &g);
                                 } else if (up == 0x0DU && ui == 0x42U) {
-                                    set_bf(&sl->tip_switch, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&sl->tip_switch, b_off, b_sz, &g);
                                 } else if (up == 0x0DU && ui == 0x51U) {
-                                    set_bf(&sl->contact_id, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&sl->contact_id, b_off, b_sz, &g);
                                 } else if (up == 0x01U && ui == 0x30U) {
-                                    set_bf(&sl->x, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&sl->x, b_off, b_sz, &g);
                                 } else if (up == 0x01U && ui == 0x31U) {
-                                    set_bf(&sl->y, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&sl->y, b_off, b_sz, &g);
                                 }
                             } else {
                                 if (up == 0x0DU && ui == 0x56U) {
-                                    set_bf(&out->scan_time, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&out->scan_time, b_off, b_sz, &g);
                                 } else if (up == 0x0DU && ui == 0x54U) {
-                                    set_bf(&out->contact_count, b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&out->contact_count, b_off, b_sz, &g);
                                 } else if (up == 0x09U && ui >= 1U && ui <= 3U) {
-                                    set_bf(&ptp_raw_btn[ui], b_off, b_sz, g.logical_min, g.logical_max);
+                                    set_bf(&ptp_raw_btn[ui], b_off, b_sz, &g);
                                 }
                             }
                         } else if (kind == 1U && in_cfg_app) {
